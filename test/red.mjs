@@ -112,6 +112,76 @@ pred.triage({ lane: 'default', file: 'test/a.test.ts', head: h12, verdict: 'flak
 check('escalation: a person who says flake afterwards has the last word', pred.entryBar('default').recentMiss === false);
 check('escalation: score counts it raised, and overridden by the person', (() => { const x = red.score(); return x.raised === 1 && x.overridden === 1; })(), JSON.stringify(red.score()));
 
+// Phase 1c: solo re-checks, machine context, classes and the bisect verdict.
+{
+  const quiet = { cores: 8, load1: 2, loadPerCore: 0.25, pressure: 'normal', swapTotalMB: 17408, swapFreeMB: 682 };
+  check('contention: a quiet machine is not contended, even with little free swap where the kernel gives a pressure level', red.contentionOf(quiet).contended === false, JSON.stringify(red.contentionOf(quiet)));
+  check('contention: the broker\'s CONTENDED start counts', red.contentionOf(quiet, { envContended: true }).contended === true);
+  check('contention: kernel memory pressure warn or critical counts', red.contentionOf({ ...quiet, pressure: 'warn' }).contended && red.contentionOf({ ...quiet, pressure: 'critical' }).contended);
+  check('contention: load per core at or over the bar counts, and says why', /per core/.test(red.contentionOf({ ...quiet, load1: 16, loadPerCore: 2 }).why.join()) && !red.contentionOf({ ...quiet, loadPerCore: 1.4 }).contended);
+  check('contention: low free swap counts only where there is no pressure level', red.contentionOf({ ...quiet, pressure: null }).contended === true);
+  check('classify: fails alone = real; passes alone = load (contended) or unexplained-pass-alone (quiet); else unchecked',
+    red.classify('failed', true) === 'real' && red.classify('passed', true) === 'load' && red.classify('passed', false) === 'unexplained-pass-alone' && red.classify('timeout', true) === 'unchecked' && red.classify(null, false) === 'unchecked');
+
+  // The bounded re-check loop, with a fake runner and a fake clock.
+  const files = Array.from({ length: 12 }, (_, i) => `test/f${i}.test.ts`);
+  const ran = []; let clock = 0;
+  const exec = (f, timeoutMs) => { ran.push([f, timeoutMs]); clock += 1000; return { rc: f.endsWith('f1.test.ts') ? 1 : 0, ms: 1000, timedOut: false }; };
+  const r1 = red.recheckAlone({ files, misses: ['test/f11.test.ts'], exec, maxFiles: 3, timeoutS: 60, budgetS: 900, now: () => clock });
+  check('recheck: at most maxFiles ordinary files run; the cap is recorded with the files it skipped', r1.cap.ran === 4 && r1.cap.capHit && r1.cap.skipped.length === 8 && /more than 3/.test(r1.cap.why.join()), JSON.stringify(r1.cap));
+  check('recheck: a MISS always runs, first, beyond the cap', ran[0][0] === 'test/f11.test.ts' && r1.results['test/f11.test.ts']?.result === 'passed');
+  check('recheck: each result carries pass/fail and its duration', r1.results['test/f1.test.ts']?.result === 'failed' && r1.results['test/f0.test.ts']?.ms === 1000);
+  check('recheck: each run is bounded by timeoutS', ran.every(([, t]) => t <= 60_000));
+  ran.length = 0; clock = 0;
+  const r2 = red.recheckAlone({ files: files.slice(0, 5), exec, maxFiles: 10, timeoutS: 60, budgetS: 2, now: () => clock });
+  check('recheck: the total budget stops it, and says so', r2.cap.ran === 2 && r2.cap.skipped.length === 3 && /budget ran out/.test(r2.cap.why.join()), JSON.stringify(r2.cap));
+  const r3 = red.recheckAlone({ files: ['test/hang.test.ts'], exec: () => ({ rc: 124, ms: 60_000, timedOut: true }), now: () => 0 });
+  check('recheck: a re-run that times out is recorded as a timeout', r3.results['test/hang.test.ts'].result === 'timeout' && /timed out/.test(r3.cap.why.join()));
+
+  // Packets with solo results, an injected machine, and a train.
+  const two = path.join(tmp, 'run2'); fs.mkdirSync(two);
+  const res = (names) => JSON.stringify({ testResults: names.map((n) => ({ name: path.join(repo, n), status: 'failed', startTime: 100, endTime: 350, assertionResults: [{ fullName: n, status: 'failed', failureMessages: ['x'] }] })) });
+  fs.writeFileSync(path.join(two, 'results.json'), res(['test/a.test.ts', 'test/b.test.ts']));
+  const solo = (a, b) => ({ results: { 'test/a.test.ts': { result: a, ms: 40 }, 'test/b.test.ts': { result: b, ms: 50 } }, cap: { maxFiles: 10, timeoutS: 300, budgetS: 900, ran: 2, skipped: [], capHit: false, why: [] } });
+  const busy = { ...quiet, load1: 20, loadPerCore: 2.5 };
+  const pk = (o) => red.writePacket({ lane: 'default', run: two, base: C1, ...o });
+  const L = pk({ solo: solo('passed', 'passed'), machine: busy });
+  check('packet v2: per-file solo result and duration, the failing run\'s duration, and the class', L.v === 2 && L.failed[0].solo.result === 'passed' && L.failed[0].solo.ms === 40 && L.failed[0].ms === 250 && L.failed.every((f) => f.class === 'load'), JSON.stringify(L.failed.map((f) => [f.solo, f.ms, f.class])));
+  check('packet v2: the machine at failure and the contention verdict with its reasons', L.machine.loadPerCore === 2.5 && L.contention.contended && /per core/.test(L.contention.why.join()) && L.recheck.capHit === false);
+  const vL = red.verdict(L);
+  check('verdict: every failing file passes alone under contention → do-not-bisect:load, and the run is still red', vL.verdict === 'do-not-bisect:load' && vL.red === true, JSON.stringify(vL));
+  const vR = red.verdict(pk({ solo: solo('passed', 'failed'), machine: busy }));
+  check('verdict: one file fails alone → bisect, naming it', vR.verdict === 'bisect' && /fail alone/.test(vR.reason) && vR.classes.real === 1, JSON.stringify(vR));
+  const U = pk({ solo: solo('passed', 'passed'), machine: quiet });
+  const vU = red.verdict(U);
+  check('verdict: passes alone on a QUIET machine → unexplained-pass-alone, bisect and escalate, never a flake', U.failed.every((f) => f.class === 'unexplained-pass-alone') && vU.verdict === 'bisect' && vU.escalate === true && /not a flake/.test(vU.reason), JSON.stringify(vU));
+  check('verdict: an unchecked file (cap hit) → bisect, with the cap\'s reason', (() => { const v = red.verdict(pk({ solo: { results: { 'test/a.test.ts': { result: 'passed', ms: 1 } }, cap: { ran: 1, skipped: ['test/b.test.ts'], capHit: true, why: ['more than 1 failing files'] } }, machine: busy })); return v.verdict === 'bisect' && /more than 1/.test(v.reason); })());
+  check('verdict: no failing file recorded → bisect', (() => { const e = path.join(tmp, 'run3'); fs.mkdirSync(e); return red.verdict(red.writePacket({ lane: 'default', run: e, base: C1, machine: busy })).verdict === 'bisect'; })());
+
+  // Cross-packet: sibling sub-trains of one train.
+  const inTrain = (id, prs, o) => { Object.assign(process.env, { TRACEGATE_TRAIN_ID: id, TRACEGATE_TRAIN_PRS: prs }); try { return pk(o); } finally { delete process.env.TRACEGATE_TRAIN_ID; delete process.env.TRACEGATE_TRAIN_PRS; } };
+  const real = { solo: solo('failed', 'failed'), machine: quiet };
+  const parent = inTrain('T1', '1,2,3,4', real); const left = inTrain('T1', '1,2', real);
+  check('packet: a gate in a train records the train id and its PRs', left.train?.id === 'T1' && left.train.prs.join() === '1,2');
+  check('verdict: parent and child (shared PRs) red on the same files are NOT siblings → bisect', red.verdict(left, [parent]).verdict === 'bisect');
+  const right = inTrain('T1', '3,4', real);
+  const vE = red.verdict(right, [parent, left, right]);
+  check('verdict: sibling halves (no PR in common) red on the same files → do-not-bisect:environment, naming the sibling', vE.verdict === 'do-not-bisect:environment' && vE.siblings.join() === left.id, JSON.stringify(vE));
+  fs.writeFileSync(path.join(two, 'results.json'), res(['test/a.test.ts']));
+  const other = inTrain('T1', '3,4', { solo: solo('failed', 'failed'), machine: quiet });
+  check('verdict: siblings red on DIFFERENT files → bisect', red.verdict(other, [left]).verdict === 'bisect');
+  fs.writeFileSync(path.join(two, 'results.json'), res(['test/a.test.ts', 'test/b.test.ts']));
+  const elsewhere = inTrain('T2', '3,4', real);
+  check('verdict: the same files red in ANOTHER train are not siblings → bisect', red.verdict(elsewhere, [left]).verdict === 'bisect');
+  const gv = red.gateVerdict({ head: C2.slice(0, 7), trainId: 'T1' });
+  check('gateVerdict: finds the packets at a head in a train', gv.packets.length >= 1 && gv.red === true && red.BISECT.includes(gv.verdict), JSON.stringify(gv));
+  check('gateVerdict: no packet at a head → bisect', red.gateVerdict({ head: '0000000', trainId: 'none' }).verdict === 'bisect');
+  const cli = (...a) => execFileSync(process.execPath, [CLI, 'red', 'verdict', ...a], { encoding: 'utf8', cwd: repo });
+  const j = JSON.parse(cli(vE.id, '--json'));
+  check('CLI: red verdict <id> --json prints the verdict', j.verdict === 'do-not-bisect:environment' && j.red === true && j.siblings.length === 1, JSON.stringify(j));
+  check('CLI: red verdict --head <ref> --train <id> picks the gate\'s packets', JSON.parse(cli('--head', 'HEAD', '--train', 'T2', '--json')).packets.length === 1);
+}
+
 // MCP: read tools always; the write tool only with --allow-write.
 async function mcpTools(args) {
   const m = spawn(process.execPath, [CLI, 'mcp', ...args], { env: { ...process.env, TRACEGATE_BROKER_DIR: path.join(tmp, 'b'), TRACEGATE_BROKER_SOCKET: path.join(tmp, 's.sock') }, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -128,6 +198,7 @@ const ro = await mcpTools([]); const rw = await mcpTools(['--allow-write']);
 check('MCP: red_runs and read_red are read tools; annotate_red is not listed without --allow-write', ro.names.includes('red_runs') && ro.names.includes('read_red') && !ro.names.includes('annotate_red'), JSON.stringify(ro.names));
 check('MCP: annotate_red is listed with --allow-write', rw.names.includes('annotate_red'));
 check('MCP: read_red returns the packet', JSON.parse(ro.read?.result?.content?.[0]?.text ?? '{}').id === p.id);
+check('MCP: red_verdict is a read tool', ro.names.includes('red_verdict'));
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== red reader tests: ${fail} FAILED, ${pass} passed ==` : `\n== red reader tests: ${pass} passed ==`);

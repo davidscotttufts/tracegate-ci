@@ -10,6 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ctx } from '../config.mjs';
+import { TIMED_OUT } from './vitest.mjs';
 import { parseResults as vitestParse } from './vitest.mjs';
 
 const laneAbs = (ln) => path.join(ctx().root, ln.dir);
@@ -29,8 +30,9 @@ export function list(ln) {
   return JSON.parse(out.slice(out.indexOf('[')));
 }
 
-export function spawn(ln, args, env) {
-  const r = spawnSync(process.execPath, [bin(laneAbs(ln)), ...args], { cwd: laneAbs(ln), stdio: 'inherit', env: { ...process.env, ...env } });
+export function spawn(ln, args, env, { timeoutMs } = {}) {
+  const r = spawnSync(process.execPath, [bin(laneAbs(ln)), ...args], { cwd: laneAbs(ln), stdio: 'inherit', env: { ...process.env, ...env }, ...(timeoutMs ? { timeout: timeoutMs, killSignal: 'SIGKILL' } : {}) });
+  if (r.error?.code === 'ETIMEDOUT') return TIMED_OUT;
   return r.status ?? 1;
 }
 

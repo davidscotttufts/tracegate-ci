@@ -370,7 +370,7 @@ grant, preempt, add or remove a job.
 `tracegate mcp` is an MCP server over stdio.
 
 - Read tools: `queue_status`, `explain_job`, `history`, `machine_load`, `lane_mode`,
-  `red_runs`, `read_red`, `deps_runs`, `read_deps`, `savings`, `report_card`,
+  `red_runs`, `read_red`, `red_verdict`, `deps_runs`, `read_deps`, `savings`, `report_card`,
   `train_status`, `bus_status`.
 - With `--allow-write`: `cancel_queued` (queued jobs only), `annotate_red` and
   `annotate_deps` (opinions that can only make things stricter), and `train_add`.
@@ -492,6 +492,53 @@ suspension or turn a red green. A person's later `triage` overrides it. `red sco
 how often that happens.
 
 `TRACEGATE_RED=off` stops packets; `TRACEGATE_RED_ESCALATE=off` stops escalation.
+
+### Solo re-checks and the bisect verdict
+
+A red `tracegate run` re-runs each failing file once, alone, at the same tree, and
+records in the packet, per file, `solo` (passed, failed or timeout, and its duration)
+and a `class`:
+
+| class | meaning |
+|---|---|
+| `real` | fails alone too |
+| `load` | passes alone, and the failing run was contended |
+| `unexplained-pass-alone` | passes alone on a quiet machine: escalate, never a flake |
+| `unchecked` | not re-run (cap or budget hit) or timed out |
+
+The packet also records `machine` at the moment of failure (load and cores, free
+memory, free swap, memory pressure where the OS gives it) and `contention`. A run
+is contended when the broker started it CONTENDED, the kernel's memory pressure is
+`warn` or `critical`, or load per core is at least `red.contention.loadPerCore`
+(1.5). Free swap below `red.contention.swapFreeMinMB` (1024) counts only where the
+OS gives no pressure level: macOS grows swap on demand, so low free swap there is
+normal.
+
+Cost is bounded by `red.recheck`: misses are always re-run (their result is still
+triaged as before); other files up to `maxFiles` (10), each killed after `timeoutS`
+(300), all within `budgetS` (900). The packet's `recheck` says when a cap was hit
+and which files it skipped. `red.recheck.mode: "off"` or `TRACEGATE_RED_RECHECK=off`
+re-runs misses only.
+
+```sh
+tracegate red verdict <packet-id> [--json]
+tracegate red verdict --head <ref> [--train <id>] [--lane l] [--json]
+```
+
+prints `bisect`, `do-not-bisect:load` or `do-not-bisect:environment`, with a reason:
+
+- `do-not-bisect:environment`: a sibling gate of the same train (`TRACEGATE_TRAIN_ID`,
+  no PR in common, from `TRACEGATE_TRAIN_PRS`) failed on exactly the same files. The
+  cause is on the base branch or in the environment.
+- `do-not-bisect:load`: every failing file is `load`.
+- `bisect` otherwise: a file is `real` or `unchecked`, nothing failed by name, or a
+  file is `unexplained-pass-alone` (then `escalate: true`).
+
+The verdict never turns a red green: `red` is always `true`. `tracegate train run`
+consults it before bisecting or rejecting, gates both halves before going deeper so
+that siblings are seen early, and stops on `do-not-bisect` with nothing landed or
+rejected and the queue kept. `--no-verdict` bisects regardless. Another train script
+sets the two environment variables on its gate and runs `red verdict --head`.
 
 ## Conductor
 

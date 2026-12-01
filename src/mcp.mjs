@@ -60,6 +60,13 @@ const READ_TOOLS = [
     run: async ({ id }) => (await import('./red.mjs')).readPacket(id),
   },
   {
+    name: 'red_verdict',
+    description: 'Whether a merge train should bisect a red gate: `bisect`, `do-not-bisect:load` (every failing file passed when re-run alone, and the machine was contended) or `do-not-bisect:environment` (a sibling half of the same train failed on exactly the same files), with the reason and each file\'s class (real, load, unexplained-pass-alone, unchecked). Give a packet `id`, or a gate `head` (and its `train` id). The run is red either way.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' }, head: { type: 'string' }, train: { type: 'string' } }, additionalProperties: false },
+    annotations: { readOnlyHint: true },
+    run: async ({ id, head, train }) => { const r = await import('./red.mjs'); return id ? r.packetVerdict(id) : r.gateVerdict({ head, trainId: train ?? null }); },
+  },
+  {
     name: 'deps_runs',
     description: 'Recent lockfile runs (newest first): one dependency packet each, with how many packages changed and how many files failed, and whether a prediction was recorded. Read one with read_deps.',
     inputSchema: { type: 'object', properties: { n: { type: 'integer', minimum: 1, maximum: 200, default: 20 } }, additionalProperties: false },

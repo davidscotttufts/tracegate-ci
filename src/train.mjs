@@ -15,17 +15,25 @@
 //                on its old value. A target that moved since the batch was built
 //                invalidates the train: nothing lands. A branch checked out in a
 //                worktree is fast-forwarded there, and only when it is clean.
-//   5. bisect    red: split the batch in halves and gate the first, then the
-//                second on top of whatever landed. A single red PR is rejected.
-//                Each level halves the batch, so it ends after at most 2n − 1 gates.
+//   5. bisect    red: first ask the red packets (red.mjs `gateVerdict`) whether a
+//                culprit can be isolated at all. `do-not-bisect:load` (every failing
+//                file passes alone, under contention) or `do-not-bisect:environment`
+//                (two sibling halves red on the same files) STOPS the train: nothing
+//                more lands or is rejected, the queue is kept. Otherwise split the
+//                batch in halves and gate BOTH (the second on top of whatever the
+//                first landed) before going deeper, so the sibling rule can fire
+//                early. A single red PR is rejected. At most 2n − 1 gates.
+//                `--no-verdict` bisects regardless.
 //   6. outcome   which PRs were red goes to `conductor outcome`, so
 //                `conductor score` measures what the advice saved.
 // INVARIANTS (test/train.mjs): a red PR never lands; the target only ever points
-// at a commit whose exact tree was gated green; a moved target lands nothing.
+// at a commit whose exact tree was gated green; a moved target lands nothing; a
+// verdict can stop a train, never land anything.
 // Pushing is opt-in (`--push`), never the default.
 //
 // The queue is `trainq-<host>.tsv`, append-only: add, drop, landed, rejected.
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,6 +42,7 @@ import { claim as busClaim, release as busRelease, warnings as busWarnings } fro
 import { trainAdvice, trainOutcome } from './conductor.mjs';
 import { ctx, git, lane } from './config.mjs';
 import { appendTsv, ledgerDir, readTsv } from './ledger.mjs';
+import { gateVerdict } from './red.mjs';
 
 export const TRAINQ_HEADER = ['at', 'pr', 'ref', 'sha', 'target', 'event', 'note'];
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.mjs');
@@ -120,8 +129,9 @@ function remove(dir) {
 }
 
 /** Run the gate in `dir`; true when it exits 0. */
-function gate(dir, o, label) {
-  const env = { ...process.env, TRACEGATE_TRAIN: label };
+function gate(dir, o, label, trainId, prs) {
+  // The train id and the PRs let a red packet name its siblings (red.mjs verdict).
+  const env = { ...process.env, TRACEGATE_TRAIN: label, TRACEGATE_TRAIN_ID: trainId, TRACEGATE_TRAIN_PRS: prs.map((p) => p.pr).join(',') };
   delete env.TRACEGATE_ROOT; // the gate works on the worktree, not the caller's checkout
   const cmd = o.gate && o.gate !== true ? ['sh', '-c', o.gate] : [process.execPath, CLI, 'run', ...(o.lane && o.lane !== true ? ['--lane', o.lane] : [])];
   const leased = o['no-lease'] || process.env.TRACEGATE_LEASE ? cmd
@@ -147,7 +157,8 @@ export function run(o = {}) {
   const target = o.target && o.target !== true ? o.target : 'main';
   const say = o.quiet ? () => {} : (m) => console.log(`tracegate train: ${m}`);
   const unlock = lock();
-  const out = { target, landed: [], rejected: [], gates: 0, invalidated: null, advice: null };
+  const out = { target, landed: [], rejected: [], gates: 0, invalidated: null, stopped: null, advice: null };
+  const trainId = `${ctx().host}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
   let lease = null; let tip = null;
   try {
     const q = queue(target);
@@ -168,45 +179,66 @@ export function run(o = {}) {
     } catch (e) { say(`no advice (${e.message}); one batch.`); }
     const batches = [...q.filter((p) => alone.includes(p.pr)).map((p) => [p]), q.filter((p) => !alone.includes(p.pr))].filter((b) => b.length);
     const reject = (p, why) => { appendTsv('trainq-', TRAINQ_HEADER, [now(), p.pr, p.ref, p.sha, target, 'rejected', why]); out.rejected.push({ pr: p.pr, why }); say(`${p.pr} rejected: ${why}`); };
-    // Gate `prs` on top of `tip`; land on green, bisect on red. Returns the new tip.
-    const step = (prs) => {
-      if (!prs.length || out.invalidated) return;
+    const halted = () => out.invalidated || out.stopped;
+    // Gate `prs` on top of `tip`; land on green. Returns the red gate ({ merged,
+    // head }) or null (green, conflicts only, or the train stopped).
+    const gateOnce = (prs) => {
+      if (!prs.length || halted()) return null;
       const b = build(tip, prs, `${out.gates + 1}`);
       try {
         for (const p of b.conflicts) reject(p, 'merge conflict');
-        if (!b.merged.length) return;
+        if (!b.merged.length) return null;
         const label = `${target}+${b.merged.map((p) => p.pr).join('+')}`;
         out.gates++;
         say(`gate ${out.gates}: ${b.merged.map((p) => p.pr).join(', ')} on ${tip.slice(0, 9)}`);
-        if (gate(b.dir, o, label)) {
+        if (gate(b.dir, o, label, trainId, b.merged)) {
           const tree = gitIn(b.dir, 'rev-parse', `${b.head}^{tree}`).stdout.trim();
           const why = land(target, tip, b.head);
-          if (why) { out.invalidated = why; say(`not landed: ${why}. The train stops; the queue is kept.`); return; }
+          if (why) { out.invalidated = why; say(`not landed: ${why}. The train stops; the queue is kept.`); return null; }
           tip = b.head;
           for (const p of b.merged) { appendTsv('trainq-', TRAINQ_HEADER, [now(), p.pr, p.ref, p.sha, target, 'landed', `${b.head.slice(0, 12)} tree ${tree.slice(0, 12)}`]); out.landed.push(p.pr); }
           say(`landed ${b.merged.map((p) => p.pr).join(', ')}: ${target} is ${b.head.slice(0, 9)}`);
-          return;
+          return null;
         }
-        if (b.merged.length === 1) { reject(b.merged[0], `red gate at ${b.head.slice(0, 12)}`); return; }
-        const half = Math.ceil(b.merged.length / 2);
-        say(`red: bisecting ${b.merged.length} PRs`);
-        remove(b.dir); b.dir = null;
-        step(b.merged.slice(0, half));
-        step(b.merged.slice(half));
-      } finally { if (b.dir) remove(b.dir); }
+        return { merged: b.merged, head: b.head };
+      } finally { remove(b.dir); }
     };
-    for (const batch of batches) step(batch);
-    if (out.advice) { try { trainOutcome({ id: out.advice, red: out.rejected.filter((r) => r.why.startsWith('red')).map((r) => r.pr).join(',') || true }); } catch { /* scoring only */ } }
+    // Before bisecting a red gate (or rejecting a lone PR), ask its red packets
+    // whether a culprit can be isolated. A do-not-bisect verdict stops the train;
+    // it never lands anything.
+    const mayBisect = (r) => {
+      if (o['no-verdict']) return true;
+      let v; try { v = gateVerdict({ head: r.head, trainId }); } catch (e) { say(`no verdict (${e.message}); bisecting.`); return true; }
+      if (v.verdict === 'bisect') return true;
+      out.stopped = { verdict: v.verdict, reason: v.reason, head: r.head, prs: r.merged.map((p) => p.pr), packets: v.packets.map((p) => p.id) };
+      say(`red, NOT bisected: ${v.verdict} at ${r.head.slice(0, 9)} (${r.merged.map((p) => p.pr).join(', ')}): ${v.reason}. The train stops; nothing is rejected and the queue is kept.`);
+      return false;
+    };
+    const bisect = (r) => {
+      if (!r || halted() || !mayBisect(r)) return;
+      if (r.merged.length === 1) { reject(r.merged[0], `red gate at ${r.head.slice(0, 12)}`); return; }
+      const half = Math.ceil(r.merged.length / 2);
+      say(`red: bisecting ${r.merged.length} PRs`);
+      // Both halves are gated before either is bisected further, so two sibling
+      // halves red on the same files are seen (do-not-bisect:environment) before
+      // any PR is rejected.
+      const a = gateOnce(r.merged.slice(0, half));
+      const b = gateOnce(r.merged.slice(half));
+      bisect(a); bisect(b);
+    };
+    for (const batch of batches) bisect(gateOnce(batch));
+    // A stopped train found no culprit, so it says nothing about the advice.
+    if (out.advice && !out.stopped) { try { trainOutcome({ id: out.advice, red: out.rejected.filter((r) => r.why.startsWith('red')).map((r) => r.pr).join(',') || true }); } catch { /* scoring only */ } }
     if (o.push && out.landed.length && !out.invalidated) {
       const r = gitIn(ctx().root, 'push', o.remote && o.remote !== true ? o.remote : 'origin', `${tip}:refs/heads/${target}`);
       out.pushed = r.status === 0; say(r.status === 0 ? `pushed ${target}` : `push failed: ${r.stderr.trim()}`);
     }
-    say(`${out.landed.length} landed, ${out.rejected.length} rejected, ${out.gates} gate(s)${out.invalidated ? `, stopped: ${out.invalidated}` : ''}.`);
+    say(`${out.landed.length} landed, ${out.rejected.length} rejected, ${out.gates} gate(s)${out.invalidated ? `, stopped: ${out.invalidated}` : ''}${out.stopped ? `, stopped: ${out.stopped.verdict}` : ''}.`);
     return out;
   } finally {
     if (lease) {
       let tree; try { tree = git('rev-parse', `${tip}^{tree}`).trim(); } catch { /* the result still goes out */ }
-      busRelease(lease, { result: out.invalidated ? `stopped: ${out.invalidated}` : `${out.landed.length} landed, ${out.rejected.length} rejected`, tree, landed: out.landed, rejected: out.rejected.map((r) => r.pr) });
+      busRelease(lease, { result: out.invalidated ? `stopped: ${out.invalidated}` : out.stopped ? `stopped: ${out.stopped.verdict}` : `${out.landed.length} landed, ${out.rejected.length} rejected`, tree, landed: out.landed, rejected: out.rejected.map((r) => r.pr) });
     }
     unlock();
   }
@@ -221,6 +253,6 @@ export function train(sub, o) {
   if (sub === 'add') { const r = add(o); console.log(`tracegate train: ${r.pr} queued for ${r.target} at ${r.sha.slice(0, 12)}`); return 0; }
   if (sub === 'drop') { drop(o); console.log(`tracegate train: ${o.pr} dropped`); return 0; }
   if (sub === 'status') { const s = status(o); console.log(o.json ? JSON.stringify(s, null, 2) : [`queued (${s.queued.length}):`, ...s.queued.map((p) => `  ${p.pr.padEnd(16)} ${p.sha} → ${p.target}  (${p.ref})`), 'recent:', ...s.recent.map((r) => `  ${r.at}  ${r.pr.padEnd(16)} ${r.event}${r.note ? `  ${r.note}` : ''}`)].join('\n')); return 0; }
-  if (sub === 'run') { const r = run(o); if (o.json) console.log(JSON.stringify(r, null, 2)); return r.invalidated || r.rejected.length ? 1 : 0; }
-  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--push] [--json]');
+  if (sub === 'run') { const r = run(o); if (o.json) console.log(JSON.stringify(r, null, 2)); return r.invalidated || r.stopped || r.rejected.length ? 1 : 0; }
+  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--push] [--json]');
 }

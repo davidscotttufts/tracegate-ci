@@ -29,7 +29,10 @@ test runs on this machine so they do not starve each other.
 - A **MISS** is a file Tracegate predicted safe to skip that then failed. Report it. Don't
   dismiss it.
 - A red run leaves a packet: `npx tracegate red list` and `red show <id>`, or the
-  `red_runs` / `read_red` MCP tools.
+  `red_runs` / `read_red` MCP tools. Each failing file was re-run alone; its `class`
+  says `real`, `load`, `unexplained-pass-alone` (escalate, never a flake) or
+  `unchecked`. Before bisecting a red merge train, read `npx tracegate red verdict
+  <id>` (or the `red_verdict` tool): `do-not-bisect` means no PR can be isolated.
 
 ## Landing changes
 
