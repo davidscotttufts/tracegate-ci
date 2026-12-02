@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.1 (2026-12-02)
+
 Fixed:
 - `tracegate doctor --canary` records a test under the lane's `src` first. It took the
   first tracked test-shaped file, so a Playwright `e2e/*.spec.ts` beside Vitest unit tests
