@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 2026-11-27, after version 0.10.6. What has shipped is in the [changelog](CHANGELOG.md);
+Updated 2026-11-27, after version 0.11.0. What has shipped is in the [changelog](CHANGELOG.md);
 the research behind the design is in [docs/background.md](docs/background.md).
 
 ## Where it stands

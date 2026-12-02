@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.0 (2026-12-02)
+
 Added (solo re-checks of every red, and a bisect verdict):
 - A red `tracegate run` now re-runs each failing file alone at the same tree, not only
   Tracegate MISSES. Bounded by `red.recheck` (`maxFiles` 10, `timeoutS` 300,

@@ -216,7 +216,7 @@ is granted the widest width in `[minTokens, need]` that fits.
 | `observe` (I10): register work coordinated elsewhere, never waiting | 0.4.0 | The way to adopt the broker beside existing locks. |
 | `observe --yield` (I11): an observed gate holds off preemptible work | 0.5.0 | |
 | `lease --jobserver` | 0.5.0 | Tested through a real lease; not yet measured on a mixed workload with make ≥ 4.4. |
-| One broker per machine (§10), the protocol handshake (§5.2), `lease --on-demand` (I12) | after 0.10.6 | Each sabotage-witnessed in `test/broker.mjs`. |
+| One broker per machine (§10), the protocol handshake (§5.2), `lease --on-demand` (I12) | 0.11.0 | Each sabotage-witnessed in `test/broker.mjs`. |
 | Recurring night windows for deploys | — | The next phase (ROADMAP). On-demand leases will be exempt. |
 | Footprint-partitioned trains | — | Waits for the Conductor's false-independence rate. |
 
