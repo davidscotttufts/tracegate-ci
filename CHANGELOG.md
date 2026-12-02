@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Fixed:
+- `tracegate doctor --canary` records a test under the lane's `src` first. It took the
+  first tracked test-shaped file, so a Playwright `e2e/*.spec.ts` beside Vitest unit tests
+  was chosen and the canary reported "nothing recorded" for a healthy recorder (openwop-app's
+  frontend lane, 2026-12-02). No test under `src` falls back to the first in the lane.
+
 ## 0.11.0 (2026-12-02)
 
 Added (solo re-checks of every red, and a bisect verdict):
