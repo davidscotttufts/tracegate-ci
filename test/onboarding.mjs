@@ -75,6 +75,12 @@ fs.writeFileSync(path.join(run, 'raw', 'a.json'), JSON.stringify({ testFile: 't'
 const s = seamShare(run);
 check('canary: a module whose compiled text is missing counts as unmapped, a mapped one as mapped', s.mapped === 1 && s.unmapped === 2, JSON.stringify(s));
 
+// ── the canary's file ───────────────────────────────────────────────────────
+const lane = ['web/e2e/a11y.spec.ts', 'web/scripts/__tests__/b.test.ts', 'web/src/x.ts', 'web/src/a/b.test.tsx', 'web/node_modules/m/z.test.ts'];
+check('canary: a test under the lane\'s src is chosen over an earlier e2e spec', ini.canaryFile(lane, 'web/src/') === 'web/src/a/b.test.tsx', String(ini.canaryFile(lane, 'web/src/')));
+check('canary: no test under src falls back to the first test in the lane', ini.canaryFile(['web/e2e/a.spec.ts', 'web/lib/b.ts'], 'web/src/') === 'web/e2e/a.spec.ts');
+check('canary: node_modules never, and no test at all is null', ini.canaryFile(['web/node_modules/m/z.test.ts', 'web/src/a.ts'], 'web/src/') === null);
+
 // ── the lease-guard hook ────────────────────────────────────────────────────
 const yes = () => true;
 const blocks = (cmd, env = {}, has = yes) => verdict(cmd, { cwd: repo, env, hasTracegate: has }) !== null;
