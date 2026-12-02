@@ -182,13 +182,25 @@ function doctorJest(ln, o, say) {
   if (o.canary && v && wired) canary(ln, say);
 }
 
+/**
+ * The test file the canary records: the first tracked test under the lane's source
+ * directory, else the first anywhere in the lane. A lane can track test-shaped files its
+ * runner never includes — a Playwright `e2e/*.spec.ts` beside Vitest unit tests sorts
+ * first, and the canary then reported "nothing recorded" for a healthy recorder
+ * (openwop-app's frontend lane, 2026-12-02). Tests under `src` are the ones the
+ * predictor maps, so they are the ones worth checking.
+ */
+export function canaryFile(files, srcPrefix = '') {
+  const tests = files.filter((f) => f && isTestFile(f) && !f.split('/').includes('node_modules'));
+  return (srcPrefix && tests.find((f) => f.startsWith(srcPrefix))) || tests[0] || null;
+}
+
 /** Record ONE test file and check that the modules it loaded map to source. */
 function canary(ln, say) {
   const c = ctx();
   const laneAbs = path.join(c.root, ln.dir);
-  const tests = git('ls-files', '--', ln.dir || '.').split('\n').filter((f) => f && isTestFile(f) && !f.split('/').includes('node_modules'));
-  if (!tests.length) { say(WARN, 'canary: no tracked test file in the lane'); return; }
-  const file = tests[0];
+  const file = canaryFile(git('ls-files', '--', ln.dir || '.').split('\n'), ln.srcPrefix);
+  if (!file) { say(WARN, 'canary: no tracked test file in the lane'); return; }
   const run = fs.mkdtempSync(path.join(os.tmpdir(), `tracegate-canary-`));
   try {
     const r = spawnSync(process.execPath, [runnerOf(ln).bin(laneAbs), ...(ln.runner === 'jest' ? [] : ['run']), ...runnerOf(ln).filesArgs([path.join(c.root, file)])], {
