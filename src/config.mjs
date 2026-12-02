@@ -57,7 +57,16 @@ export const DEFAULTS = Object.freeze({
   // Phase 1b: an escalated `real` opinion on a MISS, at or above this confidence,
   // raises the runner's `flake` to `hole` (the stricter verdict wins; a person's
   // later triage still has the last word).
-  red: { escalate: true, escalateMinConfidence: 0.7 },
+  red: {
+    escalate: true, escalateMinConfidence: 0.7,
+    // Phase 1c: a red run re-runs each failing file alone at the same tree. Misses
+    // are always re-run; other files up to maxFiles, each within timeoutS, all
+    // within budgetS. `mode: 'off'` (or TRACEGATE_RED_RECHECK=off) re-runs misses only.
+    recheck: { mode: 'on', maxFiles: 10, timeoutS: 300, budgetS: 900 },
+    // When a pass alone counts as `load` (red.mjs contentionOf). Free swap counts
+    // only where the OS gives no memory-pressure level.
+    contention: { loadPerCore: 1.5, swapFreeMinMB: 1024 },
+  },
   // Phase 3: on a lockfile change, a test whose footprint loaded no changed
   // package keeps its verdict. `auto` enforces that only after `bar` lockfile runs
   // scored it with no failure among the files it would have reused.
@@ -161,7 +170,9 @@ export function ctx() {
     commonDir: common,
     daemon: cfg.daemon ?? null, // `tracegate daemon` reads it (src/daemon.mjs)
     broker: cfg.broker ?? null, // the broker reads it (src/broker/paths.mjs)
-    red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}) },
+    red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}),
+      recheck: { ...DEFAULTS.red.recheck, ...(cfg.red?.recheck ?? {}), ...(process.env.TRACEGATE_RED_RECHECK ? { mode: process.env.TRACEGATE_RED_RECHECK } : {}) },
+      contention: { ...DEFAULTS.red.contention, ...(cfg.red?.contention ?? {}) } },
     deps: { ...DEFAULTS.deps, ...(cfg.deps ?? {}), bar: { ...DEFAULTS.deps.bar, ...(cfg.deps?.bar ?? {}) }, ...(process.env.TRACEGATE_DEPS ? { mode: process.env.TRACEGATE_DEPS } : {}) },
     conductor: { ...DEFAULTS.conductor, ...(cfg.conductor ?? {}), ...(process.env.TRACEGATE_CONDUCTOR ? { mode: process.env.TRACEGATE_CONDUCTOR } : {}) },
     silence: { ...DEFAULTS.silence, ...(cfg.silence ?? {}), ...(process.env.TRACEGATE_SILENCE ? { mode: process.env.TRACEGATE_SILENCE } : {}) },

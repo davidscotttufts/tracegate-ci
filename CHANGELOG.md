@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+Added (solo re-checks of every red, and a bisect verdict):
+- A red `tracegate run` now re-runs each failing file alone at the same tree, not only
+  Tracegate MISSES. Bounded by `red.recheck` (`maxFiles` 10, `timeoutS` 300,
+  `budgetS` 900; misses always run). `TRACEGATE_RED_RECHECK=off` restores misses-only.
+- Red packets are `v: 2`. Per file: `solo` ({ result, ms }), the failing run's `ms`, and
+  a `class`: `real`, `load`, `unexplained-pass-alone` or `unchecked`. Per packet:
+  `machine` at failure (load, cores, free memory, free swap, memory pressure),
+  `contention` ({ contended, why }), `recheck` (the cap and what it skipped) and `train`
+  ({ id, label, prs }). A pass alone on a quiet machine is never called a flake.
+- `tracegate red verdict <id> | --head <ref> [--train id] [--json]` and the read-only MCP
+  tool `red_verdict`: `bisect`, `do-not-bisect:load` or `do-not-bisect:environment`
+  (two sibling halves of one train red on the same files). It never turns red green.
+- Runner adapters' `spawn` takes `{ timeoutMs }`.
+
+Changed (the merge train):
+- `tracegate train run` gates both halves of a red batch before bisecting either, and
+  consults the verdict before bisecting or rejecting. On `do-not-bisect` it stops:
+  nothing more lands or is rejected, the queue is kept, and it exits 1 with `stopped`.
+  `--no-verdict` bisects as before. MEASURED (2026-12-01, a consumer's train): about 5 h
+  of the machine's one heavy slot spent bisecting halves that were all red on the same
+  load-sensitive files, each of which passed alone; and an 8-PR train red in every half
+  on one test the launcher's environment broke.
+
 Added (the per-PR bar as one command):
 - `tracegate pr [--base <ref>] [--head <ref>] [--post-status] [--repo <owner/name>]
   [--sha <sha>]`. For `base...head` (default: the merge-base with `origin/main`, or

@@ -93,6 +93,33 @@ const tip = g('rev-parse', 'main');
 const r6 = T.run(opts);
 check('four red PRs: all rejected, main unchanged, at most 7 gates', r6.rejected.length === 4 && r6.landed.length === 0 && g('rev-parse', 'main') === tip && r6.gates <= 7, JSON.stringify(r6));
 
+// ── the red packets' verdict, consulted before bisecting (red.mjs) ──────────
+// A gate that always fails on the same file whatever it merges, and leaves a red
+// packet for it, as `tracegate run` would. MODE=load also records that the file
+// passed alone on a contended machine.
+const redGate = path.join(tmp, 'red-gate.mjs');
+fs.writeFileSync(redGate, `
+import { execSync } from 'node:child_process'; import fs from 'node:fs'; import path from 'node:path';
+const root = execSync('git rev-parse --show-toplevel', { encoding: 'utf8' }).trim();
+const run = fs.mkdtempSync(path.join(${JSON.stringify(tmp)}, 'run-'));
+fs.writeFileSync(path.join(run, 'results.json'), JSON.stringify({ testResults: [{ name: path.join(root, 'test/env.test.ts'), status: 'failed', assertionResults: [{ fullName: 'env', status: 'failed', failureMessages: ['boom'] }] }] }));
+const red = await import(${JSON.stringify(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'src', 'red.mjs'))});
+const load = process.env.MODE === 'load';
+red.writePacket({ lane: 'app', run, machine: { cores: 8, load1: 1, loadPerCore: 0.1, pressure: 'normal' },
+  solo: load ? { results: { 'test/env.test.ts': { result: 'passed', ms: 5 } }, cap: { ran: 1, skipped: [], capHit: false, why: [] } } : null });
+process.exit(1);
+`);
+g('checkout', '-q', 'main');
+for (const n of ['a', 'b', 'c', 'd']) { branch(`env-${n}`, `src/env-${n}.txt`, `${n}\n`); T.add({ pr: `env-${n}` }); }
+const envTip = g('rev-parse', 'main');
+const r7 = T.run({ ...opts, gate: `node ${JSON.stringify(redGate)}` });
+check('same reds in both sibling halves: do-not-bisect:environment stops the train after 3 gates', r7.stopped?.verdict === 'do-not-bisect:environment' && r7.gates === 3, JSON.stringify(r7));
+check('...nothing is rejected or landed, main is unchanged, the queue is kept', r7.rejected.length === 0 && r7.landed.length === 0 && g('rev-parse', 'main') === envTip && T.queue().filter((q) => q.pr.startsWith('env-')).length === 4, JSON.stringify(r7));
+const r8 = T.run({ ...opts, gate: `MODE=load TRACEGATE_CONTENDED=1 node ${JSON.stringify(redGate)}` });
+check('every failing file passes alone under contention: do-not-bisect:load stops at the first gate', r8.stopped?.verdict === 'do-not-bisect:load' && r8.gates === 1 && r8.rejected.length === 0, JSON.stringify(r8));
+const r9 = T.run({ ...opts, gate: `node ${JSON.stringify(redGate)}`, 'no-verdict': true });
+check('--no-verdict bisects regardless (every PR rejected)', !r9.stopped && r9.rejected.length === 4, JSON.stringify(r9));
+
 // ── one train at a time ─────────────────────────────────────────────────────
 const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
 fs.writeFileSync(path.join(ledger, 'train.lock'), String(sleeper.pid));

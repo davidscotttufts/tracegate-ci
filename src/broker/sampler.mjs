@@ -11,7 +11,7 @@
 // TRACEGATE_BROKER_SAMPLE_FILE=<json> replaces the OS readings with a file (tests,
 // and rehearsing a policy against a recorded sample). Its fields are those of
 // the object `sample()` returns; `trees` maps a pid to its tree's RSS in MB.
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 
@@ -69,6 +69,20 @@ export function parseCgroupCpu(text) {
 export function parseVmstatLinux(text) {
   const m = /^pswpin (\d+)$/m.exec(text ?? '');
   return m ? Number(m[1]) : null;
+}
+
+/** `sysctl -n vm.swapusage` (macOS) → { swapTotalMB, swapFreeMB }. Pure. */
+export function parseSwapUsage(text) {
+  const mb = (k) => { const m = new RegExp(`${k} = ([\\d.]+)M`).exec(text ?? ''); return m ? Math.round(Number(m[1])) : null; };
+  const total = mb('total'), free = mb('free');
+  return total === null || free === null ? null : { swapTotalMB: total, swapFreeMB: free };
+}
+
+/** `/proc/meminfo` (Linux) → { swapTotalMB, swapFreeMB }. Pure. */
+export function parseSwapMeminfo(text) {
+  const kb = (k) => { const m = new RegExp(`^${k}:\\s+(\\d+) kB`, 'm').exec(text ?? ''); return m ? Number(m[1]) : null; };
+  const total = kb('SwapTotal'), free = kb('SwapFree');
+  return total === null || free === null ? null : { swapTotalMB: Math.round(total / 1024), swapFreeMB: Math.round(free / 1024) };
 }
 
 /** `pmset -g therm` (macOS) → CPU speed limit 0–100, or null when none is recorded. Pure. */
@@ -225,5 +239,38 @@ export async function sample(roots = []) {
     if (psOut) s.trees = treeRss(parsePs(psOut), roots); else errors.push('ps unreadable');
   }
   if (s.availMB === null && !errors.length) errors.push('available memory unreadable');
+  return s;
+}
+
+/**
+ * One synchronous reading for a red packet: the machine at the moment a run
+ * failed. Unlike sample() it blocks (a few ms; each command is bounded), because
+ * the packet is written in a synchronous path. Returns { cores, load1, loadPerCore,
+ * freeMB, pressure, swapTotalMB, swapFreeMB, source, errors }; a reading it could
+ * not take is null and named in `errors`, never guessed.
+ */
+export function snapshotSync() {
+  const file = process.env.TRACEGATE_BROKER_SAMPLE_FILE;
+  if (file) {
+    try { const f = JSON.parse(fs.readFileSync(file, 'utf8')); return { cores: null, load1: null, loadPerCore: null, freeMB: null, pressure: null, swapTotalMB: null, swapFreeMB: null, errors: [], ...f, source: 'file' }; }
+    catch (e) { return { cores: null, load1: null, loadPerCore: null, freeMB: null, pressure: null, swapTotalMB: null, swapFreeMB: null, source: 'file', errors: [`sample file: ${e.message}`] }; }
+  }
+  const errors = [];
+  const cores = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  const load1 = +os.loadavg()[0].toFixed(2);
+  const s = { cores, load1, loadPerCore: +(load1 / cores).toFixed(2), freeMB: Math.round(os.freemem() / MB), pressure: null, swapTotalMB: null, swapFreeMB: null, source: process.platform, errors };
+  const sh = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+  if (process.platform === 'darwin') {
+    const n = Number(sh('sysctl', ['-n', 'kern.memorystatus_vm_pressure_level']));
+    s.pressure = n >= 4 ? 'critical' : n >= 2 ? 'warn' : n === 1 ? 'normal' : null;
+    const sw = parseSwapUsage(sh('sysctl', ['-n', 'vm.swapusage']));
+    if (sw) Object.assign(s, sw); else errors.push('vm.swapusage unreadable');
+  } else if (process.platform === 'linux') {
+    const psi = parsePsi(readText('/sys/fs/cgroup/memory.pressure') ?? readText('/proc/pressure/memory'));
+    s.pressure = psi === null ? null : psi >= 20 ? 'critical' : psi >= 5 ? 'warn' : 'normal';
+    const sw = parseSwapMeminfo(readText('/proc/meminfo'));
+    if (sw) Object.assign(s, sw); else errors.push('/proc/meminfo swap unreadable');
+  }
+  if (s.pressure === null) errors.push('memory pressure unreadable');
   return s;
 }

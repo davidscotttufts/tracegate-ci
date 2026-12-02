@@ -55,13 +55,14 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node test/selftest.mjs && node test/broker.mjs && node test/adaptive.mjs && node test/red.mjs && node test/deps.mjs && node test/conductor.mjs && node test/jobserver.mjs && node test/onboarding.mjs && node test/evidence.mjs && node test/train.mjs && node test/bus.mjs && node test/daemon.mjs && node test/silence.mjs && node test/attest.mjs && node test/jest.mjs && node test/role.mjs && node test/pr.mjs",
+    "test": "node test/selftest.mjs && node test/broker.mjs && node test/adaptive.mjs && node test/red.mjs && node test/recheck.mjs && node test/deps.mjs && node test/conductor.mjs && node test/jobserver.mjs && node test/onboarding.mjs && node test/evidence.mjs && node test/train.mjs && node test/bus.mjs && node test/daemon.mjs && node test/silence.mjs && node test/attest.mjs && node test/jest.mjs && node test/role.mjs && node test/pr.mjs",
     "test:sabotage": "node test/sabotage.mjs",
     "test:e2e": "bash examples/e2e.sh",
     "test:e2e-jest": "SAMPLE=sample-repo-jest STRICT_SEAM=1 bash examples/e2e.sh",
     "test:broker": "node test/broker.mjs",
     "test:adaptive": "node test/adaptive.mjs",
     "test:red": "node test/red.mjs",
+    "test:recheck": "node test/recheck.mjs",
     "test:deps": "node test/deps.mjs",
     "test:conductor": "node test/conductor.mjs",
     "test:jobserver": "node test/jobserver.mjs",

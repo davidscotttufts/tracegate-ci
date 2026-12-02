@@ -3,7 +3,7 @@
 // A runner adapter answers five questions, and nothing outside src/runners/ asks
 // a runner anything else:
 //   list(ln)                   the lane's test files, from the runner itself
-//   spawn(ln, args, env)       run it; the exit code is the runner's
+//   spawn(ln, args, env, {timeoutMs})  run it; the exit code is the runner's (TIMED_OUT if killed)
 //   recordArgs(run)            arguments for a recorded run (reporters, results file)
 //   filesArgs(files)           arguments that run exactly these test files
 //   workersArg(n) / hasWorkersArg(args)   size it to a broker grant
@@ -35,8 +35,12 @@ export function list(ln) {
   return JSON.parse(out.slice(out.indexOf('['))).map((e) => e.file);
 }
 
-export function spawn(ln, args, env) {
-  const r = spawnSync(process.execPath, [bin(laneAbs(ln)), 'run', ...args], { cwd: laneAbs(ln), stdio: 'inherit', env: { ...process.env, ...env } });
+export const TIMED_OUT = 124; // as timeout(1) exits
+
+// `timeoutMs` bounds a solo re-check; a run killed by it exits TIMED_OUT.
+export function spawn(ln, args, env, { timeoutMs } = {}) {
+  const r = spawnSync(process.execPath, [bin(laneAbs(ln)), 'run', ...args], { cwd: laneAbs(ln), stdio: 'inherit', env: { ...process.env, ...env }, ...(timeoutMs ? { timeout: timeoutMs, killSignal: 'SIGKILL' } : {}) });
+  if (r.error?.code === 'ETIMEDOUT') return TIMED_OUT;
   return r.status ?? 1;
 }
 

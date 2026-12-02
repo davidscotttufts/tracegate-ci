@@ -5,7 +5,9 @@
 //   2. select   which files must run (a failure here runs the whole lane and records nothing)
 //   3. vitest   with the recorder on, the selection (under enforce) and a JSON reporter
 //   4. report   prediction vs reality; misses logged, failing files' footprints dropped
-//   5. recheck  each MISS re-run ONCE, alone, at the same tree; a pass is triaged `flake`
+//   5. recheck  each failing file re-run ONCE, alone, at the same tree (bounded by
+//               red.recheck; every MISS always). A MISS that passes is triaged `flake`;
+//               every file gets a class in the red packet (red.mjs)
 //   6. ingest   footprints of green files, only if HEAD did not move during the run
 //   7. full     a green whole-lane run is recorded as a complete full run
 // After report, the silence guard (silence.mjs) checks the change for skipped,
@@ -21,20 +23,22 @@ import { rank, recentFailures, scoreOrder } from './conductor.mjs';
 import { ctx, git, lane, lockfileOf } from './config.mjs';
 import { lockDiff, writeDepsPacket } from './deps.mjs';
 import { effectiveMode, fullDone, head, ingest, loadResults, report, savings, savingsLine, select, triage } from './predictor.mjs';
-import { writePacket } from './red.mjs';
+import { snapshotSync } from './broker/sampler.mjs';
+import { recheckAlone, verdict, writePacket } from './red.mjs';
 import { runnerOf } from './runners/index.mjs';
 import * as vitestAdapter from './runners/vitest.mjs';
+import { TIMED_OUT } from './runners/vitest.mjs';
 import { guard } from './silence.mjs';
 import { recordGreen } from './attest.mjs';
 
 export const vitestBin = vitestAdapter.bin;
 
-function vitest(ln, args, env) {
+function vitest(ln, args, env, opts) {
   const r = runnerOf(ln);
   // Under a broker lease (`tracegate lease -- tracegate run …`), size the runner to the grant.
   const tokens = Number(process.env.TRACEGATE_TOKENS);
   const workers = Number.isInteger(tokens) && tokens > 0 && !r.hasWorkersArg(args) ? [r.workersArg(tokens)] : [];
-  return r.spawn(ln, [...workers, ...args], env);
+  return r.spawn(ln, [...workers, ...args], env, opts);
 }
 
 export function runLane(o, userArgs) {
@@ -80,15 +84,35 @@ export function runLane(o, userArgs) {
     console.log(`\x1b[33mtracegate: ${runnerOf(ln).name} ran but the recorder wrote nothing — ${runnerOf(ln).setupHint}.\x1b[0m`);
   }
   const rep = report({ lane: ln.name, run });
-  // A footprint hole is a deterministic function of the tree, so it fails again
-  // alone and stays a MISS. One that passes alone is triaged a flake. The run
-  // stays red either way: the file did fail here.
+  // The machine as the run failed, before any re-run adds load of its own.
+  let machine = null;
+  if (rc !== 0) { try { machine = snapshotSync(); } catch { /* the packet takes its own */ } }
+  // Solo re-checks: each failing file once, alone, at the same tree. A footprint
+  // hole is a deterministic function of the tree, so it fails again alone and
+  // stays a MISS; a MISS that passes alone is triaged a flake (as before). For every
+  // file the result becomes a class in the red packet. The run stays red either
+  // way: the file did fail here.
+  const failing = [...results].filter(([, r]) => r.status === 'failed').map(([f]) => f);
+  const missList = rep?.misses ?? [];
+  const rcfg = c.red.recheck;
+  const H12 = (rep?.head ?? headAtStart).slice(0, 12);
+  const solo = recheckAlone({
+    files: [...new Set([...missList, ...(rcfg.mode === 'off' ? [] : failing)])], misses: missList,
+    maxFiles: rcfg.maxFiles, timeoutS: rcfg.timeoutS, budgetS: rcfg.budgetS,
+    exec: (f, timeoutMs) => {
+      console.log(`tracegate (${ln.name}): re-running ${missList.includes(f) ? 'the MISS ' : ''}${f} alone at ${H12} …`);
+      const t0 = Date.now();
+      const again = vitest(ln, runnerOf(ln).filesArgs([path.join(c.root, f)]), { TRACEGATE_RECORD: '' }, { timeoutMs });
+      return { rc: again, ms: Date.now() - t0, timedOut: again === TIMED_OUT };
+    },
+  });
+  if (solo.cap.capHit) console.log(`tracegate (${ln.name}): ${solo.cap.skipped.length} failing file(s) not re-run alone (${solo.cap.why.join('; ')}); they are classed \`unchecked\`.`);
   const rechecks = {};
-  for (const m of rep?.misses ?? []) {
-    console.log(`tracegate (${ln.name}): re-running the MISS ${m} alone at ${rep.head.slice(0, 12)} …`);
-    const again = vitest(ln, runnerOf(ln).filesArgs([path.join(c.root, m)]), { TRACEGATE_RECORD: '' });
-    rechecks[m] = again === 0 ? 'passed' : 'failed';
-    if (again === 0) {
+  for (const m of missList) {
+    rechecks[m] = solo.results[m]?.result ?? 'failed';
+    if (rechecks[m] === 'timeout') {
+      console.log(`\x1b[31mtracegate (${ln.name}): the MISS ${m} timed out alone after ${rcfg.timeoutS} s. Not triaged; the lane stays suspended.\x1b[0m`);
+    } else if (rechecks[m] === 'passed') {
       triage({ lane: ln.name, file: m, head: rep.head.slice(0, 12), verdict: 'flake' });
       console.log(`tracegate (${ln.name}): ${m} PASSED alone, so it is recorded as a flake and does not suspend the lane. Read its failure before believing that: a wrong argument whose assertion depends on timing can pass alone too. The run is still red.`);
     } else {
@@ -128,7 +152,12 @@ export function runLane(o, userArgs) {
   // only records; the one thing an opinion can do is escalate a MISS (Phase 1b).
   // TRACEGATE_RED=off skips it.
   if (rc !== 0 && process.env.TRACEGATE_RED !== 'off') {
-    try { const p = writePacket({ lane: ln.name, run, base: o.base, rechecks, silenced: silenced?.findings?.length ? silenced.findings : null }); console.log(`tracegate (${ln.name}): red packet ${p.id} — an agent can read it with \`tracegate red show ${p.id}\` or the MCP tool read_red.`); }
+    try {
+      const p = writePacket({ lane: ln.name, run, base: o.base, rechecks, solo, machine, silenced: silenced?.findings?.length ? silenced.findings : null });
+      console.log(`tracegate (${ln.name}): red packet ${p.id} — an agent can read it with \`tracegate red show ${p.id}\` or the MCP tool read_red.`);
+      const v = verdict(p, []);
+      console.log(`tracegate (${ln.name}): ${Object.entries(v.classes).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ') || 'no failing file'}${p.contention.contended ? ` (contended: ${p.contention.why.join('; ')})` : ''}. Bisect verdict: \`tracegate red verdict ${p.id}\`.`);
+    }
     catch (e) { console.log(`tracegate (${ln.name}): could not write the red packet (${e.message}); the run is red either way.`); }
   }
   const ing = ingest({ lane: ln.name, run, 'expect-head': headAtStart });
