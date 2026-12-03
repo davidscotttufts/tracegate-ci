@@ -29,8 +29,10 @@ and a hook that steers agents to `tracegate run`.
   verdict: `flake` if it fails on its own, `hole` if Tracegate missed an input.
 
   ```sh
-  npx tracegate triage --lane <lane> --file <test file> --head <commit> --verdict flake
+  npx tracegate triage --lane <lane> --file <test file> --head <sha12> --verdict flake
   ```
+
+  `--head` is the first 12 characters of the commit, as `tracegate run` printed it.
 
   Re-running the file alone a few times at that commit usually settles it.
 
