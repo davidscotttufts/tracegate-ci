@@ -97,7 +97,7 @@ tracegate lease --class gate --tokens 4 --est 900 --label "gate main@abc123" -- 
 |---|---|---|
 | I1 | **One queue, no cycles.** Waiters wait only on the broker, never on each other's signals | F1, F4, F6 |
 | I2 | **Nested requests run inside their parent.** A request carrying `TRACEGATE_LEASE` (set by the wrapper for every child) runs within the parent's tokens immediately. A holder can never queue behind itself | F2 |
-| I3 | **Liveness is the connection.** A lease lives exactly as long as its holder's socket; the kernel closes it on any death, SIGKILL included. No stale-lock cleanup exists to race | F7 |
+| I3 | **Liveness is the connection, and the holder.** A lease lives exactly as long as its holder's socket; the kernel closes it on any death, SIGKILL included. No stale-lock cleanup exists to race. When the **broker** dies instead (protocol 3), the next one keeps every running lease whose holder is still the same process, by pid and start time (`restore`), until that holder reattaches (`reattach`) or exits. A dead holder, a reused pid, or a lease from a log with no holder recorded is ended, never resurrected | F7 |
 | I4 | **Reservations are state, not messages.** A blocked head job gets a computed start time; it starts by itself when capacity frees. A deadline expires it with a logged reason | F3 |
 | I5 | **EASY backfill.** A later job may jump ahead only if it fits now and, by its duration estimate, ends before the head job's reservation. Preemptible jobs may always backfill, since they can be evicted | F8 |
 | I6 | **Preempt only preemptible work, across a priority gap of ≥ 10.** Lowest priority first; a running gate is never preempted | F1 (the daemon yields by rule, not by `pgrep`) |
@@ -131,7 +131,26 @@ to the child's process group and exits 75 (`EX_TEMPFAIL`). `--requeue` asks agai
 ### 5.2 Socket protocol
 
 Newline-delimited JSON over a unix socket. Requests:
-- `hello`, `request`, `release`, `cancel`, `status`, `explain`, `history`.
+- `hello`, `request`, `release`, `cancel`, `status`, `explain`, `history`, `reattach`
+  (protocol 3).
+
+**Protocol 3** adds what a broker restart needs. Every `enqueue` records its holder: the
+pid the client sent in `hello` and that process's start time, read by the broker (Linux
+`/proc/<pid>/stat`; elsewhere `ps -o lstart=` in UTC). A starting broker replays the log
+and, for each running lease, checks that the holder is the same process: kept
+(`restore`), or ended (`holder-exited`; `broker-restart` when no holder was recorded).
+Queued jobs are cancelled (`broker-restart`); a current `lease` asks again. A kept lease
+with no connection is checked every 3 s and ends when its holder exits. A current `lease`
+whose connection closes under a running command reconnects (starting a broker if none
+answers) and sends `reattach` with its lease id and fence; the broker accepts it only
+from the same holder process. On a broker older than protocol 3 the wrapper cannot
+reattach and says so loudly: the command keeps running without a lease, as before.
+
+| Upgrade case | What happens |
+|---|---|
+| Current broker restarts; an older client holds a lease | The lease is kept while the old client's process lives (it sent its pid in `hello`), and ends when it exits. The old client does not reattach, so preemption cannot reach it until it exits |
+| Older broker (≤ 0.11.1) restarts; a current client holds a lease | The old broker ends the lease (`broker-restart`); the client's `reattach` is refused, and it prints `the lease is LOST` and keeps the command running. Upgrade the broker |
+| Old log (no holders recorded) read by a current broker | Running leases end with `broker-restart`, as before |
 
 **Handshake (protocol 2).** A client's first message is `hello` with `protocol`, its
 `version`, `ledger`, `repo` and its own configured `capacity`. The broker answers with its
@@ -153,7 +172,7 @@ its own exit code, and names the fix (`tracegate broker stop`, or
 `TRACEGATE_BROKER_SCOPE=ledger` on purpose).
 
 Pushes from the broker:
-- `granted`, `queued`, `preempt`, `expired`.
+- `granted`, `queued`, `preempt`, `expired`; `reattached` answers a `reattach`.
 
 ### 5.3 MCP server (agents)
 
@@ -217,6 +236,7 @@ is granted the widest width in `[minTokens, need]` that fits.
 | `observe --yield` (I11): an observed gate holds off preemptible work | 0.5.0 | |
 | `lease --jobserver` | 0.5.0 | Tested through a real lease; not yet measured on a mixed workload with make ≥ 4.4. |
 | One broker per machine (§10), the protocol handshake (§5.2), `lease --on-demand` (I12) | 0.11.0 | Each sabotage-witnessed in `test/broker.mjs`. |
+| Leases survive a broker restart (I3, protocol 3) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
 | Recurring night windows for deploys | — | The next phase (ROADMAP). On-demand leases will be exempt. |
 | Footprint-partitioned trains | — | Waits for the Conductor's false-independence rate. |
 
@@ -231,9 +251,8 @@ on observe data.
 - [ ] **Remote runners:** each machine has its own broker. The release bus (0.10.0)
       lets two machines see each other's trains and deploys, but it only warns; no
       broker schedules another machine's work.
-- [ ] **Broker restart:** jobs from a previous broker instance are released with reason
-      `broker-restart`, and wrappers see their socket close. Should a wrapper re-attach
-      instead of failing its job? Today it keeps running its child and warns.
+- [x] **Broker restart:** a running lease survives a restart while its holder is the same
+      process, and the wrapper reattaches (§5.2, protocol 3). A queued request asks again.
 
 ## 9. Adaptive capacity
 
@@ -356,9 +375,7 @@ I1 ("one queue") held per repo and failed for the machine, which is what it is f
 | Set by | default | `TRACEGATE_BROKER_SCOPE=ledger` or `"broker": {"scope": "ledger"}` |
 
 `TRACEGATE_BROKER_DIR` and `TRACEGATE_BROKER_SOCKET` still win over either scope. A socket
-owned by another user is refused. The socket stays in the temp directory because of the
-~104-byte limit on macOS; `daemon install` carries `TMPDIR` so a scheduled tick finds the
-same socket as a shell.
+owned by another user is refused.
 
 **What stays per ledger.** Every `enqueue` carries the client's `ledger` and `repo`.
 Durations and memory are keyed by `(class, label, ledger)`: two repos' `gate main` are

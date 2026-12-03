@@ -60,7 +60,11 @@ export function hostCapacity() {
 // The socket protocol (docs/design/broker.md §5.2). Bump it when a client needs
 // something an older broker would silently ignore. 1: everything up to 0.10.x (its
 // brokers send no number). 2 (after 0.10.x): ledger/repo on requests, `onDemand`.
-export const PROTOCOL = 2;
+// 3 (after 0.11.1): `reattach` after a broker restart; leases survive a restart while
+// their holder lives.
+export const PROTOCOL = 3;
+// The first protocol whose broker keeps a running lease across its own restart.
+export const REATTACH_PROTOCOL = 3;
 // The oldest client protocol this broker serves. A client without a number is 1.
 export const MIN_CLIENT_PROTOCOL = 1;
 // A client that cannot use the broker on its socket exits with this (sysexits EX_PROTOCOL).

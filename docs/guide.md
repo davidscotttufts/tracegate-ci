@@ -282,6 +282,9 @@ tracegate explain j42      # why j42 waits, and when it starts
 { "broker": { "capacity": 8, "idleMinutes": 30, "classes": { "adhoc": { "priority": 35 } } } }
 ```
 
+A broker restart keeps the leases of holders that are still running, and `tracegate lease`
+reattaches to them.
+
 ### One broker for the machine
 
 - The broker's state is `$HOME/.tracegate/broker/<host>/`, and its socket is in the temp

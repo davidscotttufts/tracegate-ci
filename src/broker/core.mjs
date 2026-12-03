@@ -90,6 +90,9 @@ export function apply(st, ev) {
         priority: ev.priority ?? cls.priority, preemptible: ev.preemptible ?? cls.preemptible,
         state: 'queued', enqueuedAt: ev.at, enqueueSeq: st.seq, rank: st.seq, grantedAt: null, fence: null,
         granted: 0, nested: false, preemptRequested: false,
+        // Who holds it: the requesting process (pid, start time), so a broker that
+        // restarts can tell a live holder from a dead or reused pid (server.mjs).
+        holder: ev.holder && Number.isInteger(ev.holder.pid) ? { pid: ev.holder.pid, start: ev.holder.start ?? null } : null,
       });
       break;
     }

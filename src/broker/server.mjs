@@ -5,14 +5,22 @@
 // it. The kernel closes a socket when its process dies, SIGKILL included, so no
 // stale-lock cleanup exists that could race (the classic mkdir-lock failure).
 //
+// Restart (I3, protocol 3): when the BROKER dies instead, every connection closes
+// while its holders keep working. Each `enqueue` records its holder's identity (pid
+// and start time, proc.mjs). A starting broker keeps every running lease whose holder
+// is still that same process ("restore"), and ends the rest; a kept lease ends when
+// its holder exits, checked every few seconds, or is taken back by its holder with
+// `reattach`. So a restart never hands a live holder's tokens to someone else. Queued
+// jobs are cancelled: their clients ask again.
+//
 // Scope (paths.mjs): by default one broker serves every repo on the host. The first
 // one to start keeps ITS repo's config; `hello` tells each client who that was, and
 // the client warns when its own config disagrees.
 //
 // Persistence (I8): every state change is an event appended to
 // <broker dir>/events.jsonl BEFORE it is acted on. On start the log is
-// replayed; jobs a previous broker left queued or running are closed with
-// reason `broker-restart` (their connections died with it).
+// replayed; jobs a previous broker left queued are closed with reason
+// `broker-restart`, and running ones are restored or ended (above).
 //
 // Adaptive capacity (I9): every `sampleSeconds` it reads the machine (sampler.mjs)
 // and the memory of each lease's process tree, asks adapt.mjs for the budgets,
@@ -27,9 +35,12 @@ import { ctx } from '../config.mjs';
 import { adapt, changed, deriveDefaults } from './adapt.mjs';
 import { apply, explain, initialState, queueOf, runningOf, schedule, snapshot } from './core.mjs';
 import { brokerConfig, brokerDir, ledgerIdentity, MIN_CLIENT_PROTOCOL, packageVersion, PROTOCOL, socketPath } from './paths.mjs';
+import { startOf, stillRunning } from './proc.mjs';
 import { hardware, sample } from './sampler.mjs';
 
 const ADVISOR_TIMEOUT_MS = 10_000;
+const HOLDER_CHECK_MS = 3_000; // how often a lease with no connection checks on its holder
+
 
 export async function serve({ quiet = false } = {}) {
   const cfg = brokerConfig();
@@ -60,7 +71,6 @@ export async function serve({ quiet = false } = {}) {
     apply(st, e);
     return e;
   };
-  for (const j of [...st.jobs.values()]) emit({ type: j.state === 'running' ? 'release' : 'cancel', id: j.id, reason: 'broker-restart' });
   if (st.capacity !== cfg.capacity) st.capacity = cfg.capacity; // config wins over the log
   // A limit from a previous broker's last sample is stale: start from the full
   // capacity, logged, so a replay of this log sees the same reset (I8).
@@ -86,6 +96,21 @@ export async function serve({ quiet = false } = {}) {
     ownerOf.delete(id);
     if (s) conns.get(s)?.jobs.delete(id);
   };
+
+  // ── restart: restore the leases whose holders still run ──────────────────
+  // Parents before their nested children, so a child is kept only inside a kept parent.
+  for (const j of [...st.jobs.values()].sort((a, b) => Number(!!a.parent) - Number(!!b.parent))) {
+    if (!st.jobs.has(j.id)) continue; // ended with its parent
+    if (j.state !== 'running') { endJob(j.id, 'cancel', 'broker-restart'); continue; }
+    const parentKept = !j.parent || st.jobs.get(j.parent)?.state === 'running';
+    // true: the same process; null: alive, but no start time was recorded to compare.
+    const live = j.holder ? stillRunning(j.holder.pid, j.holder.start) : false;
+    if (parentKept && live !== false) {
+      emit({ type: 'restore', id: j.id, pid: j.holder.pid, verified: live === true });
+      if (!j.nested) trees.set(j.id, { pid: j.holder.pid, currentMB: null, peakMB: 0 });
+      log(`restore ${j.id} ${j.class} ${j.label}: its holder pid ${j.holder.pid} still runs${live === true ? '' : ' (start time not recorded)'}`);
+    } else endJob(j.id, 'release', j.holder ? 'holder-exited' : 'broker-restart');
+  }
 
   let ticking = false;
   const tick = () => {
@@ -201,7 +226,9 @@ export async function serve({ quiet = false } = {}) {
           break;
         }
         if (msg.owner !== undefined) c.owner = String(msg.owner);
-        if (Number.isInteger(msg.pid) && msg.pid > 1) c.pid = msg.pid; // whose process tree to measure
+        // Whose process tree to measure, and who holds what this connection asks for:
+        // the start time tells that process from a later one given the same pid.
+        if (Number.isInteger(msg.pid) && msg.pid > 1) { c.pid = msg.pid; c.start = startOf(msg.pid); }
         if (msg.repo) c.repo = String(msg.repo).slice(0, 200);
         if (Number.isInteger(msg.capacity) && msg.capacity !== st.capacity && msg.ledger !== startedBy.ledger) log(`config mismatch: ${msg.repo ?? 'a client'} asks for capacity ${msg.capacity}; this broker was started by ${startedBy.repo ?? '?'} with ${st.capacity} (the first broker's config wins)`);
         send(s, { type: 'hello', ref: msg.ref, capacity: st.capacity, classes: st.classes, pid: process.pid, protocol: PROTOCOL, minProtocol: MIN_CLIENT_PROTOCOL, version, scope: cfg.scope, startedBy });
@@ -222,6 +249,7 @@ export async function serve({ quiet = false } = {}) {
           ...(Number.isFinite(msg.memPerToken) && msg.memPerToken > 0 ? { memPerToken: msg.memPerToken } : {}),
           ...(msg.observe === true ? { observe: true, ...(msg.yield === true ? { yieldOthers: true } : {}) } : {}),
           exclusive: !!msg.exclusive, est: Number.isFinite(msg.est) && msg.est > 0 ? msg.est : null, parent,
+          ...(c.pid ? { holder: { pid: c.pid, start: c.start ?? null } } : {}),
           deadline: Number.isFinite(msg.deadline) ? msg.deadline : null });
         ownerOf.set(id, s); c.jobs.add(id);
         const j = st.jobs.get(id);
@@ -240,7 +268,23 @@ export async function serve({ quiet = false } = {}) {
         endJob(msg.id, j.state === 'queued' ? 'cancel' : 'release', `cancelled by ${c.owner}`);
         tick(); send(s, { type: 'ok', ref: msg.ref }); break;
       }
-      case 'status': send(s, { type: 'status', ref: msg.ref, ...snapshot(st, now), pid: process.pid, socket: sock, log: logFile, scope: cfg.scope, version, protocol: PROTOCOL, startedBy }); break;
+      case 'reattach': {
+        // Protocol 3: a holder whose broker restarted takes its restored lease back.
+        const j = st.jobs.get(String(msg.id));
+        const no = (why) => send(s, { type: 'error', ref: msg.ref, code: 'reattach', error: `cannot reattach ${msg.id}: ${why}` });
+        if (!j || j.state !== 'running') { no('no running lease by that id (this broker did not keep it)'); break; }
+        if (ownerOf.has(j.id)) { no('a live connection holds it'); break; }
+        if (Number.isInteger(msg.fence) && msg.fence !== j.fence) { no(`fence ${msg.fence} is not its fence ${j.fence}`); break; }
+        if (!j.holder || !c.pid || c.pid !== j.holder.pid || (j.holder.start && c.start !== j.holder.start)) { no(`this connection (pid ${c.pid ?? '?'}) is not its holder (pid ${j.holder?.pid ?? '?'})`); break; }
+        ownerOf.set(j.id, s); c.jobs.add(j.id);
+        emit({ type: 'reattach', id: j.id, pid: c.pid });
+        log(`reattach ${j.id} by its holder pid ${c.pid}`);
+        send(s, { type: 'reattached', ref: msg.ref, id: j.id, fence: j.fence, tokens: j.granted });
+        if (j.preemptRequested) send(s, { type: 'preempt', id: j.id, by: 'pressure' }); // asked while it had no connection
+        break;
+      }
+      case 'status': send(s, { type: 'status', ref: msg.ref, ...snapshot(st, now), detached: runningOf(st).filter((j) => !ownerOf.has(j.id)).map((j) => j.id),
+        pid: process.pid, socket: sock, log: logFile, scope: cfg.scope, version, protocol: PROTOCOL, startedBy }); break;
       case 'explain': send(s, { type: 'explain', ref: msg.ref, ...explain(st, String(msg.id), now) }); break;
       case 'machine': {
         const { trees: _t, ...reading } = lastSample ?? {};
@@ -260,7 +304,8 @@ export async function serve({ quiet = false } = {}) {
   };
 
   // ── socket ────────────────────────────────────────────────────────────────
-  const server = net.createServer((s) => {
+  let stopping = false;
+  const onConnection = (s) => {
     conns.set(s, { owner: `conn-${crypto.randomBytes(4).toString('hex')}`, jobs: new Set() });
     let buf = '';
     s.setEncoding('utf8');
@@ -276,18 +321,29 @@ export async function serve({ quiet = false } = {}) {
       }
     });
     const gone = () => {
-      const c = conns.get(s); if (!c) return;
+      const c = conns.get(s); if (!c || stopping) return; // stopping: the leases outlive this broker
       conns.delete(s);
       for (const id of [...c.jobs]) endJob(id, st.jobs.get(id)?.state === 'running' ? 'release' : 'cancel', 'holder-exited');
       tick();
     };
     s.on('close', gone); s.on('error', gone);
-  });
+  };
+  const server = net.createServer(onConnection);
 
   // The first budget is decided BEFORE the socket opens: a request that arrived
   // earlier would be granted against the full configured capacity.
   await resample();
   await listen(server, sock);
+  // Leases restored without a connection end when their holder does.
+  const holderCheck = setInterval(() => {
+    let ended = false;
+    for (const j of runningOf(st)) {
+      if (ownerOf.has(j.id) || !st.jobs.has(j.id)) continue;
+      if (!j.holder || stillRunning(j.holder.pid, j.holder.start) === false) { log(`end ${j.id}: its holder pid ${j.holder?.pid ?? '?'} exited (no connection since the restart)`); endJob(j.id, 'release', 'holder-exited'); ended = true; }
+    }
+    if (ended) tick();
+  }, HOLDER_CHECK_MS);
+  holderCheck.unref();
   fs.writeFileSync(path.join(dir, 'broker.pid'), String(process.pid));
   log(`tracegate broker${version ? ` ${version}` : ''}: ${cfg.scope} scope, started by ${startedBy.repo ?? '(no repo)'}, pid ${process.pid}, capacity ${st.capacity}, ${hw.cores} cores${hw.perfCores ? ` (${hw.perfCores} performance)` : ''}, ${hw.totalMB} MB${hw.cgroup ? ' (container limits)' : ''}, adaptive ${policy.mode}, socket ${sock}`);
   const timer = setInterval(tick, 1000); timer.unref();
@@ -302,7 +358,8 @@ export async function serve({ quiet = false } = {}) {
   idle.unref();
   const shutdown = (why) => {
     log(`tracegate broker: stopping (${why})`);
-    clearInterval(timer); clearInterval(idle); clearInterval(sampler);
+    stopping = true;
+    clearInterval(timer); clearInterval(idle); clearInterval(sampler); clearInterval(holderCheck);
     server.close(); try { fs.unlinkSync(sock); } catch { /* gone */ }
     for (const s of conns.keys()) s.destroy();
     process.exit(0);

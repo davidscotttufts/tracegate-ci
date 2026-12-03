@@ -16,6 +16,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apply, explain, initialState, PREEMPT_GAP, schedule } from '../src/broker/core.mjs';
 import { summarize } from '../src/broker/observed.mjs';
+import { PROTOCOL } from '../src/broker/paths.mjs';
+import { parseProcStat, startOf, stillRunning } from '../src/broker/proc.mjs';
 
 const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(PKG, 'src', 'cli.mjs');
@@ -322,6 +324,17 @@ function sim(capacity) {
   check('ledgers: a job with no ledger (an older client) keys as before', s.st.jobs.get(old).ledger === null);
 }
 
+// Restart (I3): a holder is (pid, start time), so a reused pid is not the holder.
+{
+  check('proc: /proc/<pid>/stat gives the parent and the start time, whatever the command name holds',
+    JSON.stringify(parseProcStat('4242 (a (b) c) S 17 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 98765 1 1')) === JSON.stringify({ ppid: 17, start: 't98765' }));
+  const me = startOf(process.pid);
+  check('proc: this process has a start time, and it is stable', !!me && startOf(process.pid) === me, String(me));
+  check('proc: the same process is still running; a recorded start that differs (a reused pid) is not', stillRunning(process.pid, me) === true && stillRunning(process.pid, 'l-some-earlier-process') === false);
+  check('proc: no start recorded: alive is "unknown", not "yes"', stillRunning(process.pid, null) === null);
+  const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+  check('proc: an exited process is not running', stillRunning(Number(dead.stdout.trim()), 'x') === false && startOf(Number(dead.stdout.trim())) === null);
+}
 // ── Part 2: a live broker ─────────────────────────────────────────────────────
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-broker-test-'));
 const env = { ...process.env, TRACEGATE_BROKER_DIR: path.join(tmp, 'broker'), TRACEGATE_BROKER_SOCKET: path.join(tmp, 's.sock'), TRACEGATE_BROKER_CAPACITY: '2', TRACEGATE_BROKER_ADAPTIVE: 'off' };
@@ -621,12 +634,104 @@ try {
     await sleep(400);
     const r0 = s.msgs.find((m) => m.ref === 'h'); const r2 = s.msgs.find((m) => m.ref === 'h2');
     check('skew: the broker refuses a hello below its minimum protocol, with a code', r0?.type === 'error' && r0.code === 'protocol', JSON.stringify(r0));
-    check('skew: ...and answers a current one with its protocol, version and who started it', r2?.type === 'hello' && r2.protocol === 2 && 'startedBy' in r2 && r2.minProtocol === 1, JSON.stringify(r2));
+    check('skew: ...and answers a current one with its protocol, version and who started it', r2?.type === 'hello' && r2.protocol === PROTOCOL && 'startedBy' in r2 && r2.minProtocol === 1, JSON.stringify(r2));
     s.c.destroy(); b.kill('SIGTERM'); await sleep(200);
   }
 } finally {
   stopBrokersUnder(mroot); await sleep(200);
   fs.rmSync(mroot, { recursive: true, force: true });
+}
+
+// ── Part 5: a broker restart (live) ────────────────────────────────────────────
+// Each check runs on its own broker, on a socket and directory under this test's
+// temp dir. A broker a lease starts by itself is stopped through its broker.pid.
+const stopBrokerIn = (dir) => { try { process.kill(Number(fs.readFileSync(path.join(dir, 'broker.pid'), 'utf8')), 'SIGTERM'); } catch { /* gone */ } };
+const evsOf = (dir) => { try { return fs.readFileSync(path.join(dir, 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)); } catch { return []; } };
+const envFor = (name, extra = {}) => ({ ...env, TRACEGATE_BROKER_DIR: path.join(tmp, name), TRACEGATE_BROKER_SOCKET: path.join(tmp, `${name}.sock`), TRACEGATE_BROKER_CAPACITY: '2', ...extra });
+const waitFor = async (pred, ms = 10000) => { const t = Date.now() + ms; while (Date.now() < t) { const v = pred(); if (v) return v; await sleep(100); } return null; };
+// Up = answering: a SIGKILLed broker leaves its socket file behind.
+const answering = (sock) => new Promise((r) => { const s = net.connect(sock); s.once('connect', () => { s.destroy(); r(true); }); s.once('error', () => r(false)); });
+const brokerUp = async (e) => { const b = startBroker(e, 'ignore'); for (let i = 0; i < 100 && !(b.exitCode === null && fs.existsSync(path.join(e.TRACEGATE_BROKER_DIR, 'broker.pid')) && Number(fs.readFileSync(path.join(e.TRACEGATE_BROKER_DIR, 'broker.pid'), 'utf8')) === b.pid && await answering(e.TRACEGATE_BROKER_SOCKET)); i++) await sleep(100); return b; };
+const live = (e, args) => { const p = spawn(process.execPath, [CLI, 'lease', '--quiet', ...args], { env: e, stdio: ['ignore', 'pipe', 'pipe'] }); started.add(p); let out = ''; p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; }); const code = new Promise((r) => p.on('exit', (c) => { started.delete(p); r(c); })); return { p, code, out: () => out }; };
+const rawTo = (sock) => new Promise((resolve, reject) => {
+  const s = net.connect(sock); let buf = ''; const msgs = [];
+  s.setEncoding('utf8');
+  s.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { msgs.push(JSON.parse(buf.slice(0, i))); buf = buf.slice(i + 1); } });
+  s.once('connect', () => resolve({ s, msgs, send: (m) => s.write(JSON.stringify(m) + '\n'), wait: async (pred, ms = 5000) => { const t = Date.now() + ms; while (Date.now() < t) { const m = msgs.find(pred); if (m) return m; await sleep(25); } return null; } }));
+  s.once('error', reject);
+});
+try {
+  // Restart: a running lease survives its broker's death, and nothing is granted beside it.
+  {
+    const e = envFor('restart');
+    const b1 = await brokerUp(e);
+    const go = path.join(tmp, 'restart-go');
+    const l1 = live(e, ['--class', 'gate', '--tokens', '2', '--label', 'first', '--', process.execPath, '-e',
+      `const fs=require('fs'); const t=setInterval(()=>{ if(fs.existsSync(${JSON.stringify(go)})){ clearInterval(t); console.log('first done'); } },100)`]);
+    const g1 = await waitFor(() => evsOf(e.TRACEGATE_BROKER_DIR).find((x) => x.type === 'grant'));
+    b1.kill('SIGKILL'); await new Promise((r) => b1.on('exit', r));
+    const l2 = live(e, ['--class', 'gate', '--tokens', '2', '--label', 'second', '--', process.execPath, '-e', 'console.log("second ran")']);
+    const early = await within(l2.code, 3000);
+    check('restart: after the broker is killed, a second full-width lease does NOT run beside the first', early === 'still running' && !l2.out().includes('second ran'), `${early} ${l2.out()}`);
+    const evs = evsOf(e.TRACEGATE_BROKER_DIR);
+    check('restart: the new broker restored the running lease, its holder verified by pid and start time', evs.some((x) => x.type === 'restore' && x.id === g1?.id && x.verified === true), JSON.stringify(evs.filter((x) => x.type !== 'capacity')));
+    check('restart: ...and its holder reattached to it', !!await waitFor(() => evsOf(e.TRACEGATE_BROKER_DIR).find((x) => x.type === 'reattach' && x.id === g1?.id), 8000));
+    fs.writeFileSync(go, '');
+    const c1 = await within(l1.code, 10000); const c2 = await within(l2.code, 10000);
+    check('restart: the first finishes with its own exit code, and only then does the second run', c1 === 0 && l1.out().includes('first done') && c2 === 0 && l2.out().includes('second ran'), `${c1} ${l1.out()} | ${c2} ${l2.out()}`);
+    const after = evsOf(e.TRACEGATE_BROKER_DIR);
+    check('restart: the first lease was released by its holder, not by the restart', after.some((x) => x.type === 'release' && x.id === g1?.id && x.reason === 'done') && !after.some((x) => x.id === g1?.id && x.reason === 'broker-restart'));
+    stopBrokerIn(e.TRACEGATE_BROKER_DIR); await sleep(200);
+  }
+  // Restart, with a client that never reattaches (an older one): the lease is kept while
+  // its holder lives, and ends when it exits.
+  {
+    const e = envFor('restart-old');
+    const b1 = await brokerUp(e);
+    const holder = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' }); started.add(holder);
+    const old = await rawTo(e.TRACEGATE_BROKER_SOCKET);
+    old.send({ op: 'hello', ref: 'h', pid: holder.pid }); // no protocol number: an older client
+    old.send({ op: 'request', class: 'gate', tokens: 2, label: 'old client' });
+    const g = await old.wait((m) => m.type === 'granted');
+    b1.kill('SIGKILL'); await new Promise((r) => b1.on('exit', r)); old.s.destroy();
+    await brokerUp(e);
+    const w = await rawTo(e.TRACEGATE_BROKER_SOCKET);
+    w.send({ op: 'request', class: 'gate', tokens: 2, label: 'waiter' });
+    check('restart, older client: the lease is kept while its holder lives (the next request queues)', !!await w.wait((m) => m.type === 'queued') && !await w.wait((m) => m.type === 'granted', 1500));
+    holder.kill('SIGKILL');
+    check('restart, older client: ...and ends when the holder exits; the waiter is granted', !!await w.wait((m) => m.type === 'granted', 10000));
+    check('restart, older client: logged as holder-exited', evsOf(e.TRACEGATE_BROKER_DIR).some((x) => x.type === 'release' && x.id === g?.id && x.reason === 'holder-exited'));
+    w.s.destroy(); stopBrokerIn(e.TRACEGATE_BROKER_DIR); await sleep(200);
+  }
+  // Restart: never resurrect a lease whose holder is dead or whose pid was reused.
+  {
+    const e = envFor('restart-dead');
+    fs.mkdirSync(e.TRACEGATE_BROKER_DIR, { recursive: true });
+    const gone = Number(spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim());
+    const ev = (seq, x) => JSON.stringify({ seq, at: Date.now(), ...x });
+    fs.writeFileSync(path.join(e.TRACEGATE_BROKER_DIR, 'events.jsonl'), [
+      // j1: a live pid (this test's), but another process's start time: a reused pid.
+      ev(1, { type: 'enqueue', id: 'j1', class: 'gate', tokens: 1, holder: { pid: process.pid, start: 'l-an-earlier-process' } }),
+      ev(2, { type: 'grant', id: 'j1', tokens: 1 }),
+      // j2: a pid that has exited.
+      ev(3, { type: 'enqueue', id: 'j2', class: 'gate', tokens: 1, holder: { pid: gone, start: 'l-whatever' } }),
+      ev(4, { type: 'grant', id: 'j2', tokens: 1 }),
+      // j3: an older broker's lease, with no holder recorded.
+      ev(5, { type: 'enqueue', id: 'j3', class: 'gate', tokens: 1 }),
+      ev(6, { type: 'grant', id: 'j3', tokens: 1 }),
+    ].join('\n') + '\n');
+    await brokerUp(e);
+    const w = await rawTo(e.TRACEGATE_BROKER_SOCKET);
+    w.send({ op: 'request', class: 'gate', tokens: 2, label: 'after' });
+    check('restart: a reused pid, a dead pid and an unrecorded holder are not restored; the machine is free at once', !!await w.wait((m) => m.type === 'granted', 3000));
+    const evs = evsOf(e.TRACEGATE_BROKER_DIR);
+    check('restart: ...each ended with its reason, none restored', !evs.some((x) => x.type === 'restore')
+      && evs.some((x) => x.id === 'j1' && x.reason === 'holder-exited') && evs.some((x) => x.id === 'j2' && x.reason === 'holder-exited') && evs.some((x) => x.id === 'j3' && x.reason === 'broker-restart'), JSON.stringify(evs));
+    w.s.destroy(); stopBrokerIn(e.TRACEGATE_BROKER_DIR); await sleep(200);
+  }
+} finally {
+  for (const n of ['restart', 'restart-old', 'restart-dead']) stopBrokerIn(path.join(tmp, n));
+  await sleep(200);
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

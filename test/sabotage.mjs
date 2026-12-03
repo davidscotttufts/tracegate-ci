@@ -305,6 +305,13 @@ const WITNESSES = [
   ['learned-per-ledger', 'src/broker/core.mjs',
     "${ledger ? `\\u0000${ledger}` : ''}", '',
     'ledgers: durations are kept per ledger', 'broker.mjs'],
+  // A broker restart keeps the leases of live holders, and only theirs (test/broker.mjs Part 5).
+  ['restart-restores-live-holder', 'src/broker/server.mjs',
+    'if (parentKept && live !== false) {', 'if (false) {',
+    'restart: after the broker is killed, a second full-width lease does NOT run beside the first', 'broker.mjs'],
+  ['restart-checks-start-time', 'src/broker/proc.mjs',
+    'return now === null ? false : now === start;', 'return true;',
+    'restart: a reused pid, a dead pid and an unrecorded holder are not restored; the machine is free at once', 'broker.mjs'],
   ['protocol-refuses-old-broker', 'src/broker/client.mjs',
     '  if (theirs < need) throw', '  if (false) throw',
     'skew: --on-demand against a protocol-1 broker exits 76 without running the command', 'broker.mjs'],
