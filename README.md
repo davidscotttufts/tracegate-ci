@@ -10,8 +10,9 @@ inputs didn't change can reuse its last green result. The rest run.
 It doesn't skip anything until that has been shown to be safe:
 
 - **Shadow first.** Every test still runs, and Tracegate logs what it would have skipped.
-- **Entry bar.** A lane starts skipping only after 20 runs over 14 days, with no untriaged
-  miss in the last 14 days.
+- **Entry bar.** A lane starts skipping only after 1,000 of its skip predictions have been
+  checked against a real result, on at least 10 different commits, over at least 14 days,
+  with no untriaged miss in the last 14 days. Runs that predicted nothing don't count.
 - **Random audits.** 5% of the skippable tests run anyway.
 - **A miss suspends it.** If a test predicted safe to skip fails anyway, the lane runs
   everything for 14 days, unless someone triages the miss as a flaky test.

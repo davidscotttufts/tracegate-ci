@@ -102,7 +102,7 @@ With no config file there is one lane, `default`, at the root with `src/`.
 | `runner` | `vitest` | `vitest` or `jest`. |
 | `globals` | — | Extra paths (relative to `dir`) whose change runs the whole lane. `*` matches within a path segment; a trailing `/` matches a directory. Add your setup-file directory here. |
 | `rootGlobals` | — | The same, relative to the root. |
-| `entryBar` | — | Override the bar for this lane. A shorter `days` lets it in early; `earlyAudit` is its audit rate until the default `days` would have passed. |
+| `entryBar` | — | Override the bar for this lane (any of `days`, `verified`, `verifiedRuns`, `observations`). A shorter `days` lets it in early; `earlyAudit` is its audit rate until the default `days` would have passed. |
 | `lockfile` | auto | The lockfile hashed into each footprint. Default: the first npm, pnpm or yarn lockfile in `dir`, then at the root. |
 | `preSelect` | — | A command that may add files to an enforce selection. See below. |
 | `keyedExtract` | — | A command that reads a table written as code. See [keyed inputs](#keyed-inputs). |
@@ -117,7 +117,7 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 
 | Key | Default | Meaning |
 |---|---|---|
-| `entryBar` | `{ "days": 14, "observations": 20 }` | Enforce after this many runs over this many days, with no untriaged miss. |
+| `entryBar` | `{ "days": 14, "verified": 1000, "verifiedRuns": 10 }` | Enforce once this many predictions have been verified, on this many distinct commits, over this many days, with no untriaged miss. `observations` (runs, verified or not) is an optional extra floor. See [the entry bar](#the-entry-bar). |
 | `audit` | `0.05` | Share of reusable verdicts re-run anyway, at random. |
 | `missSuspendDays` | `14` | How long a miss suspends enforcement. |
 | `maxAgeHours` | `72` | Footprints older than this are never reused. |
@@ -132,6 +132,36 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 
 Environment overrides: `TRACEGATE_LEDGER`, `TRACEGATE_MAX_AGE_HOURS`,
 `TRACEGATE_INGEST_BUDGET_S`, `TRACEGATE_CONFIG` (another config file).
+
+### The entry bar
+
+A lane in `auto` enforces once all of these hold, re-checked on every run:
+
+- **Verified predictions ≥ `verified` (1000).** A verified prediction is a file the
+  predictor said could reuse its verdict that then ran and reported passed or failed, so
+  the prediction was checked against a real result. In shadow that is every reusable file
+  that ran; under enforce, the audit sample. A run that predicted nothing reusable, or
+  whose predicted files never reported (a crash, a file filter passed to the runner),
+  verifies nothing however many runs there are. With 0 misses in 1000 checks, the 95%
+  upper bound on the miss rate is about 0.3%.
+- **On ≥ `verifiedRuns` (10) distinct commits.** Many predictions from one change are one
+  sample of the footprints; re-running the same commit adds none.
+- **Over ≥ `days` (14) days**, from the lane's first observation.
+- **No untriaged miss** in the last `missSuspendDays`.
+- **≥ `observations` runs**, only if you set it. It was the whole bar up to v0.11.1
+  (20 runs); it is no longer a default.
+
+Runs on a degraded seam are not counted. `tracegate status` and `tracegate savings
+--json` show the verified count and the commits next to the run count.
+
+**Logs from v0.11.1 and earlier.** Their `shadow-*.tsv` rows have no `verified` column.
+They are read as they are, never rewritten: a missing value is taken as `reusable` for a
+shadow row and `audited` for an enforce row (the count `report-card` already used). Such
+a row can't say whether its files reported, so it may over-count a crashed run; rows
+written since then record the true count. A lane that already ran under enforce (an
+enforce row after its last counted miss) keeps the old bar, 20 runs over `days`, as long
+as it has at least one verified prediction. A miss ends that, and it then needs the
+verified bar like any other lane. `status` says "on the run-count bar it entered on".
 
 ### The pre-select hook
 
