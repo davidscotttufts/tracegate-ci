@@ -38,7 +38,8 @@
 //   }
 // Environment: TRACEGATE_BROKER_SCOPE (machine|ledger), TRACEGATE_BROKER_DIR,
 // TRACEGATE_BROKER_SOCKET, TRACEGATE_BROKER_CAPACITY, TRACEGATE_BROKER_ADAPTIVE
-// (off|shadow|on), TRACEGATE_BROKER_SAMPLE_FILE (sampler.mjs). An explicit
+// (off|shadow|on), TRACEGATE_BROKER_SAMPLE_FILE (sampler.mjs), TRACEGATE_BROKER_IDLE_MIN
+// (over idleMinutes; the installed service sets 0). An explicit
 // TRACEGATE_BROKER_DIR or TRACEGATE_BROKER_SOCKET wins over the scope.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -135,5 +136,5 @@ export function brokerConfig() {
   const adaptive = resolvePolicy({ ...(raw.adaptive ?? {}), ...(mine.adaptive ?? {}), ...(process.env.TRACEGATE_BROKER_ADAPTIVE ? { mode: process.env.TRACEGATE_BROKER_ADAPTIVE } : {}) });
   const classes = { ...DEFAULT_CLASSES };
   for (const [k, v] of Object.entries(raw.classes ?? {})) classes[k] = { ...(DEFAULT_CLASSES[k] ?? { priority: 30, preemptible: false }), ...v };
-  return { capacity, classes, adaptive, host: hostName(), scope: brokerScope(), idleMinutes: raw.idleMinutes ?? 30, advisor: raw.advisor ?? null };
+  return { capacity, classes, adaptive, host: hostName(), scope: brokerScope(), idleMinutes: process.env.TRACEGATE_BROKER_IDLE_MIN !== undefined && process.env.TRACEGATE_BROKER_IDLE_MIN !== '' ? Number(process.env.TRACEGATE_BROKER_IDLE_MIN) : raw.idleMinutes ?? 30, advisor: raw.advisor ?? null };
 }
