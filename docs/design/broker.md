@@ -96,7 +96,7 @@ tracegate lease --class gate --tokens 4 --est 900 --label "gate main@abc123" -- 
 | | Invariant | Fixes |
 |---|---|---|
 | I1 | **One queue, no cycles.** Waiters wait only on the broker, never on each other's signals | F1, F4, F6 |
-| I2 | **Nested requests run inside their parent.** A request carrying `TRACEGATE_LEASE` (set by the wrapper for every child) runs within the parent's tokens immediately. A holder can never queue behind itself | F2 |
+| I2 | **Nested requests run inside their parent.** A request from a descendant process of a running lease's holder runs within the parent's tokens immediately. `TRACEGATE_LEASE` (set by the wrapper for every child) names the parent; the broker believes it when the requester's process ancestry confirms it or cannot be read, and nests a descendant that lost the variable (a login shell, `env -i`, launchd) by ancestry alone. A process that is not a descendant is not nested on a stray inherited variable; the refusal is logged (`parentRefused`). A holder can never queue behind itself | F2 |
 | I3 | **Liveness is the connection, and the holder.** A lease lives exactly as long as its holder's socket; the kernel closes it on any death, SIGKILL included. No stale-lock cleanup exists to race. When the **broker** dies instead (protocol 3), the next one keeps every running lease whose holder is still the same process, by pid and start time (`restore`), until that holder reattaches (`reattach`) or exits. A dead holder, a reused pid, or a lease from a log with no holder recorded is ended, never resurrected | F7 |
 | I4 | **Reservations are state, not messages.** A blocked head job gets a computed start time; it starts by itself when capacity frees. A deadline expires it with a logged reason | F3 |
 | I5 | **EASY backfill.** A later job may jump ahead only if it fits now and, by its duration estimate, ends before the head job's reservation. Preemptible jobs may always backfill, since they can be evicted | F8 |
@@ -237,6 +237,7 @@ is granted the widest width in `[minTokens, need]` that fits.
 | `lease --jobserver` | 0.5.0 | Tested through a real lease; not yet measured on a mixed workload with make ≥ 4.4. |
 | One broker per machine (§10), the protocol handshake (§5.2), `lease --on-demand` (I12) | 0.11.0 | Each sabotage-witnessed in `test/broker.mjs`. |
 | Leases survive a broker restart (I3, protocol 3) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
+| Nesting by process ancestry (I2) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
 | Recurring night windows for deploys | — | The next phase (ROADMAP). On-demand leases will be exempt. |
 | Footprint-partitioned trains | — | Waits for the Conductor's false-independence rate. |
 

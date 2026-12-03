@@ -67,7 +67,7 @@ async function handshake(c, sock, need, extra) {
   const who = `the broker on ${sock} (pid ${reply.pid ?? '?'}, tracegate-ci ${reply.version ?? (theirs === 1 ? '0.10.x or older' : '?')}, protocol ${theirs}${reply.startedBy?.repo ? `, started by ${reply.startedBy.repo}` : ''})`;
   if (theirs < need) throw new BrokerProtocolError(`${who} cannot honour this request: it needs protocol ${need} or later, and an older broker would silently ignore what it adds. Nothing was started beside it. Stop it once its jobs end (\`tracegate broker stop\`) so the next lease starts a current one`);
   if (theirs < PROTOCOL) {
-    const lacks = [...(theirs < 2 ? ['record which repo a job came from', 'serve --on-demand'] : []), ...(theirs < REATTACH_PROTOCOL ? ['keep a running lease across its own restart'] : [])];
+    const lacks = [...(theirs < 2 ? ['record which repo a job came from', 'serve --on-demand'] : []), ...(theirs < REATTACH_PROTOCOL ? ['keep a running lease across its own restart', 'check nesting against process ancestry'] : [])];
     warnOnce(`old:${sock}`, `${who} is older than this client (protocol ${PROTOCOL}); it does not ${lacks.join(', or ')}. Stop it once its jobs end to start a current one`);
   }
   if (mine && Number.isInteger(reply.capacity) && reply.capacity !== mine.capacity && reply.startedBy?.ledger !== me.ledger) {
@@ -240,8 +240,10 @@ export async function lease(o, argv) {
         if (m.type === 'queued' && !id) {
           id = m.id;
           say(`${id} queued — ${m.explain?.text ?? ''}`); lastSay = Date.now();
+          if (m.parentRefused) say(`${id} is not nested: ${m.parentRefused}`);
         } else if (m.type === 'accepted' && !id) {
           id = m.id;
+          if (m.parentRefused) say(`${id} is not nested: ${m.parentRefused}`);
         } else if (m.type === 'granted' && m.id === (id ?? m.id) && !child) {
           id = m.id; fence = m.fence;
           say(`${id} granted ${m.tokens} token(s)${m.memMB ? ` and ${m.memMB} MB` : ''}, fence ${m.fence}${m.nested ? ' (inside the parent lease)' : ''}`);

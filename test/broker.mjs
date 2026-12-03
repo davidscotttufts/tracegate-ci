@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { apply, explain, initialState, PREEMPT_GAP, schedule } from '../src/broker/core.mjs';
 import { summarize } from '../src/broker/observed.mjs';
 import { PROTOCOL } from '../src/broker/paths.mjs';
-import { parseProcStat, startOf, stillRunning } from '../src/broker/proc.mjs';
+import { ancestorsOf, parseProcStat, parsePsParents, startOf, stillRunning } from '../src/broker/proc.mjs';
 
 const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(PKG, 'src', 'cli.mjs');
@@ -335,6 +335,14 @@ function sim(capacity) {
   const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
   check('proc: an exited process is not running', stillRunning(Number(dead.stdout.trim()), 'x') === false && startOf(Number(dead.stdout.trim())) === null);
 }
+// Nesting (I2): ancestry, as read from a process table.
+{
+  const t = parsePsParents('  1     0\n 100     1\n 200   100\n 300   200\n 999     1\n');
+  check('proc: ancestors are nearest first and stop below pid 1', JSON.stringify(ancestorsOf(300, t)) === '[200,100]', JSON.stringify(ancestorsOf(300, t)));
+  check('proc: an unrelated process has none of them', !ancestorsOf(999, t).includes(100));
+  const live = ancestorsOf(process.pid);
+  check('proc: this process\'s real ancestry includes its parent', live === null || live[0] === process.ppid, JSON.stringify(live));
+}
 // ── Part 2: a live broker ─────────────────────────────────────────────────────
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-broker-test-'));
 const env = { ...process.env, TRACEGATE_BROKER_DIR: path.join(tmp, 'broker'), TRACEGATE_BROKER_SOCKET: path.join(tmp, 's.sock'), TRACEGATE_BROKER_CAPACITY: '2', TRACEGATE_BROKER_ADAPTIVE: 'off' };
@@ -642,7 +650,7 @@ try {
   fs.rmSync(mroot, { recursive: true, force: true });
 }
 
-// ── Part 5: a broker restart (live) ────────────────────────────────────────────
+// ── Part 5: a broker restart, nesting by ancestry (live) ───────────────────────
 // Each check runs on its own broker, on a socket and directory under this test's
 // temp dir. A broker a lease starts by itself is stopped through its broker.pid.
 const stopBrokerIn = (dir) => { try { process.kill(Number(fs.readFileSync(path.join(dir, 'broker.pid'), 'utf8')), 'SIGTERM'); } catch { /* gone */ } };
@@ -729,8 +737,29 @@ try {
       && evs.some((x) => x.id === 'j1' && x.reason === 'holder-exited') && evs.some((x) => x.id === 'j2' && x.reason === 'holder-exited') && evs.some((x) => x.id === 'j3' && x.reason === 'broker-restart'), JSON.stringify(evs));
     w.s.destroy(); stopBrokerIn(e.TRACEGATE_BROKER_DIR); await sleep(200);
   }
+  // Nesting by ancestry: a child that lost TRACEGATE_LEASE still runs inside its parent.
+  {
+    const e = envFor('nest');
+    await brokerUp(e);
+    const inner = `const e={...process.env}; delete e.TRACEGATE_LEASE; const r=require('child_process').spawnSync(process.execPath,[${JSON.stringify(CLI)},'lease','--quiet','--',process.execPath,'-e','console.log("inner ran")'],{env:e,stdio:'inherit',timeout:6000}); process.exit(r.status ?? 9)`;
+    const r = spawnSync(process.execPath, [CLI, 'lease', '--quiet', '--class', 'measure', '--exclusive', '--', process.execPath, '-e', inner], { env: e, encoding: 'utf8', timeout: 20000 });
+    check('I2 ancestry: a lease asked for by a descendant WITHOUT TRACEGATE_LEASE runs inside the exclusive parent (no self-deadlock)', r.status === 0 && r.stdout.includes('inner ran'), `${r.status} ${r.stdout}${r.stderr}`);
+    const enq = evsOf(e.TRACEGATE_BROKER_DIR).filter((x) => x.type === 'enqueue');
+    check('I2 ancestry: ...logged as nested by ancestry', enq.some((x) => x.parent && x.nestedBy === 'ancestry'), JSON.stringify(enq));
+    // A stray TRACEGATE_LEASE in an unrelated process is not believed.
+    const hold = live(e, ['--class', 'gate', '--exclusive', '--label', 'holder', '--', ...forever]);
+    const g = await waitFor(() => evsOf(e.TRACEGATE_BROKER_DIR).find((x) => x.type === 'grant' && evsOf(e.TRACEGATE_BROKER_DIR).find((q) => q.type === 'enqueue' && q.id === x.id)?.label === 'holder'));
+    const stray = live({ ...e, TRACEGATE_LEASE: g?.id ?? 'j0' }, ['--label', 'stray', '--', process.execPath, '-e', 'console.log("stray ran")']);
+    const early = await within(stray.code, 2500);
+    check('I2 ancestry: a process that is NOT a descendant but carries the holder\'s TRACEGATE_LEASE waits in the queue', early === 'still running' && !stray.out().includes('stray ran'), `${early} ${stray.out()}`);
+    check('I2 ancestry: ...and the refusal is logged with its reason', evsOf(e.TRACEGATE_BROKER_DIR).some((x) => x.type === 'enqueue' && x.label === 'stray' && !x.parent && /not an ancestor/.test(x.parentRefused ?? '')));
+    hold.p.kill('SIGTERM');
+    const sc = await within(stray.code, 10000);
+    check('I2 ancestry: ...and runs once the holder ends', sc === 0 && stray.out().includes('stray ran'), `${sc} ${stray.out()}`);
+    stopBrokerIn(e.TRACEGATE_BROKER_DIR); await sleep(200);
+  }
 } finally {
-  for (const n of ['restart', 'restart-old', 'restart-dead']) stopBrokerIn(path.join(tmp, n));
+  for (const n of ['restart', 'restart-old', 'restart-dead', 'nest']) stopBrokerIn(path.join(tmp, n));
   await sleep(200);
 }
 

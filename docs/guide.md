@@ -285,6 +285,9 @@ tracegate explain j42      # why j42 waits, and when it starts
 A broker restart keeps the leases of holders that are still running, and `tracegate lease`
 reattaches to them.
 
+A lease asked for from inside another lease's process tree runs inside it, even when
+`TRACEGATE_LEASE` was lost on the way.
+
 ### One broker for the machine
 
 - The broker's state is `$HOME/.tracegate/broker/<host>/`, and its socket is in the temp

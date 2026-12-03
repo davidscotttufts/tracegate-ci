@@ -13,6 +13,11 @@
 // `reattach`. So a restart never hands a live holder's tokens to someone else. Queued
 // jobs are cancelled: their clients ask again.
 //
+// Nesting (I2): a request is inside a running lease when its process descends from
+// that lease's holder. TRACEGATE_LEASE names the parent, and is believed when the
+// ancestry confirms it or cannot be read; a request from a descendant that lost the
+// variable is still nested, and one that inherited a stray variable is not.
+//
 // Scope (paths.mjs): by default one broker serves every repo on the host. The first
 // one to start keeps ITS repo's config; `hello` tells each client who that was, and
 // the client warns when its own config disagrees.
@@ -35,7 +40,7 @@ import { ctx } from '../config.mjs';
 import { adapt, changed, deriveDefaults } from './adapt.mjs';
 import { apply, explain, initialState, queueOf, runningOf, schedule, snapshot } from './core.mjs';
 import { brokerConfig, brokerDir, ledgerIdentity, MIN_CLIENT_PROTOCOL, packageVersion, PROTOCOL, socketPath } from './paths.mjs';
-import { startOf, stillRunning } from './proc.mjs';
+import { ancestorsOf, startOf, stillRunning } from './proc.mjs';
 import { hardware, sample } from './sampler.mjs';
 
 const ADVISOR_TIMEOUT_MS = 10_000;
@@ -239,7 +244,18 @@ export async function serve({ quiet = false } = {}) {
         if (msg.class && !st.classes[msg.class]) { send(s, { type: 'error', ref: msg.ref, error: `unknown class ${msg.class}; known: ${Object.keys(st.classes).join(', ')}` }); break; }
         // I12: on-demand work is the work that must not be stopped; a preemptible job cannot be it.
         if (msg.onDemand === true && st.classes[msg.class ?? 'adhoc']?.preemptible) { send(s, { type: 'error', ref: msg.ref, error: `class ${msg.class} is preemptible, so it cannot be on demand` }); break; }
-        const parent = typeof msg.parent === 'string' && st.jobs.get(msg.parent)?.state === 'running' ? msg.parent : null;
+        // I2: nested when the requester descends from a running lease's holder. The
+        // claimed parent (TRACEGATE_LEASE) is believed when the ancestry confirms it or
+        // cannot be read; an observed job is never nested, nor nested under.
+        let parent = null; let parentRefused = null;
+        const claim = typeof msg.parent === 'string' ? st.jobs.get(msg.parent) : null;
+        const holders = runningOf(st).filter((r) => !r.observe && r.holder);
+        const anc = c.pid && msg.observe !== true && (claim?.state === 'running' || holders.length) ? ancestorsOf(c.pid) : null;
+        if (claim?.state === 'running') {
+          if (!anc || !claim.holder || anc.includes(claim.holder.pid)) parent = claim.id;
+          else parentRefused = `${claim.id} (named by TRACEGATE_LEASE) is held by pid ${claim.holder.pid}, which is not an ancestor of pid ${c.pid}`;
+        }
+        if (!parent && anc) for (const p of anc) { const r = holders.find((h) => h.holder.pid === p); if (r) { parent = r.id; break; } }
         const id = `j${st.jobNo + 1}`;
         emit({ type: 'enqueue', id, owner: c.owner, class: msg.class ?? 'adhoc', label: String(msg.label ?? '').slice(0, 200), tokens,
           ...(typeof msg.ledger === 'string' && msg.ledger ? { ledger: msg.ledger.slice(0, 1024) } : {}),
@@ -249,14 +265,16 @@ export async function serve({ quiet = false } = {}) {
           ...(Number.isFinite(msg.memPerToken) && msg.memPerToken > 0 ? { memPerToken: msg.memPerToken } : {}),
           ...(msg.observe === true ? { observe: true, ...(msg.yield === true ? { yieldOthers: true } : {}) } : {}),
           exclusive: !!msg.exclusive, est: Number.isFinite(msg.est) && msg.est > 0 ? msg.est : null, parent,
+          ...(parent && parent !== msg.parent ? { nestedBy: 'ancestry' } : {}), ...(parentRefused ? { parentRefused } : {}),
           ...(c.pid ? { holder: { pid: c.pid, start: c.start ?? null } } : {}),
           deadline: Number.isFinite(msg.deadline) ? msg.deadline : null });
         ownerOf.set(id, s); c.jobs.add(id);
         const j = st.jobs.get(id);
-        log(`enqueue ${id} ${j.class} ${j.label} tokens=${tokens}${j.exclusive ? ' exclusive' : ''}${j.onDemand ? ' ON-DEMAND' : ''}${j.repo ? ` repo=${j.repo}` : ''}${parent ? ` parent=${parent}` : ''}`);
+        log(`enqueue ${id} ${j.class} ${j.label} tokens=${tokens}${j.exclusive ? ' exclusive' : ''}${j.onDemand ? ' ON-DEMAND' : ''}${j.repo ? ` repo=${j.repo}` : ''}${parent ? ` parent=${parent}${parent !== msg.parent ? ' (by ancestry)' : ''}` : ''}${parentRefused ? ` NOT NESTED: ${parentRefused}` : ''}`);
         tick();
-        if (st.jobs.get(id)?.state === 'queued') send(s, { type: 'queued', id, ref: msg.ref, explain: explain(st, id, Date.now()) });
-        else if (st.jobs.get(id)) send(s, { type: 'accepted', id, ref: msg.ref });
+        const why = parentRefused ? { parentRefused } : {};
+        if (st.jobs.get(id)?.state === 'queued') send(s, { type: 'queued', id, ref: msg.ref, explain: explain(st, id, Date.now()), ...why });
+        else if (st.jobs.get(id)) send(s, { type: 'accepted', id, ref: msg.ref, ...why });
         advise(j.priority);
         break;
       }

@@ -61,7 +61,7 @@ export function hostCapacity() {
 // something an older broker would silently ignore. 1: everything up to 0.10.x (its
 // brokers send no number). 2 (after 0.10.x): ledger/repo on requests, `onDemand`.
 // 3 (after 0.11.1): `reattach` after a broker restart; leases survive a restart while
-// their holder lives.
+// their holder lives; nesting is checked against process ancestry.
 export const PROTOCOL = 3;
 // The first protocol whose broker keeps a running lease across its own restart.
 export const REATTACH_PROTOCOL = 3;

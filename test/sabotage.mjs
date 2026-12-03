@@ -312,6 +312,13 @@ const WITNESSES = [
   ['restart-checks-start-time', 'src/broker/proc.mjs',
     'return now === null ? false : now === start;', 'return true;',
     'restart: a reused pid, a dead pid and an unrecorded holder are not restored; the machine is free at once', 'broker.mjs'],
+  // Nesting follows process ancestry, not only TRACEGATE_LEASE (Part 5).
+  ['nest-by-ancestry', 'src/broker/server.mjs',
+    'if (!parent && anc) for (const p of anc)', 'if (false) for (const p of anc)',
+    'I2 ancestry: a lease asked for by a descendant WITHOUT TRACEGATE_LEASE runs inside the exclusive parent (no self-deadlock)', 'broker.mjs'],
+  ['stray-lease-env-not-trusted', 'src/broker/server.mjs',
+    'if (!anc || !claim.holder || anc.includes(claim.holder.pid)) parent = claim.id;', 'if (true) parent = claim.id;',
+    "I2 ancestry: a process that is NOT a descendant but carries the holder's TRACEGATE_LEASE waits in the queue", 'broker.mjs'],
   ['protocol-refuses-old-broker', 'src/broker/client.mjs',
     '  if (theirs < need) throw', '  if (false) throw',
     'skew: --on-demand against a protocol-1 broker exits 76 without running the command', 'broker.mjs'],
