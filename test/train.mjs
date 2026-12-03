@@ -120,6 +120,40 @@ check('every failing file passes alone under contention: do-not-bisect:load stop
 const r9 = T.run({ ...opts, gate: `node ${JSON.stringify(redGate)}`, 'no-verdict': true });
 check('--no-verdict bisects regardless (every PR rejected)', !r9.stopped && r9.rejected.length === 4, JSON.stringify(r9));
 
+// ── a red base (TRACEGATE_TRAIN_BASE): do-not-bisect:base ───────────────────
+// env.test.ts fails alone here AND at the base on the same case (as `tracegate
+// run` records when the train names its base); with MODE=partial, bad.test.ts also
+// fails, alone, only where a tracked file says BAD, and passes at the base.
+const baseGate = path.join(tmp, 'base-gate.mjs');
+fs.writeFileSync(baseGate, `
+import { execSync } from 'node:child_process'; import fs from 'node:fs'; import path from 'node:path';
+const root = execSync('git rev-parse --show-toplevel', { encoding: 'utf8' }).trim();
+const bad = execSync('git ls-files', { encoding: 'utf8' }).split('\\n').filter(Boolean).some((f) => fs.readFileSync(f, 'utf8').includes('BAD'));
+const files = ['test/env.test.ts', ...(process.env.MODE === 'partial' && bad ? ['test/bad.test.ts'] : [])];
+const run = fs.mkdtempSync(path.join(${JSON.stringify(tmp)}, 'run-'));
+fs.writeFileSync(path.join(run, 'results.json'), JSON.stringify({ testResults: files.map((f) => ({ name: path.join(root, f), status: 'failed', assertionResults: [{ fullName: f, status: 'failed', failureMessages: ['boom'] }] })) }));
+const red = await import(${JSON.stringify(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'src', 'red.mjs'))});
+const cap = { ran: files.length, skipped: [], capHit: false, why: [] };
+red.writePacket({ lane: 'app', run, machine: { cores: 8, load1: 1, loadPerCore: 0.1, pressure: 'normal' },
+  solo: { results: Object.fromEntries(files.map((f) => [f, { result: 'failed', ms: 5 }])), cap },
+  baseRun: { ref: process.env.TRACEGATE_TRAIN_BASE, cap, skipped: null, results: { 'test/env.test.ts': { result: 'failed', ms: 5, cases: ['test/env.test.ts'] }, 'test/bad.test.ts': { result: 'passed', ms: 5, cases: [] } } } });
+process.exit(1);
+`);
+const red = await import('../src/red.mjs');
+for (const n of ['a', 'b', 'c', 'd']) { branch(`base-${n}`, `src/base-${n}.txt`, `${n}\n`); T.add({ pr: `base-${n}` }); }
+const baseTip = g('rev-parse', 'main');
+const r10 = T.run({ ...opts, gate: `node ${JSON.stringify(baseGate)}` });
+check('every failing file red on the train\'s base too: do-not-bisect:base stops the train at the first gate', r10.stopped?.verdict === 'do-not-bisect:base' && r10.gates === 1 && r10.rejected.length === 0 && r10.landed.length === 0, JSON.stringify(r10));
+check('...the gate was told the train\'s base, nothing moved, the queue is kept', red.readPacket(r10.stopped.packets[0]).train?.base === baseTip && g('rev-parse', 'main') === baseTip && T.queue().filter((q) => q.pr.startsWith('base-')).length === 4);
+for (const n of ['a', 'b', 'd']) T.drop({ pr: `base-${n}` });
+T.drop({ pr: 'base-c' });
+branch('pbad', 'src/pbad.txt', 'BAD\n');
+for (const p of ['base-a', 'base-b', 'pbad', 'base-d']) T.add({ pr: p === 'pbad' ? 'pbad' : p });
+const r11 = T.run({ ...opts, gate: `MODE=partial node ${JSON.stringify(baseGate)}` });
+check('partial overlap: the train still bisects, and rejects the PR that is red beyond the base', r11.rejected.map((x) => x.pr).join() === 'pbad' && !r11.stopped && r11.gates === 5, JSON.stringify(r11));
+check('...halves red only where the base is are held: not landed, not rejected, still queued', r11.held.map((h) => h.prs.join('+')).join() === 'base-a+base-b,base-d' && r11.landed.length === 0 && T.queue().map((q) => q.pr).sort().join() === 'base-a,base-b,base-d' && g('rev-parse', 'main') === baseTip, JSON.stringify(r11.held));
+for (const p of ['base-a', 'base-b', 'base-d']) T.drop({ pr: p });
+
 // ── one train at a time ─────────────────────────────────────────────────────
 const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
 fs.writeFileSync(path.join(ledger, 'train.lock'), String(sleeper.pid));

@@ -180,6 +180,42 @@ check('escalation: score counts it raised, and overridden by the person', (() =>
   const j = JSON.parse(cli(vE.id, '--json'));
   check('CLI: red verdict <id> --json prints the verdict', j.verdict === 'do-not-bisect:environment' && j.red === true && j.siblings.length === 1, JSON.stringify(j));
   check('CLI: red verdict --head <ref> --train <id> picks the gate\'s packets', JSON.parse(cli('--head', 'HEAD', '--train', 'T2', '--json')).packets.length === 1);
+
+  // The train's base: a file that fails alone here AND at the base, on the same
+  // test case, is base-red; no PR in the train can be its culprit.
+  const atBase = (a, b, o = {}) => ({ ref: C1, results: { ...(a ? { 'test/a.test.ts': { ms: 30, cases: ['test/a.test.ts'], ...a } } : {}), ...(b ? { 'test/b.test.ts': { ms: 30, cases: ['test/b.test.ts'], ...b } } : {}) },
+    cap: { maxFiles: 10, timeoutS: 300, budgetS: 800, ran: 2, skipped: [], capHit: false, why: [] }, skipped: null, ...o });
+  const both = { result: 'failed' };
+  const noBase = red.verdict(pk(real));
+  check('base: without base evidence the verdict is unchanged (bisect, baseRed empty)', noBase.verdict === 'bisect' && noBase.baseRed.length === 0 && noBase.reason === '2 of 2 failing file(s) fail alone at this tree too', JSON.stringify(noBase));
+  const BR = pk({ ...real, baseRun: atBase(both, both) });
+  check('packet: each failing file records its re-run at the base, and the packet the base re-check', BR.failed.every((f) => f.base?.result === 'failed' && f.base.cases.length === 1) && BR.baseRecheck?.ref === C1 && BR.baseRecheck.skipped === null, JSON.stringify(BR.baseRecheck));
+  const vB = red.verdict(BR);
+  check('base: every failing file also fails alone at the base, same case → do-not-bisect:base, still red, naming them', vB.verdict === 'do-not-bisect:base' && vB.red === true && vB.baseRed.join() === 'test/a.test.ts,test/b.test.ts' && vB.reason.includes(C1.slice(0, 12)) && vB.classes.real === 2, JSON.stringify(vB));
+  const vG = red.verdict(pk({ ...real, baseRun: atBase({ result: 'passed', cases: [] }, { result: 'passed', cases: [] }) }));
+  check('base: the base passes them → bisect, exactly as without base evidence', vG.verdict === 'bisect' && vG.baseRed.length === 0 && vG.reason === noBase.reason, JSON.stringify(vG));
+  const vS = red.verdict(pk({ ...real, baseRun: { ref: C1, results: {}, cap: null, skipped: 'the base is not an ancestor of this run' } }));
+  check('base: a base re-check that was skipped → bisect, unchanged', vS.verdict === 'bisect' && vS.baseRed.length === 0 && vS.reason === noBase.reason, JSON.stringify(vS));
+  const vP = red.verdict(pk({ ...real, baseRun: atBase(both, { result: 'passed', cases: [] }) }));
+  check('base: partial overlap → still bisect for the others, naming the base-red file', vP.verdict === 'bisect' && vP.baseRed.join() === 'test/a.test.ts' && /1 of 2 failing file\(s\) fail alone at this tree too and not at the base/.test(vP.reason) && vP.reason.includes('test/a.test.ts'), JSON.stringify(vP));
+  const vPL = red.verdict(pk({ solo: solo('failed', 'passed'), machine: busy, baseRun: atBase(both, null) }));
+  check('base: base-red plus files that pass alone under load → do-not-bisect:load, naming the base-red file', vPL.verdict === 'do-not-bisect:load' && vPL.baseRed.join() === 'test/a.test.ts', JSON.stringify(vPL));
+  const vC = red.verdict(pk({ ...real, baseRun: atBase({ result: 'failed', cases: ['cannot find module ./generated'] }, { result: 'failed', cases: [] }) }));
+  check('base: a base failure on OTHER test cases (or none) is not evidence → bisect', vC.verdict === 'bisect' && vC.baseRed.length === 0, JSON.stringify(vC));
+  const vT = red.verdict(pk({ ...real, baseRun: atBase({ result: 'timeout' }, { result: 'timeout' }) }));
+  check('base: a base re-run that timed out is not evidence → bisect', vT.verdict === 'bisect' && vT.baseRed.length === 0);
+  const vLB = red.verdict(pk({ solo: solo('passed', 'passed'), machine: busy, baseRun: atBase(both, both) }));
+  check('base: a file that passes alone here is never base-red, whatever the base did', vLB.verdict === 'do-not-bisect:load' && vLB.baseRed.length === 0, JSON.stringify(vLB));
+  const jb = JSON.parse(cli(BR.id, '--json'));
+  check('CLI: red verdict <id> --json carries do-not-bisect:base and baseRed, with the old fields intact', jb.verdict === 'do-not-bisect:base' && jb.red === true && jb.baseRed.length === 2 && Array.isArray(jb.siblings) && jb.classes.real === 2 && typeof jb.escalate === 'boolean', JSON.stringify(jb));
+  check('BISECT lists do-not-bisect:base', red.BISECT.includes('do-not-bisect:base'));
+  // Siblings: the base rule comes first, and the sibling rule still sees base-red files.
+  const hl = inTrain('T3', '1,2', { ...real, baseRun: atBase(both, null) });
+  const hr = inTrain('T3', '3,4', { ...real, baseRun: atBase(both, null) });
+  check('base: sibling halves red on a base-red file plus the SAME other file → do-not-bisect:environment', red.verdict(hr, [hl]).verdict === 'do-not-bisect:environment', JSON.stringify(red.verdict(hr, [hl])));
+  const hb = inTrain('T3', '5,6', { ...real, baseRun: atBase(both, both) });
+  const hc = inTrain('T3', '7,8', { ...real, baseRun: atBase(both, both) });
+  check('base: sibling halves red ONLY where the base is → do-not-bisect:base, not environment', red.verdict(hc, [hb]).verdict === 'do-not-bisect:base');
 }
 
 // MCP: read tools always; the write tool only with --allow-write.
