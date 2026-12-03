@@ -47,6 +47,20 @@ export function bar(): number {
   return 42;
 }
 
+export function report(n: number): string {
+  // a real comment
+  /*
+   * a real block comment
+   */
+  const scaled = n
+    * 2;
+  return \`total
+* \${scaled}
+// per row
+
+end\`;
+}
+
 export function baz(): number {
   return TABLE.filter((x) => x === 'zz').length;
 }
@@ -98,7 +112,7 @@ const recordAt = (exec, o = {}) => {
   fs.rmSync(r, { recursive: true, force: true });
   return res;
 };
-const execAt = (text) => { const ls = text.split('\n'); const at = (n) => ls.findIndex((l) => l.includes(n)) + 1; return { [SRC]: [at('export function foo'), at("'/hit'"), at('export function baz')], [BSRC]: [1] }; };
+const execAt = (text) => { const ls = text.split('\n'); const at = (n) => ls.findIndex((l) => l.includes(n)) + 1; return { [SRC]: [at('export function foo'), at("'/hit'"), at('export function report'), at('export function baz')], [BSRC]: [1] }; };
 const decideApi = (H = tg.head(), node = process.version) => tg.decide(TEST, H, node, tg.lockHash('api'), 'api');
 let fail = 0, passed = 0;
 const check = (name, cond, detail = '') => { if (cond) passed++; else fail++; console.log(`  ${cond ? '✓' : '✗'} ${name}${cond ? '' : `  — ${detail}`}`); };
@@ -154,6 +168,18 @@ const cases = [
   // ran, and a new top-level call whose only text is a callback.
   ['executed function, on a line shared with a callback', 'run', () => w(SRC, base.replace('.length;\n}\n\nexport const router', '.length + 1;\n}\n\nexport const router'))],
   ['callback body only, on that shared line', 'skip', () => w(SRC, base.replace("x === 'zz'", "x === 'yy'"))],
+  // A changed line is non-code only when the parser says it is a comment. Inside a
+  // template literal a line starting with `*` or `//`, a blank line, or a run of
+  // spaces is part of the string; so is a `*` line that continues an expression.
+  // report() ran, so each of these must run; the last three are the controls.
+  ['a `*` line inside a template literal, in a function the test ran', 'run', () => w(SRC, base.replace('\n* \${scaled}\n', '\n** \${scaled}\n'))],
+  ['a `//` line inside a template literal, in a function the test ran', 'run', () => w(SRC, base.replace('// per row', '// per column'))],
+  ['a blank line inside a template literal removed', 'run', () => w(SRC, base.replace('// per row\n\nend', '// per row\nend'))],
+  ['whitespace inside a template literal', 'run', () => w(SRC, base.replace('\nend`', '\n  end`'))],
+  ['a `*` continuation line of an expression', 'run', () => w(SRC, base.replace('* 2;', '* 3;'))],
+  ['a `//` comment line in a function the test ran', 'skip', () => w(SRC, base.replace('// a real comment', '// a real remark'))],
+  ['a `*` line of a block comment in a function the test ran', 'skip', () => w(SRC, base.replace('* a real block comment', '* a changed block comment'))],
+  ['whitespace between tokens in a function the test ran', 'skip', () => w(SRC, base.replace('const scaled = n', 'const scaled =  n'))],
   ['top-level statement of a loaded module', 'run', () => w(SRC, base + "router.get('/new', () => 1);\n")],
   ['function in another loaded module the test ran', 'run', () => w(BSRC, 'export function helper(): number { return 2; }\n')],
   // `new Set([...])` is a constant, not a top-level statement.
@@ -186,6 +212,31 @@ for (const [name, want, mutate, expectedValue] of cases) {
   const got = d.run ? 'run' : 'skip';
   check(`${want.toUpperCase().padEnd(4)} ${name}`, got === want, `got ${got} (${d.reason})`);
 }
+// Line classes straight from the model: which lines are <blank> (comments and
+// layout only) and which are code, for shapes the decide() rows above do not reach.
+{
+  const blankAt = (src, file, needle) => {
+    const l = src.split('\n').findIndex((x) => x.includes(needle)) + 1;
+    return tg.model(src, file).keysAt(l).every((k) => k === '<blank>');
+  };
+  const gen = 'export class Q {\n  *rows() {\n    yield 1;\n  }\n}\n';
+  check('CODE a generator method line starting with `*`', !blankAt(gen, 'm1.ts', '*rows'));
+  const cont = "export function f() {\n  return 'a\\\n// b';\n}\n";
+  check('CODE a `//` line continuing a single-quoted string', !blankAt(cont, 'm2.ts', '// b'));
+  const jsx = 'export function V() {\n  return <p>\n    // shown as text\n  </p>;\n}\n';
+  check('CODE a `//` line of JSX text', !blankAt(jsx, 'm3.tsx', '// shown'));
+  const re = 'export function g(s: string) {\n  return s.replace(/\\/\\*x/g, "") +\n    s;\n}\n';
+  check('CODE a regex holding `/*` does not open a comment', !blankAt(re, 'm4.ts', '    s;'));
+  const broken = 'export function h() {\n  return `a\n// b\n';
+  check('CODE a `//` line in an unterminated template', !blankAt(broken, 'm5.ts', '// b'));
+  // Even a real comment line: in a file with parse errors no line is classed <blank>.
+  const unparsed = 'export function h() {\n  const x = (1 +\n// b\n  2;\n}\n';
+  check('CODE every line of a file that does not parse (the AST cannot be trusted)', !blankAt(unparsed, 'm7.ts', '// b'));
+  const doc = 'export function k() {\n  /**\n   * doc\n   */\n  return 1; // trailing\n}\n';
+  check('BLANK the lines of a block comment', ['/**', '* doc', '*/'].every((x) => blankAt(doc, 'm6.ts', x)));
+  check('CODE a code line with a trailing comment', !blankAt(doc, 'm6.ts', 'return 1;'));
+}
+
 // Unchanged tree: the footprint's own commit must be reusable.
 g('checkout', '-q', '--detach', C1);
 const same = decideApi(C1);
