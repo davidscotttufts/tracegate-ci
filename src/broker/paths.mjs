@@ -19,6 +19,18 @@
 // advisor) and keeps it until it exits. A client whose own config says otherwise
 // gets a warning naming the repo that started the broker; it is not refused.
 //
+// THE HOST NAME IS PINNED PER MACHINE. A host name is not stable: macOS renames a
+// machine `MacBook-Pro-4` when another on the network claims its name. Both the
+// directory and the socket are named by it, so a rename used to start a second broker
+// beside the first: two queues on one machine. Now the name used is the one this
+// machine had when its broker first ran, recorded under a hash of a stable machine id
+// (IOPlatformUUID on macOS, /etc/machine-id on Linux, or TRACEGATE_MACHINE_ID) in
+// <base>/.machines/<hash>. Until a rename it is the current host name, so the directory
+// and socket are byte for byte what 0.11.x used. With no machine id the current host
+// name is used, as before. After a rename, an older broker found on the socket named by
+// the NEW host name (the one an older client would start) is used and named, never run
+// beside (client.mjs); a current broker also answers on that name for older clients.
+//
 // Scope `ledger` (TRACEGATE_BROKER_SCOPE=ledger, or "broker": {"scope": "ledger"})
 // restores the old layout exactly: state in <ledger>/broker/<host>/ and the socket
 // keyed by that directory, so a ledger-scoped client still finds a broker an older
@@ -38,8 +50,11 @@
 //   }
 // Environment: TRACEGATE_BROKER_SCOPE (machine|ledger), TRACEGATE_BROKER_DIR,
 // TRACEGATE_BROKER_SOCKET, TRACEGATE_BROKER_CAPACITY, TRACEGATE_BROKER_ADAPTIVE
-// (off|shadow|on), TRACEGATE_BROKER_SAMPLE_FILE (sampler.mjs). An explicit
+// (off|shadow|on), TRACEGATE_BROKER_SAMPLE_FILE (sampler.mjs), TRACEGATE_MACHINE_ID
+// (a stable id for this machine, when the platform has none or a container shares
+// one). An explicit
 // TRACEGATE_BROKER_DIR or TRACEGATE_BROKER_SOCKET wins over the scope.
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -88,10 +103,53 @@ export function brokerScope() {
   return v;
 }
 
+let platformId; // cached: one read per process
+/** A stable id for this machine, or null. TRACEGATE_MACHINE_ID wins. Never logged or sent raw. */
+export function machineId() {
+  if (process.env.TRACEGATE_MACHINE_ID) return String(process.env.TRACEGATE_MACHINE_ID);
+  if (platformId !== undefined) return platformId;
+  platformId = null;
+  if (process.platform === 'darwin') {
+    const r = spawnSync('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { encoding: 'utf8', timeout: 3000 });
+    const m = /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(r.stdout ?? '');
+    if (m) platformId = m[1];
+  } else if (process.platform === 'linux') {
+    for (const f of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+      try { const v = fs.readFileSync(f, 'utf8').trim(); if (v) { platformId = v; break; } } catch { /* next */ }
+    }
+  }
+  return platformId;
+}
+
+/** The key a machine id is filed under: a hash, so the id itself never lands on disk. Pure. */
+export const machineKeyOf = (id) => crypto.createHash('sha256').update(`tracegate-machine\u0000${id}`).digest('hex').slice(0, 16);
+
+const NAME_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/**
+ * The host name this machine's broker files under `base` are named by: the one it had
+ * when they were first used, pinned in <base>/.machines/<key>. The current host name
+ * when there is no machine id (as before), or when the pin cannot be read or written.
+ */
+export function pinnedHostName(base) {
+  const id = machineId();
+  const now = hostName();
+  if (!id) return now;
+  const pin = path.join(base, '.machines', machineKeyOf(id));
+  try { const v = fs.readFileSync(pin, 'utf8').trim(); if (NAME_RE.test(v)) return v; } catch { /* not pinned yet */ }
+  try {
+    fs.mkdirSync(path.dirname(pin), { recursive: true });
+    fs.writeFileSync(pin, now + '\n', { flag: 'wx' }); // first writer wins
+  } catch { /* a racing writer pinned it, or the base is read-only */ }
+  try { const v = fs.readFileSync(pin, 'utf8').trim(); if (NAME_RE.test(v)) return v; } catch { /* fall through */ }
+  return now;
+}
+
+const scopeBase = () => (brokerScope() === 'ledger' ? path.join(ctx().ledger, 'broker') : path.join(os.homedir(), '.tracegate', 'broker'));
+
 export function brokerDir() {
   if (process.env.TRACEGATE_BROKER_DIR) return path.resolve(process.env.TRACEGATE_BROKER_DIR);
-  if (brokerScope() === 'ledger') return path.join(ctx().ledger, 'broker', hostName());
-  return path.join(os.homedir(), '.tracegate', 'broker', hostName());
+  const base = scopeBase();
+  return path.join(base, pinnedHostName(base));
 }
 
 /**
@@ -118,17 +176,35 @@ export function capacityOf(v, cores = hostCapacity()) {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
+// The socket for a broker directory named by `host`. Scope `ledger`, or an explicit
+// directory, keeps the old name byte for byte (a hash of the directory), so it still
+// reaches a broker an older version started there. Machine scope: one name per (user,
+// host), short enough for the macOS limit.
+function socketFor(dir, host) {
+  if (process.env.TRACEGATE_BROKER_DIR || brokerScope() === 'ledger') return path.join(os.tmpdir(), `tracegate-${crypto.createHash('sha256').update(dir).digest('hex').slice(0, 12)}.sock`);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : os.userInfo().username;
+  const h = crypto.createHash('sha256').update(`machine\u0000${host}\u0000${uid}\u0000${dir}`).digest('hex').slice(0, 10);
+  return path.join(os.tmpdir(), `tracegate-m${uid}-${h}.sock`);
+}
+
 export function socketPath() {
   if (process.env.TRACEGATE_BROKER_SOCKET) return path.resolve(process.env.TRACEGATE_BROKER_SOCKET);
   const dir = brokerDir();
-  // Scope `ledger`, or an explicit directory, keeps the old name byte for byte (a hash
-  // of the directory), so it still reaches a broker an older version started there.
-  if (process.env.TRACEGATE_BROKER_DIR || brokerScope() === 'ledger') return path.join(os.tmpdir(), `tracegate-${crypto.createHash('sha256').update(dir).digest('hex').slice(0, 12)}.sock`);
-  // Machine scope: one name per (user, host), short enough for the macOS limit.
-  const uid = typeof process.getuid === 'function' ? process.getuid() : os.userInfo().username;
-  const h = crypto.createHash('sha256').update(`machine\u0000${hostName()}\u0000${uid}\u0000${dir}`).digest('hex').slice(0, 10);
-  return path.join(os.tmpdir(), `tracegate-m${uid}-${h}.sock`);
+  return socketFor(dir, path.basename(dir));
 }
+
+/**
+ * The socket an older tracegate-ci (≤ 0.11.1) computes now: named by the CURRENT host
+ * name. Null when it is the same as socketPath() (no rename since the name was pinned),
+ * or when the socket or directory is set explicitly.
+ */
+export function legacySocketPath() {
+  if (process.env.TRACEGATE_BROKER_SOCKET || process.env.TRACEGATE_BROKER_DIR) return null;
+  const dir = path.join(scopeBase(), hostName());
+  const legacy = socketFor(dir, hostName());
+  return legacy === socketPath() ? null : legacy;
+}
+
 
 export function brokerConfig() {
   let raw = {};

@@ -608,6 +608,47 @@ try {
   }
   stopBrokersUnder(mroot); await sleep(300);
 
+  // A host rename does not start a second broker (macOS renames on a name clash).
+  {
+    const id = { TRACEGATE_MACHINE_ID: 'test-machine-rename' };
+    const asA = { ...id, TRACEGATE_HOST: 'hostA' }; const asB = { ...id, TRACEGATE_HOST: 'hostB' };
+    const hold = leaseIn(repoA, ['--class', 'gate', '--tokens', '2', '--label', 'before rename', '--', ...forever], asA);
+    const dirA = path.join(home, '.tracegate', 'broker', 'hostA');
+    for (let i = 0; i < 80 && !evsIn(dirA).some((e) => e.type === 'grant'); i++) await sleep(100);
+    const q = spawnSync(process.execPath, [CLI, 'queue', '--json'], { cwd: repoA, env: { ...menv, ...asB }, encoding: 'utf8', timeout: 15000 });
+    let st = {}; try { st = JSON.parse(q.stdout); } catch { /* shown below */ }
+    check('rename: after the host name changes, a client reaches the SAME broker', st.pid === Number(fs.readFileSync(path.join(dirA, 'broker.pid'), 'utf8')) && st.running?.some((j) => j.label === 'before rename'), q.stdout + q.stderr);
+    const g = leaseIn(repoA, ['--class', 'gate', '--tokens', '2', '--', process.execPath, '-e', 'console.log("gate ran")'], asB);
+    const early = await within(g.code, 2500);
+    check('rename: ...so a full-width gate under the new name waits for the one under the old name', early === 'still running' && !g.out().includes('gate ran'), `${early} ${g.out()}`);
+    check('rename: no directory was made for the new name', !fs.existsSync(path.join(home, '.tracegate', 'broker', 'hostB')));
+    check('rename: the broker also answers on the socket an older client computes from the new name', typeof st.legacySocket !== 'string' || fs.existsSync(st.legacySocket));
+    hold.p.kill('SIGTERM');
+    const gc = await within(g.code, 10000);
+    check('rename: ...and runs when it ends', gc === 0 && g.out().includes('gate ran'), `${gc} ${g.out()}`);
+    stopBrokersUnder(home); await sleep(300);
+    // An older broker on the socket named by the CURRENT host name (what ≤ 0.11.1
+    // computes after a rename): used, and named, never run beside.
+    const asC = { ...id, TRACEGATE_HOST: 'hostC' };
+    const paths = path.join(PKG, 'src', 'broker', 'paths.mjs');
+    const leg = spawnSync(process.execPath, ['--input-type=module', '-e', `const p = await import(${JSON.stringify(paths)}); console.log(p.legacySocketPath() ?? '')`], { cwd: repoA, env: { ...menv, ...asC }, encoding: 'utf8' }).stdout.trim();
+    check('rename: the legacy socket name differs from the pinned one', !!leg, leg);
+    const conns = [];
+    const old = net.createServer((sk) => {
+      conns.push(sk); let buf = ''; sk.setEncoding('utf8');
+      sk.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+        if (m.op === 'hello') sk.write(JSON.stringify({ type: 'hello', ref: m.ref, protocol: 2, version: '0.11.1', capacity: 2, pid: 4343 }) + '\n');
+        else if (m.op === 'request') sk.write(JSON.stringify({ type: 'granted', id: 'j1', tokens: 1, fence: 1, nested: false, memMB: 0, contended: false }) + '\n');
+        else if (m.op === 'release') sk.write(JSON.stringify({ type: 'ok', ref: m.ref }) + '\n'); } });
+    });
+    if (leg) await new Promise((r) => old.listen(leg, r));
+    const run = await new Promise((resolve) => { const p = spawn(process.execPath, [CLI, 'lease', '--quiet', '--', process.execPath, '-e', 'console.log("RAN")'], { cwd: repoA, env: { ...menv, ...asC }, stdio: ['ignore', 'pipe', 'pipe'] }); started.add(p); const r = { out: '' }; p.stdout.on('data', (d) => { r.out += d; }); p.stderr.on('data', (d) => { r.out += d; }); const t = setTimeout(() => p.kill('SIGKILL'), 15000); p.on('exit', (c) => { clearTimeout(t); started.delete(p); resolve({ ...r, status: c }); }); });
+    check('rename: an older broker on the legacy socket is used (one queue), with a warning naming it', run.status === 0 && run.out.includes('RAN') && /older tracegate-ci answers on/.test(run.out), `${run.status} ${run.out}`);
+    check('rename: ...and no current broker was started beside it', !fs.existsSync(path.join(home, '.tracegate', 'broker', 'hostA', 'broker.pid')) || (() => { try { process.kill(Number(fs.readFileSync(path.join(home, '.tracegate', 'broker', 'hostA', 'broker.pid'), 'utf8')), 0); return false; } catch { return true; } })());
+    for (const c of conns) c.destroy(); old.close();
+  }
+  stopBrokersUnder(mroot); await sleep(300);
+
   // Version skew: a 0.10.x broker (no protocol number in its hello) on the socket.
   {
     const oldSock = path.join(tdir, 'old.sock'); const oldDir = path.join(mroot, 'old-broker');

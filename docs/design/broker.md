@@ -238,6 +238,7 @@ is granted the widest width in `[minTokens, need]` that fits.
 | One broker per machine (§10), the protocol handshake (§5.2), `lease --on-demand` (I12) | 0.11.0 | Each sabotage-witnessed in `test/broker.mjs`. |
 | Leases survive a broker restart (I3, protocol 3) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
 | Nesting by process ancestry (I2) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
+| `<host>` pinned per machine (§10) | next | Sabotage-witnessed in `test/broker.mjs` Part 4. |
 | Recurring night windows for deploys | — | The next phase (ROADMAP). On-demand leases will be exempt. |
 | Footprint-partitioned trains | — | Waits for the Conductor's false-independence rate. |
 
@@ -301,7 +302,8 @@ fit. The load average is only a fallback when there is no second reading.
 - **The broker's state is per host** (`$HOME/.tracegate/broker/<host>/`, or
   `<ledger>/broker/<host>/` with scope `ledger`), because what it learns (durations, memory
   per token) is a property of one machine, and a home directory or a ledger may sit on
-  storage several machines share.
+  storage several machines share. `<host>` is pinned per machine (§10), so a host rename
+  keeps the same directory.
 - **The broker logs the hardware profile** (cores, performance cores, RAM, arch,
   container limits) in its start-up `capacity` event.
 
@@ -377,6 +379,25 @@ I1 ("one queue") held per repo and failed for the machine, which is what it is f
 
 `TRACEGATE_BROKER_DIR` and `TRACEGATE_BROKER_SOCKET` still win over either scope. A socket
 owned by another user is refused.
+
+**`<host>` is pinned per machine.** A host name changes under a running machine: macOS
+renames it (`MacBook-Pro-4`) when another on the network claims the name. Both the
+directory and the socket used to follow it, so a rename started a second broker beside the
+first, with a second queue. Now `<host>` is the name the machine had when its broker files
+were first used, recorded in `<base>/.machines/<hash of the machine id>` (macOS
+`IOPlatformUUID`, Linux `/etc/machine-id`, or `TRACEGATE_MACHINE_ID`; the id itself is
+never written). Until a rename this is the current host name, so the directory and socket
+are byte for byte what 0.11.x used. With no machine id it is the current host name, as
+before.
+
+| After a rename | What happens |
+|---|---|
+| A current client, a current broker | Same directory, same socket: one queue |
+| A current client; an older broker started under the NEW name | The client finds it on the socket named by the current host name, uses it, and warns, naming it. It starts nothing beside it; a current broker that starts and sees it there exits |
+| An older client; a current broker | The broker also answers on the socket named by the current host name, so the older client joins its queue (`status` shows it as `legacySocket`). A rename *while* the broker runs is not followed: an older client then starts its own, as before. Upgrade the client |
+| A home directory shared by machines whose clones share a machine id | They would share `<host>`; set `TRACEGATE_MACHINE_ID` per machine | The socket stays in the temp directory because of the
+~104-byte limit on macOS; `daemon install` carries `TMPDIR` so a scheduled tick finds the
+same socket as a shell.
 
 **What stays per ledger.** Every `enqueue` carries the client's `ledger` and `repo`.
 Durations and memory are keyed by `(class, label, ledger)`: two repos' `gate main` are

@@ -297,7 +297,7 @@ const WITNESSES = [
     'I11: work that is not preemptible is not held', 'broker.mjs'],
   // One broker per machine, the handshake and on-demand (test/broker.mjs Part 4, I12).
   ['machine-socket-not-ledger', 'src/broker/paths.mjs',
-    "update(`machine\\u0000${hostName()}\\u0000${uid}\\u0000${dir}`)", "update(`machine\\u0000${hostName()}\\u0000${uid}\\u0000${ledgerIdentity().ledger}`)",
+    "update(`machine\\u0000${host}\\u0000${uid}\\u0000${dir}`)", "update(`machine\\u0000${host}\\u0000${uid}\\u0000${ledgerIdentity().ledger}`)",
     "scope machine: repo A's daemon lease yields (exit 75) to repo B's gate", 'broker.mjs'],
   ['scope-ledger-opt-out', 'src/broker/paths.mjs',
     "process.env.TRACEGATE_BROKER_SCOPE || fromConfig || 'machine'", "'machine'",
@@ -319,6 +319,10 @@ const WITNESSES = [
   ['stray-lease-env-not-trusted', 'src/broker/server.mjs',
     'if (!anc || !claim.holder || anc.includes(claim.holder.pid)) parent = claim.id;', 'if (true) parent = claim.id;',
     "I2 ancestry: a process that is NOT a descendant but carries the holder's TRACEGATE_LEASE waits in the queue", 'broker.mjs'],
+  // The host name is pinned per machine (Part 4).
+  ['host-name-pinned', 'src/broker/paths.mjs',
+    'return path.join(base, pinnedHostName(base));', 'return path.join(base, hostName());',
+    'rename: after the host name changes, a client reaches the SAME broker', 'broker.mjs'],
   ['protocol-refuses-old-broker', 'src/broker/client.mjs',
     '  if (theirs < need) throw', '  if (false) throw',
     'skew: --on-demand against a protocol-1 broker exits 76 without running the command', 'broker.mjs'],

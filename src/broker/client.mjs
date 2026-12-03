@@ -6,7 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { brokerConfig, brokerDir, EX_PROTOCOL, ledgerIdentity, packageVersion, PROTOCOL, REATTACH_PROTOCOL, socketPath } from './paths.mjs';
+import { brokerConfig, brokerDir, EX_PROTOCOL, legacySocketPath, ledgerIdentity, packageVersion, PROTOCOL, REATTACH_PROTOCOL, socketPath } from './paths.mjs';
 
 // The broker-only entry: autostart loads nothing but the broker (see main.mjs).
 const MAIN = path.join(path.dirname(fileURLToPath(import.meta.url)), 'main.mjs');
@@ -29,22 +29,41 @@ const warnOnce = (key, text) => { if (warned.has(key)) return; warned.add(key); 
  * never run beside. `hello` adds fields to the handshake (owner, pid).
  */
 export async function connect({ autostart = true, timeoutMs = 8000, need = 1, hello = {} } = {}) {
-  const sock = socketPath();
+  let sock = socketPath();
   // The socket sits in a temp dir: never talk to one another user put there.
-  if (typeof process.getuid === 'function') {
-    let st = null; try { st = fs.lstatSync(sock); } catch { /* none yet */ }
-    if (st && st.uid !== process.getuid()) throw new Error(`refusing the broker socket ${sock}: it belongs to uid ${st.uid}, not to you (${process.getuid()})`);
-  }
-  const tryOnce = () => new Promise((resolve, reject) => {
-    const s = net.connect(sock);
+  const mine = (p) => {
+    if (typeof process.getuid !== 'function') return;
+    let st = null; try { st = fs.lstatSync(p); } catch { /* none yet */ }
+    if (st && st.uid !== process.getuid()) throw new Error(`refusing the broker socket ${p}: it belongs to uid ${st.uid}, not to you (${process.getuid()})`);
+  };
+  mine(sock);
+  const tryAt = (p) => new Promise((resolve, reject) => {
+    const s = net.connect(p);
     s.once('connect', () => resolve(s));
     s.once('error', reject);
   });
+  // After a host rename, an older broker (≤ 0.11.1) listens on the socket named by the
+  // NEW host name (paths.mjs). Use it, and say so: never start a second queue beside it.
+  const legacy = legacySocketPath();
+  const tryLegacy = async () => {
+    if (!legacy) return null;
+    try { mine(legacy); return wrap(await tryAt(legacy)); } catch (e) { if (e.code === undefined) throw e; return null; }
+  };
+  const viaLegacy = (c) => {
+    warnOnce(`legacy:${legacy}`, `a broker started by an older tracegate-ci answers on ${legacy}, the socket named by this machine's current host name; this client's socket is ${sock}. Using it, so the machine keeps one queue. Stop it once its jobs end (\`tracegate broker stop\`) so a current broker starts`);
+    sock = legacy; return c;
+  };
   let c = null;
-  try { c = wrap(await tryOnce()); } catch (e) {
-    if (!autostart || !['ENOENT', 'ECONNREFUSED'].includes(e.code)) throw e;
+  try { c = wrap(await tryAt(sock)); } catch (e) {
+    if (!['ENOENT', 'ECONNREFUSED'].includes(e.code)) throw e;
+    const old = await tryLegacy();
+    if (old) c = viaLegacy(old);
+    else if (!autostart) throw e;
   }
-  if (!c) c = await start(sock, timeoutMs, tryOnce);
+  if (!c) {
+    const r = await start(sock, timeoutMs, () => tryAt(sock), tryLegacy);
+    c = r.legacy ? viaLegacy(r.c) : r.c;
+  }
   try { await handshake(c, sock, need, hello); } catch (e) { c.close(); throw e; }
   return c;
 }
@@ -76,7 +95,7 @@ async function handshake(c, sock, need, extra) {
   c.broker = reply;
 }
 
-async function start(sock, timeoutMs, tryOnce) {
+async function start(sock, timeoutMs, tryOnce, tryLegacy = async () => null) {
   const dir = brokerDir();
   fs.mkdirSync(dir, { recursive: true });
   const out = fs.openSync(path.join(dir, 'broker.log'), 'a');
@@ -86,7 +105,10 @@ async function start(sock, timeoutMs, tryOnce) {
   const until = Date.now() + timeoutMs;
   for (;;) {
     await new Promise((r) => setTimeout(r, 100));
-    try { return wrap(await tryOnce()); } catch (e) {
+    try { return { c: wrap(await tryOnce()), legacy: false }; } catch (e) {
+      // The one we started saw an older broker on the legacy socket and stepped aside.
+      const old = await tryLegacy();
+      if (old) return { c: old, legacy: true };
       if (Date.now() > until) throw new Error(`no broker on ${sock} after starting one (see ${path.join(dir, 'broker.log')}): ${e.code ?? e.message}`);
     }
   }

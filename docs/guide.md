@@ -291,7 +291,10 @@ A lease asked for from inside another lease's process tree runs inside it, even 
 ### One broker for the machine
 
 - The broker's state is `$HOME/.tracegate/broker/<host>/`, and its socket is in the temp
-  directory, named by your user id and the host.
+  directory, named by your user id and the host. `<host>` is the name the machine had when
+  the broker first ran there, pinned by the machine's id, so a host rename (macOS does this
+  on a network name clash) does not start a second broker. Set `TRACEGATE_MACHINE_ID` where
+  the platform has no id, or where cloned machines share one.
 - Each job carries its repo's ledger. Durations and memory are learned per repo, so two
   repos' `gate main` don't share an estimate.
 - **One capacity per host.** The first broker to start uses its repo's config (capacity,

@@ -39,7 +39,7 @@ import path from 'node:path';
 import { ctx } from '../config.mjs';
 import { adapt, changed, deriveDefaults } from './adapt.mjs';
 import { apply, explain, initialState, queueOf, runningOf, schedule, snapshot } from './core.mjs';
-import { brokerConfig, brokerDir, ledgerIdentity, MIN_CLIENT_PROTOCOL, packageVersion, PROTOCOL, socketPath } from './paths.mjs';
+import { brokerConfig, brokerDir, legacySocketPath, ledgerIdentity, MIN_CLIENT_PROTOCOL, packageVersion, PROTOCOL, socketPath } from './paths.mjs';
 import { ancestorsOf, startOf, stillRunning } from './proc.mjs';
 import { hardware, sample } from './sampler.mjs';
 
@@ -302,7 +302,7 @@ export async function serve({ quiet = false } = {}) {
         break;
       }
       case 'status': send(s, { type: 'status', ref: msg.ref, ...snapshot(st, now), detached: runningOf(st).filter((j) => !ownerOf.has(j.id)).map((j) => j.id),
-        pid: process.pid, socket: sock, log: logFile, scope: cfg.scope, version, protocol: PROTOCOL, startedBy }); break;
+        pid: process.pid, socket: sock, ...(aliasSock ? { legacySocket: aliasSock } : {}), log: logFile, scope: cfg.scope, version, protocol: PROTOCOL, startedBy }); break;
       case 'explain': send(s, { type: 'explain', ref: msg.ref, ...explain(st, String(msg.id), now) }); break;
       case 'machine': {
         const { trees: _t, ...reading } = lastSample ?? {};
@@ -323,6 +323,7 @@ export async function serve({ quiet = false } = {}) {
 
   // ── socket ────────────────────────────────────────────────────────────────
   let stopping = false;
+  let aliasSock = null; // the legacy socket name this broker also answers on, if any
   const onConnection = (s) => {
     conns.set(s, { owner: `conn-${crypto.randomBytes(4).toString('hex')}`, jobs: new Set() });
     let buf = '';
@@ -348,10 +349,23 @@ export async function serve({ quiet = false } = {}) {
   };
   const server = net.createServer(onConnection);
 
+  // An older broker (≤ 0.11.1) on the socket named by the CURRENT host name serves
+  // this machine already: starting beside it would make two queues (paths.mjs).
+  const legacy = legacySocketPath();
+  if (legacy && await answers(legacy)) {
+    console.error(`tracegate broker: an older broker already serves this machine on ${legacy} (named by the current host name); not starting a second one. Stop it once its jobs end (\`tracegate broker stop\`)`);
+    process.exit(0);
+  }
+
   // The first budget is decided BEFORE the socket opens: a request that arrived
   // earlier would be granted against the full configured capacity.
   await resample();
   await listen(server, sock);
+  // …and answer on that name too, so an older client after a host rename finds this broker.
+  if (legacy) {
+    const alias = net.createServer(onConnection);
+    try { await listen(alias, legacy, { duplicate: 'return' }); aliasSock = legacy; } catch (e) { log(`could not also listen on ${legacy}: ${e.message}`); }
+  }
   // Leases restored without a connection end when their holder does.
   const holderCheck = setInterval(() => {
     let ended = false;
@@ -379,6 +393,7 @@ export async function serve({ quiet = false } = {}) {
     stopping = true;
     clearInterval(timer); clearInterval(idle); clearInterval(sampler); clearInterval(holderCheck);
     server.close(); try { fs.unlinkSync(sock); } catch { /* gone */ }
+    if (aliasSock) { try { fs.unlinkSync(aliasSock); } catch { /* gone */ } }
     for (const s of conns.keys()) s.destroy();
     process.exit(0);
   };
@@ -387,15 +402,29 @@ export async function serve({ quiet = false } = {}) {
   return server;
 }
 
+/** Does a live process answer on this unix socket? */
+function answers(sock) {
+  return new Promise((resolve) => {
+    const probe = net.connect(sock);
+    probe.once('connect', () => { probe.destroy(); resolve(true); });
+    probe.once('error', () => resolve(false));
+  });
+}
+
 // Bind the socket. A leftover socket file from a dead broker is removed; a LIVE
-// broker on it means we are a duplicate, and we exit quietly.
-function listen(server, sock) {
+// broker on it means we are a duplicate, and we exit quietly (or, for an alias,
+// give up on it with an error).
+function listen(server, sock, { duplicate = 'exit' } = {}) {
   return new Promise((resolve, reject) => {
     const tryListen = (retry) => {
       server.once('error', (e) => {
         if (e.code !== 'EADDRINUSE' || !retry) { reject(e); return; }
         const probe = net.connect(sock);
-        probe.once('connect', () => { probe.destroy(); console.error(`tracegate broker: another broker is already serving ${sock}`); process.exit(0); });
+        probe.once('connect', () => {
+          probe.destroy();
+          if (duplicate === 'return') { reject(new Error(`another broker is already serving ${sock}`)); return; }
+          console.error(`tracegate broker: another broker is already serving ${sock}`); process.exit(0);
+        });
         probe.once('error', () => { try { fs.unlinkSync(sock); } catch { /* gone */ } tryListen(false); });
       });
       server.listen(sock, () => { try { fs.chmodSync(sock, 0o600); } catch { /* best effort */ } resolve(); });
