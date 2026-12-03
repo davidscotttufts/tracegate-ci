@@ -128,10 +128,12 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 | `sync` | — | Default remote for `tracegate sync`. |
 | `bus` | — | The [release bus](#release-bus) store. |
 | `daemon` | — | [Daemon](#daemon) settings. |
+| `prune` | `{ "auto": true, "maxMB": 1024, "graceMinutes": 60, "everyHours": 6 }` | [Pruning](#pruning-the-cache) the ledger's cache. `keepHours` defaults to `maxAgeHours`. |
 | `broker`, `red`, `conductor`, `silence`, `deps` | — | See each section. |
 
 Environment overrides: `TRACEGATE_LEDGER`, `TRACEGATE_MAX_AGE_HOURS`,
-`TRACEGATE_INGEST_BUDGET_S`, `TRACEGATE_CONFIG` (another config file).
+`TRACEGATE_INGEST_BUDGET_S`, `TRACEGATE_CONFIG` (another config file),
+`TRACEGATE_PRUNE=off` (no automatic pruning).
 
 ### The pre-select hook
 
@@ -221,6 +223,7 @@ with `fs` can't be told apart.
 The ledger is `$(git rev-parse --git-common-dir)/tracegate/`, shared by every worktree.
 
 - `fp/` and `blobs/` are a cache. Deleting them is safe; it only costs predictions.
+  `tracegate prune` keeps them bounded (below).
 - The `*.tsv` logs are the evidence, one file per machine. Don't delete them: the entry bar
   reads them.
 
@@ -233,6 +236,7 @@ npx tracegate triage --lane api --file <test> --verdict flake|hole [--head <sha>
 npx tracegate replay --lane api --head <commit> --at <time> [--drop <regex>]
 npx tracegate full-done --lane api
 npx tracegate sync --remote user@host:/abs/path/.git/tracegate
+npx tracegate prune [--dry-run] [--json]  # bound the cache; never the logs
 ```
 
 - **triage.** `hole` means the footprint missed an input: a recorder bug. `flake` means the
@@ -249,6 +253,46 @@ npx tracegate sync --remote user@host:/abs/path/.git/tracegate
 - **sync** exchanges the ledger with another machine, over rsync or through a `gs://`
   prefix. Footprints and packets are merged, and each machine sends its own logs. The
   train queue and the daemon log stay on their machine.
+
+### Pruning the cache
+
+Without pruning, `fp/` and `blobs/` only grow: every ingest adds blobs, and a blob stays
+after the last footprint naming it is gone. `tracegate prune` removes:
+
+- footprints older than the reuse window (`maxAgeHours`, 72 h; the predictor never reuses
+  one older), and footprints of another footprint version (never reused either);
+- if the cache is still over `prune.maxMB` (default 1024), the oldest footprints inside the
+  window until it fits. That costs predictions, never correctness. `"maxMB": 0` turns the
+  cap off;
+- blobs that no remaining footprint names, and temp files a dead writer left.
+
+It never lists anything else: not the `*.tsv` and `*.jsonl` logs, not the `red/` and
+`deps/` packets, not config, locks, the broker directory or `daemon.log`.
+
+```sh
+npx tracegate prune --dry-run            # what would go, and how many bytes
+npx tracegate prune                      # do it
+npx tracegate prune --keep-hours 24 --max-mb 500 --json
+```
+
+It is safe while gates in other worktrees ingest. Nothing younger than `graceMinutes`
+(default 60, longer than an ingest's whole time budget) is removed, and an ingest that
+names an existing blob again refreshes its mtime first. Each file is checked again just
+before it goes, and directories are never removed. If a race still slips through, it can
+only remove cache: a footprint whose blob is missing makes its test run. One prune runs per
+machine at a time.
+
+It also runs by itself, at most once every `prune.everyHours` (6) per machine: after
+ingest in `tracegate run`, within a 5-second budget, and at the end of each idle
+[daemon](#daemon) tick, within 60 seconds. A pass that runs out of time removes only the
+old footprints it has already seen, and leaves blobs and the cap for the next pass.
+`"prune": { "auto": false }` or `TRACEGATE_PRUNE=off` turns that off. If you call
+`select`, `report` and `ingest` yourself instead of `tracegate run`, call
+`tracegate prune --auto` after ingest to get the same throttled pass.
+
+`sync` merges the cache as a union, so a remote that hasn't pruned sends pruned files
+back. They keep their old mtimes, and the next prune removes them again. `replay` of a run
+older than the window finds fewer footprints once they are pruned.
 
 ## Broker
 
@@ -394,6 +438,7 @@ queue with everything else. It also blocks agents from running `triage` and
   the target branch's tip. The daily full run then doesn't land on someone's gate.
 - **For the merge train**, it runs each queued PR once at its pinned commit. When the train
   gates the merge later, only what the merge changed has to run.
+- **When it's idle**, it [prunes the ledger's cache](#pruning-the-cache).
 
 Each piece runs in a throwaway worktree under a preemptible `daemon` lease. If a gate needs
 the machine, the piece stops, is logged `yielded`, and runs on a later tick. A piece that

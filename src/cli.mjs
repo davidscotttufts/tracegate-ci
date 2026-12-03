@@ -32,6 +32,10 @@ const USAGE = `usage: tracegate <command> [options]
   triage  --lane <l> --file <path> --verdict flake|hole [--head <sha12>]
   replay  --lane <l> --head <commit> --at <iso> [--drop <regex>] [--ignore-lock] [--node <v>] [--out <json>]
   full-done --lane <l>                 record a complete, green whole-lane run
+  prune   [--dry-run] [--json] [--keep-hours h] [--max-mb n] [--grace-min m] [--budget-s s] [--auto]
+                                       remove footprints past the reuse window (and, over the
+                                       size cap, the oldest) and blobs no footprint names;
+                                       never the logs or packets. --dry-run reports only
   red     list | show <id> | write --lane <l> --run <dir> [--base ref] | score
           | annotate <id> --verdict real|flake-suspect|infra|unclear --escalate true|false
                      --confidence 0..1 --reasons "…"
@@ -167,6 +171,7 @@ try {
   else if (cmd === 'bus') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = (await import('./bus.mjs')).bus(process.argv[3], { ...o, _id: id }); }
   else if (cmd === 'triage') triage(o);
   else if (cmd === 'full-done') fullDone(o);
+  else if (cmd === 'prune') process.exitCode = (await import('./prune.mjs')).pruneCli(o);
   else if (cmd === 'replay') replay(o);
   else if (cmd === 'red') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; (await import('./red.mjs')).red(process.argv[3], { ...o, _id: id }); }
   else if (cmd === 'deps') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; (await import('./deps.mjs')).deps(process.argv[3], { ...o, _id: id }); }

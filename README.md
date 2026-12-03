@@ -100,6 +100,7 @@ those. The full rules are in [How a decision is made](docs/guide.md#how-a-decisi
 | `tracegate pr` | The per-PR bar: run what a branch can affect, and post `local/pr-bar` on its head. |
 | `tracegate train` | Gate a queue of branches and land the green ones. |
 | `tracegate daemon` | Run full lanes at night and pre-test queued branches. |
+| `tracegate prune` | Keep the ledger's cache bounded. `--dry-run` shows what would go. Never touches the logs. |
 | `tracegate bus` | See what another machine is gating or deploying. |
 | `tracegate attest` / `verify` | Sign, and check, what was tested on a commit. |
 | `tracegate mcp` | The MCP server for agents. |

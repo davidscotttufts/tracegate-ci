@@ -18,6 +18,7 @@
 //   TRACEGATE_RED_ESCALATE  on|off: may a Red Reader escalation raise a flake to a hole (default on)
 //   TRACEGATE_DEPS          off|shadow|auto: the dependency rule for lockfile changes (default auto)
 //   TRACEGATE_CONDUCTOR     off|shadow|order: fail-first ordering (default shadow)
+//   TRACEGATE_PRUNE         off: no automatic ledger pruning (`tracegate prune` still works)
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -169,6 +170,7 @@ export function ctx() {
     roles: cfg.roles ?? null, // cross-machine roles read it (src/role/)
     commonDir: common,
     daemon: cfg.daemon ?? null, // `tracegate daemon` reads it (src/daemon.mjs)
+    prune: cfg.prune ?? null, // `tracegate prune` reads it (src/prune.mjs)
     broker: cfg.broker ?? null, // the broker reads it (src/broker/paths.mjs)
     red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}),
       recheck: { ...DEFAULTS.red.recheck, ...(cfg.red?.recheck ?? {}), ...(process.env.TRACEGATE_RED_RECHECK ? { mode: process.env.TRACEGATE_RED_RECHECK } : {}) },
