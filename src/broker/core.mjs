@@ -136,9 +136,28 @@ export function apply(st, ev) {
       break;
     }
     case 'advice': break; // recorded for audit only; ranks arrive as `rank` events
+    case 'checkpoint': {
+      // The first line of a rotated log (server.mjs): everything the events before it
+      // had built, so a replay from here reaches the same state as one from the start.
+      const c = ev.state ?? {};
+      const lim = (l) => l && { cpu: l.cpu, memMB: Number.isFinite(l.memMB) ? l.memMB : Infinity, pressure: l.pressure ?? null, why: l.why ?? [] };
+      st.fence = Math.max(st.fence, c.fence | 0); st.jobNo = Math.max(st.jobNo, c.jobNo | 0);
+      st.jobs = new Map((c.jobs ?? []).map((x) => [x.id, { ...x }]));
+      st.durations = new Map(c.durations ?? []); st.memory = new Map(c.memory ?? []);
+      if (c.limit) st.limit = lim(c.limit);
+      st.shadowLimit = lim(c.shadowLimit) ?? null;
+      break;
+    }
     default: break;
   }
   return st;
+}
+
+/** What a `checkpoint` event carries: the state, JSON-safe. Pure. Applying it restores `st`. */
+export function checkpointOf(st) {
+  const lim = (l) => l && { cpu: l.cpu, memMB: Number.isFinite(l.memMB) ? l.memMB : null, pressure: l.pressure ?? null, why: l.why ?? [] };
+  return { fence: st.fence, jobNo: st.jobNo, jobs: [...st.jobs.values()].map((j) => ({ ...j })),
+    durations: [...st.durations], memory: [...st.memory], limit: lim(st.limit), shadowLimit: lim(st.shadowLimit) };
 }
 
 /** p90 of recorded durations (seconds) for this job's (class, label), or null. */

@@ -38,8 +38,14 @@ export function summarize(events, { capacity, sinceMs = 0, now = Date.now() } = 
 
 export function observed(o) {
   const file = path.join(brokerDir(), 'events.jsonl');
-  let events = [];
-  try { events = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { /* none yet */ }
+  // Oldest first: the rotated files (events.jsonl.N … .1, server.mjs), then the current one.
+  const files = [];
+  for (let k = 1; k <= 50 && fs.existsSync(`${file}.${k}`); k++) files.unshift(`${file}.${k}`);
+  files.push(file);
+  const events = [];
+  for (const f of files) {
+    try { for (const l of fs.readFileSync(f, 'utf8').split('\n')) { if (!l) continue; try { events.push(JSON.parse(l)); } catch { /* torn */ } } } catch { /* none yet */ }
+  }
   const hours = Number(o.hours ?? 24 * 7);
   const s = summarize(events, { capacity: brokerConfig().capacity, sinceMs: Date.now() - hours * 3_600_000 });
   if (o.json) { console.log(JSON.stringify(s, null, 2)); return; }

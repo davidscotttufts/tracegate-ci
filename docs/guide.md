@@ -279,7 +279,7 @@ tracegate explain j42      # why j42 waits, and when it starts
 | `daemon` | 10 | yes |
 
 ```json
-{ "broker": { "capacity": 8, "idleMinutes": 30, "classes": { "adhoc": { "priority": 35 } } } }
+{ "broker": { "capacity": 8, "idleMinutes": 30, "classes": { "adhoc": { "priority": 35 } }, "log": { "maxMB": 16, "keep": 2 } } }
 ```
 
 A broker restart keeps the leases of holders that are still running, and `tracegate lease`
@@ -287,6 +287,11 @@ reattaches to them.
 
 A lease asked for from inside another lease's process tree runs inside it, even when
 `TRACEGATE_LEASE` was lost on the way.
+
+`log` bounds the broker's event log: past `maxMB` it is rotated to `events.jsonl.1`,
+keeping `keep` old files, and the new file starts with a checkpoint of everything learned
+so far (`TRACEGATE_BROKER_LOG_MAX_MB`, `TRACEGATE_BROKER_LOG_KEEP`). `broker.log` keeps one
+rotated copy at the same size.
 
 ### One broker for the machine
 

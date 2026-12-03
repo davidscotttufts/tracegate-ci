@@ -14,7 +14,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { apply, explain, initialState, PREEMPT_GAP, schedule } from '../src/broker/core.mjs';
+import { apply, checkpointOf, explain, estimateOf, initialState, PREEMPT_GAP, schedule } from '../src/broker/core.mjs';
 import { summarize } from '../src/broker/observed.mjs';
 import { PROTOCOL } from '../src/broker/paths.mjs';
 import { ancestorsOf, parseProcStat, parsePsParents, startOf, stillRunning } from '../src/broker/proc.mjs';
@@ -343,6 +343,24 @@ function sim(capacity) {
   const live = ancestorsOf(process.pid);
   check('proc: this process\'s real ancestry includes its parent', live === null || live[0] === process.ppid, JSON.stringify(live));
 }
+// Rotation (I8): a checkpoint carries the state, so a replay from it decides the same.
+{
+  const s = sim(4);
+  for (let i = 0; i < 4; i++) { const id = s.add({ class: 'gate', label: 'gate main', ledger: '/l' }); s.step(); s.tick(60); s.end(id); }
+  const run = s.add({ class: 'gate', label: 'busy', tokens: 2 }); s.step();
+  apply(s.st, { seq: s.st.seq + 1, at: s.now(), type: 'capacity', cpu: 3, memMB: null, applied: true });
+  const cp = JSON.parse(JSON.stringify({ seq: s.st.seq + 1, at: s.now(), type: 'checkpoint', state: checkpointOf(s.st) }));
+  apply(s.st, cp);
+  const fresh = apply(initialState({ capacity: 4 }), cp);
+  const probe = { class: 'gate', label: 'gate main', ledger: '/l', est: null };
+  check('checkpoint: what was learned survives (durations per ledger)', estimateOf(fresh, probe) === estimateOf(s.st, probe) && estimateOf(fresh, probe) === 60, String(estimateOf(fresh, probe)));
+  check('checkpoint: running jobs, fence, job numbers and the budget survive',
+    fresh.jobs.get(run)?.state === 'running' && fresh.fence === s.st.fence && fresh.jobNo === s.st.jobNo && fresh.limit.cpu === 3 && fresh.limit.memMB === Infinity && fresh.seq === cp.seq);
+  const e = { seq: cp.seq + 1, at: s.now(), type: 'enqueue', id: 'j99', class: 'gate', label: 'gate main', ledger: '/l', tokens: 2 };
+  apply(s.st, e); apply(fresh, e);
+  check('checkpoint: the next decision from the checkpoint equals the one from the full log', JSON.stringify(schedule(fresh, s.now())) === JSON.stringify(schedule(s.st, s.now())), JSON.stringify(schedule(fresh, s.now())));
+}
+
 // ── Part 2: a live broker ─────────────────────────────────────────────────────
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-broker-test-'));
 const env = { ...process.env, TRACEGATE_BROKER_DIR: path.join(tmp, 'broker'), TRACEGATE_BROKER_SOCKET: path.join(tmp, 's.sock'), TRACEGATE_BROKER_CAPACITY: '2', TRACEGATE_BROKER_ADAPTIVE: 'off' };
@@ -691,7 +709,7 @@ try {
   fs.rmSync(mroot, { recursive: true, force: true });
 }
 
-// ── Part 5: a broker restart, nesting by ancestry (live) ───────────────────────
+// ── Part 5: a broker restart, nesting by ancestry, log rotation (live) ─────────
 // Each check runs on its own broker, on a socket and directory under this test's
 // temp dir. A broker a lease starts by itself is stopped through its broker.pid.
 const stopBrokerIn = (dir) => { try { process.kill(Number(fs.readFileSync(path.join(dir, 'broker.pid'), 'utf8')), 'SIGTERM'); } catch { /* gone */ } };
@@ -799,8 +817,37 @@ try {
     check('I2 ancestry: ...and runs once the holder ends', sc === 0 && stray.out().includes('stray ran'), `${sc} ${stray.out()}`);
     stopBrokerIn(e.TRACEGATE_BROKER_DIR); await sleep(200);
   }
+  // Rotation: the log stays bounded, history reads across files, and learning survives.
+  {
+    const e = envFor('rotate', { TRACEGATE_BROKER_LOG_MAX_MB: '0.002', TRACEGATE_BROKER_LOG_KEEP: '2' });
+    const dir = e.TRACEGATE_BROKER_DIR; const file = path.join(dir, 'events.jsonl');
+    const b = await brokerUp(e);
+    const c = await rawTo(e.TRACEGATE_BROKER_SOCKET);
+    let ref = 0;
+    const ask = async (m) => { const r = `r${++ref}`; c.send({ ...m, ref: r }); return c.wait((x) => x.ref === r); };
+    for (let i = 0; i < 25; i++) {
+      const q = await ask({ op: 'request', class: 'gate', tokens: 1, label: 'learn me' });
+      await c.wait((x) => x.type === 'granted' && x.id === q.id);
+      await ask({ op: 'release', id: q.id });
+    }
+    const size = fs.statSync(file).size;
+    check('rotation: events.jsonl stays under its cap (plus one event)', size < 2097 + 2048, String(size));
+    check('rotation: at most `keep` rotated files are kept', fs.existsSync(`${file}.1`) && fs.existsSync(`${file}.2`) && !fs.existsSync(`${file}.3`), fs.readdirSync(dir).join(','));
+    check('rotation: the current file starts with a checkpoint', evsOf(dir)[0]?.type === 'checkpoint');
+    const h = await ask({ op: 'history', n: 30 });
+    const seqs = (h?.events ?? []).map((x) => x.seq);
+    const last = evsOf(dir).pop()?.seq;
+    check('rotation: history returns the newest events, across the rotated files, in order', seqs.length === 30 && seqs.at(-1) === last && seqs.every((x, i) => i === 0 || x === seqs[i - 1] + 1), JSON.stringify(seqs));
+    c.s.destroy(); b.kill('SIGTERM'); await new Promise((r) => b.on('exit', r));
+    await brokerUp(e);
+    const hog = await rawTo(e.TRACEGATE_BROKER_SOCKET); hog.send({ op: 'request', class: 'gate', tokens: 2, label: 'hog' }); await hog.wait((x) => x.type === 'granted');
+    const w = await rawTo(e.TRACEGATE_BROKER_SOCKET); w.send({ op: 'request', class: 'gate', tokens: 1, label: 'learn me' }); await w.wait((x) => x.type === 'queued');
+    w.send({ op: 'status', ref: 's' }); const st = await w.wait((x) => x.ref === 's');
+    check('rotation: after a restart, what was learned before the rotations still sizes the job (a duration estimate)', Number.isFinite(st?.queued?.find((x) => x.label === 'learn me')?.est), JSON.stringify(st?.queued));
+    hog.s.destroy(); w.s.destroy(); stopBrokerIn(dir); await sleep(200);
+  }
 } finally {
-  for (const n of ['restart', 'restart-old', 'restart-dead', 'nest']) stopBrokerIn(path.join(tmp, n));
+  for (const n of ['restart', 'restart-old', 'restart-dead', 'nest', 'rotate']) stopBrokerIn(path.join(tmp, n));
   await sleep(200);
 }
 

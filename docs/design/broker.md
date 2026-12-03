@@ -102,7 +102,7 @@ tracegate lease --class gate --tokens 4 --est 900 --label "gate main@abc123" -- 
 | I5 | **EASY backfill.** A later job may jump ahead only if it fits now and, by its duration estimate, ends before the head job's reservation. Preemptible jobs may always backfill, since they can be evicted | F8 |
 | I6 | **Preempt only preemptible work, across a priority gap of ≥ 10.** Lowest priority first; a running gate is never preempted | F1 (the daemon yields by rule, not by `pgrep`) |
 | I7 | **Fencing.** Every grant carries a strictly increasing fence token (`TRACEGATE_FENCE`), so a writer can refuse stale authority | F7, and future ledger writes |
-| I8 | **Event-sourced and deterministic.** All state is a pure function of an append-only JSONL event log. The scheduler is a pure function of (state, now). Replaying the log reproduces every decision | Audit, debugging, the "never delete evidence" rule |
+| I8 | **Event-sourced and deterministic.** All state is a pure function of an append-only JSONL event log. The scheduler is a pure function of (state, now). Replaying the log reproduces every decision. Past `log.maxMB` (default 16) the log is rotated to `events.jsonl.1` … `.N` (`log.keep`, default 2), and the new file opens with a `checkpoint` event that carries the whole state, so a replay from it decides exactly as one from the start | Audit, debugging, the "never delete evidence" rule |
 | I12 | **On demand.** A lease marked `--on-demand` (work a person asked for now, such as a deploy) is ordered ahead of every queued job that is not on demand. While it lives, preemptible work yields at once, with no priority gap, and none starts. It never preempts work that is not preemptible. A preemptible class cannot be on demand | A requested deploy waiting behind the queue |
 
 **Job classes** (defaults; the config can override them):
@@ -239,6 +239,7 @@ is granted the widest width in `[minTokens, need]` that fits.
 | Leases survive a broker restart (I3, protocol 3) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
 | Nesting by process ancestry (I2) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
 | `<host>` pinned per machine (§10) | next | Sabotage-witnessed in `test/broker.mjs` Part 4. |
+| Event-log rotation with checkpoints (I8) | next | Sabotage-witnessed in `test/broker.mjs` Parts 1 and 5. |
 | Recurring night windows for deploys | — | The next phase (ROADMAP). On-demand leases will be exempt. |
 | Footprint-partitioned trains | — | Waits for the Conductor's false-independence rate. |
 

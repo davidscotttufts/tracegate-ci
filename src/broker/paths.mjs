@@ -47,12 +47,14 @@
 //     "hosts": { "<host>": { "capacity": …, "adaptive": {…} } }   per-machine overrides
 //     "classes": { "gate": { "priority": 50, "preemptible": false }, ... }   merged over the defaults
 //     "advisor": { "command": "…", "mode": "shadow" | "enforce", "version": "1" }
+//     "log": { "maxMB": 16, "keep": 2 }    rotate events.jsonl past maxMB, keeping `keep`
+//                                        rotated files (events.jsonl.1 …); see server.mjs
 //   }
 // Environment: TRACEGATE_BROKER_SCOPE (machine|ledger), TRACEGATE_BROKER_DIR,
 // TRACEGATE_BROKER_SOCKET, TRACEGATE_BROKER_CAPACITY, TRACEGATE_BROKER_ADAPTIVE
 // (off|shadow|on), TRACEGATE_BROKER_SAMPLE_FILE (sampler.mjs), TRACEGATE_MACHINE_ID
 // (a stable id for this machine, when the platform has none or a container shares
-// one). An explicit
+// one), TRACEGATE_BROKER_LOG_MAX_MB, TRACEGATE_BROKER_LOG_KEEP. An explicit
 // TRACEGATE_BROKER_DIR or TRACEGATE_BROKER_SOCKET wins over the scope.
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -205,6 +207,15 @@ export function legacySocketPath() {
   return legacy === socketPath() ? null : legacy;
 }
 
+/** events.jsonl rotation: { maxBytes, keep }. Env wins over the config; defaults 16 MB, 2. */
+export function logLimits(raw = {}) {
+  const mb = Number(process.env.TRACEGATE_BROKER_LOG_MAX_MB || raw.log?.maxMB || 16);
+  const keep = Number(process.env.TRACEGATE_BROKER_LOG_KEEP ?? raw.log?.keep ?? 2);
+  return {
+    maxBytes: Number.isFinite(mb) && mb > 0 ? Math.max(1024, Math.round(mb * 1024 * 1024)) : 16 * 1024 * 1024,
+    keep: Number.isInteger(keep) && keep >= 1 && keep <= 50 ? keep : 2,
+  };
+}
 
 export function brokerConfig() {
   let raw = {};
@@ -215,5 +226,5 @@ export function brokerConfig() {
   const adaptive = resolvePolicy({ ...(raw.adaptive ?? {}), ...(mine.adaptive ?? {}), ...(process.env.TRACEGATE_BROKER_ADAPTIVE ? { mode: process.env.TRACEGATE_BROKER_ADAPTIVE } : {}) });
   const classes = { ...DEFAULT_CLASSES };
   for (const [k, v] of Object.entries(raw.classes ?? {})) classes[k] = { ...(DEFAULT_CLASSES[k] ?? { priority: 30, preemptible: false }), ...v };
-  return { capacity, classes, adaptive, host: hostName(), scope: brokerScope(), idleMinutes: raw.idleMinutes ?? 30, advisor: raw.advisor ?? null };
+  return { capacity, classes, adaptive, host: hostName(), scope: brokerScope(), idleMinutes: raw.idleMinutes ?? 30, advisor: raw.advisor ?? null, log: logLimits(raw) };
 }

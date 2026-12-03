@@ -6,7 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { brokerConfig, brokerDir, EX_PROTOCOL, legacySocketPath, ledgerIdentity, packageVersion, PROTOCOL, REATTACH_PROTOCOL, socketPath } from './paths.mjs';
+import { brokerConfig, brokerDir, EX_PROTOCOL, legacySocketPath, ledgerIdentity, logLimits, packageVersion, PROTOCOL, REATTACH_PROTOCOL, socketPath } from './paths.mjs';
 
 // The broker-only entry: autostart loads nothing but the broker (see main.mjs).
 const MAIN = path.join(path.dirname(fileURLToPath(import.meta.url)), 'main.mjs');
@@ -98,7 +98,11 @@ async function handshake(c, sock, need, extra) {
 async function start(sock, timeoutMs, tryOnce, tryLegacy = async () => null) {
   const dir = brokerDir();
   fs.mkdirSync(dir, { recursive: true });
-  const out = fs.openSync(path.join(dir, 'broker.log'), 'a');
+  // The broker's stdout log is bounded like its event log: one rotated copy.
+  const logPath = path.join(dir, 'broker.log');
+  let lim; try { lim = brokerConfig().log; } catch { lim = logLimits(); }
+  try { if (fs.statSync(logPath).size > lim.maxBytes) fs.renameSync(logPath, `${logPath}.1`); } catch { /* none yet */ }
+  const out = fs.openSync(logPath, 'a');
   // Another client may have started one meanwhile: the duplicate exits (server.mjs listen).
   const child = spawn(process.execPath, [MAIN, 'serve'], { detached: true, stdio: ['ignore', out, out], env: process.env });
   child.unref();

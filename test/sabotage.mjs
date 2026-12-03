@@ -323,6 +323,10 @@ const WITNESSES = [
   ['host-name-pinned', 'src/broker/paths.mjs',
     'return path.join(base, pinnedHostName(base));', 'return path.join(base, hostName());',
     'rename: after the host name changes, a client reaches the SAME broker', 'broker.mjs'],
+  // The event log rotates (Part 5).
+  ['log-rotates', 'src/broker/server.mjs',
+    'if (logBytes > cfg.log.maxBytes) rotate();', '',
+    'rotation: events.jsonl stays under its cap (plus one event)', 'broker.mjs'],
   ['protocol-refuses-old-broker', 'src/broker/client.mjs',
     '  if (theirs < need) throw', '  if (false) throw',
     'skew: --on-demand against a protocol-1 broker exits 76 without running the command', 'broker.mjs'],

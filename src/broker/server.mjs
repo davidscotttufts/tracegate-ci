@@ -25,7 +25,10 @@
 // Persistence (I8): every state change is an event appended to
 // <broker dir>/events.jsonl BEFORE it is acted on. On start the log is
 // replayed; jobs a previous broker left queued are closed with reason
-// `broker-restart`, and running ones are restored or ended (above).
+// `broker-restart`, and running ones are restored or ended (above). Past
+// `log.maxMB` the log is rotated to events.jsonl.1 (… up to `log.keep` files), and
+// the new one starts with a `checkpoint` event holding the replayed state, so what
+// was learned survives and the newest events are always in the current file.
 //
 // Adaptive capacity (I9): every `sampleSeconds` it reads the machine (sampler.mjs)
 // and the memory of each lease's process tree, asks adapt.mjs for the budgets,
@@ -38,7 +41,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { ctx } from '../config.mjs';
 import { adapt, changed, deriveDefaults } from './adapt.mjs';
-import { apply, explain, initialState, queueOf, runningOf, schedule, snapshot } from './core.mjs';
+import { apply, checkpointOf, explain, initialState, queueOf, runningOf, schedule, snapshot } from './core.mjs';
 import { brokerConfig, brokerDir, legacySocketPath, ledgerIdentity, MIN_CLIENT_PROTOCOL, packageVersion, PROTOCOL, socketPath } from './paths.mjs';
 import { ancestorsOf, startOf, stillRunning } from './proc.mjs';
 import { hardware, sample } from './sampler.mjs';
@@ -46,6 +49,16 @@ import { hardware, sample } from './sampler.mjs';
 const ADVISOR_TIMEOUT_MS = 10_000;
 const HOLDER_CHECK_MS = 3_000; // how often a lease with no connection checks on its holder
 
+/** The last `n` events, newest last, from events.jsonl and then its rotated files. */
+export function tailEvents(logFile, n, keep = 50) {
+  let out = [];
+  for (let k = 0; k <= keep && out.length < n; k++) {
+    let text; try { text = fs.readFileSync(k ? `${logFile}.${k}` : logFile, 'utf8'); } catch { if (k) break; continue; }
+    const evs = text.trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    out = [...evs, ...out];
+  }
+  return out.slice(-n);
+}
 
 export async function serve({ quiet = false } = {}) {
   const cfg = brokerConfig();
@@ -64,16 +77,37 @@ export async function serve({ quiet = false } = {}) {
 
   // ── replay ────────────────────────────────────────────────────────────────
   const st = initialState({ capacity: cfg.capacity, classes: cfg.classes, defaultTokenMB: policy.defaultTokenMB, starvationS: policy.starvationS });
+  // A rotation that died between its two renames left the new log beside the old one.
+  if (!fs.existsSync(logFile) && fs.existsSync(`${logFile}.new`)) fs.renameSync(`${logFile}.new`, logFile);
   if (fs.existsSync(logFile)) {
     for (const line of fs.readFileSync(logFile, 'utf8').split('\n')) {
       if (!line.trim()) continue;
       try { apply(st, JSON.parse(line)); } catch { /* a torn last line is skipped */ }
     }
   }
+  // ── rotation ──────────────────────────────────────────────────────────────
+  // events.jsonl → .1 → .2 …, at most `keep` kept. The new log is written beside the
+  // old one first and renamed into place, so a crash leaves one whole log either way.
+  let logBytes = 0; try { logBytes = fs.statSync(logFile).size; } catch { /* new */ }
+  const rotate = () => {
+    const { keep } = cfg.log;
+    const cp = { seq: st.seq + 1, at: Date.now(), type: 'checkpoint', state: checkpointOf(st) };
+    const line = JSON.stringify(cp) + '\n';
+    fs.writeFileSync(`${logFile}.new`, line);
+    for (let k = keep + 1; fs.existsSync(`${logFile}.${k}`); k++) fs.rmSync(`${logFile}.${k}`, { force: true });
+    for (let k = keep; k >= 2; k--) if (fs.existsSync(`${logFile}.${k - 1}`)) fs.renameSync(`${logFile}.${k - 1}`, `${logFile}.${k}`);
+    if (fs.existsSync(logFile)) fs.renameSync(logFile, `${logFile}.1`);
+    fs.renameSync(`${logFile}.new`, logFile);
+    apply(st, cp);
+    logBytes = Buffer.byteLength(line);
+  };
   const emit = (ev) => {
     const e = { seq: st.seq + 1, at: Date.now(), ...ev };
-    fs.appendFileSync(logFile, JSON.stringify(e) + '\n');
+    const line = JSON.stringify(e) + '\n';
+    fs.appendFileSync(logFile, line);
     apply(st, e);
+    logBytes += Buffer.byteLength(line);
+    if (logBytes > cfg.log.maxBytes) rotate();
     return e;
   };
   if (st.capacity !== cfg.capacity) st.capacity = cfg.capacity; // config wins over the log
@@ -314,8 +348,7 @@ export async function serve({ quiet = false } = {}) {
       }
       case 'history': {
         const n = Math.min(Math.max(1, msg.n | 0 || 50), 1000);
-        const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').slice(-n).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-        send(s, { type: 'history', ref: msg.ref, events: lines }); break;
+        send(s, { type: 'history', ref: msg.ref, events: tailEvents(logFile, n, cfg.log.keep) }); break;
       }
       default: send(s, { type: 'error', ref: msg.ref, error: `unknown op ${msg.op}` });
     }
