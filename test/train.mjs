@@ -152,7 +152,15 @@ for (const p of ['base-a', 'base-b', 'pbad', 'base-d']) T.add({ pr: p === 'pbad'
 const r11 = T.run({ ...opts, gate: `MODE=partial node ${JSON.stringify(baseGate)}` });
 check('partial overlap: the train still bisects, and rejects the PR that is red beyond the base', r11.rejected.map((x) => x.pr).join() === 'pbad' && !r11.stopped && r11.gates === 5, JSON.stringify(r11));
 check('...halves red only where the base is are held: not landed, not rejected, still queued', r11.held.map((h) => h.prs.join('+')).join() === 'base-a+base-b,base-d' && r11.landed.length === 0 && T.queue().map((q) => q.pr).sort().join() === 'base-a,base-b,base-d' && g('rev-parse', 'main') === baseTip, JSON.stringify(r11.held));
-for (const p of ['base-a', 'base-b', 'base-d']) T.drop({ pr: p });
+check('...each held PR logs a `held` event naming the base-red files, and stays queued', T.holdStreak('base-a', 'base-red test/env.test.ts') === 1 && T.history(50).some((h) => h.event === 'held' && h.pr === 'base-d'));
+// The hold is bounded: held --max-holds trains in a row for the same files, a half
+// falls through to bisection and its PRs are rejected alone, with the count.
+branch('pbad2', 'src/pbad2.txt', 'BAD\n'); T.add({ pr: 'pbad2' });
+const r12 = T.run({ ...opts, gate: `MODE=partial node ${JSON.stringify(baseGate)}`, 'max-holds': 2 });
+check('max-holds: under the bound, a half red only where the base is is held again', r12.held.flatMap((h) => h.prs).sort().join() === 'base-a,base-b,base-d' && r12.rejected.map((x) => x.pr).join() === 'pbad2' && T.holdStreak('base-a', 'base-red test/env.test.ts') === 2, JSON.stringify(r12));
+branch('pbad3', 'src/pbad3.txt', 'BAD\n'); T.add({ pr: 'pbad3' });
+const r13 = T.run({ ...opts, gate: `MODE=partial node ${JSON.stringify(baseGate)}`, 'max-holds': 2 });
+check('max-holds: held K trains in a row for the same files → bisected and rejected, never held forever', r13.held.length === 0 && r13.rejected.map((x) => x.pr).sort().join() === 'base-a,base-b,base-d,pbad3' && r13.rejected.filter((x) => x.pr.startsWith('base-')).every((x) => /held 2 trains in a row/.test(x.why)) && r13.landed.length === 0 && g('rev-parse', 'main') === baseTip && T.queue().length === 0, JSON.stringify(r13));
 
 // ── one train at a time ─────────────────────────────────────────────────────
 const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });

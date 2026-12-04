@@ -24,7 +24,13 @@
 //                nothing more lands or is rejected, the queue is kept.
 //                `do-not-bisect:base` on a HALF means that half fails only where
 //                the base does: no culprit in it, so it is neither bisected nor
-//                rejected nor landed (its PRs stay queued). Otherwise split the
+//                rejected nor landed (its PRs stay queued, and a `held` event is
+//                logged per PR with the base-red files as its note). The hold is
+//                BOUNDED: a PR held `--max-holds` (default 3) trains in a row for
+//                the same base-red files falls through to bisection, so a half
+//                wrongly read as base-red cannot sit in the queue forever; at
+//                worst it is rejected alone, with the hold count in the reason.
+//                `--max-holds 0` never falls through. Otherwise split the
 //                batch in halves and gate BOTH (the second on top of whatever the
 //                first landed) before going deeper, so the sibling rule can fire
 //                early. A single red PR is rejected. At most 2n − 1 gates.
@@ -36,7 +42,8 @@
 // verdict can stop a train, never land anything.
 // Pushing is opt-in (`--push`), never the default.
 //
-// The queue is `trainq-<host>.tsv`, append-only: add, drop, landed, rejected.
+// The queue is `trainq-<host>.tsv`, append-only: add, drop, landed, rejected,
+// held (a held PR stays queued).
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -58,11 +65,21 @@ const ID = /^[A-Za-z0-9._#/-]{1,100}$/;
 export function queue(target = null) {
   const last = new Map();
   for (const r of readTsv('trainq-').sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))) {
-    if (r.event === 'add') last.set(r.pr, r); else if (last.has(r.pr)) last.set(r.pr, { ...last.get(r.pr), event: r.event, note: r.note });
+    // `held` is a note, not a state: a held PR stays queued.
+    if (r.event === 'add') last.set(r.pr, r); else if (r.event !== 'held' && last.has(r.pr)) last.set(r.pr, { ...last.get(r.pr), event: r.event, note: r.note });
   }
   return [...last.values()].filter((r) => r.event === 'add' && (!target || r.target === target));
 }
 export function history(n = 20) { return readTsv('trainq-').slice(-n); }
+
+/** How many trains in a row held `pr` for `note` since it was last added. */
+export function holdStreak(pr, note) {
+  const rows = readTsv('trainq-').filter((r) => r.pr === pr).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+  let n = 0;
+  for (let i = rows.length - 1; i >= 0 && rows[i].event === 'held' && rows[i].note === note; i--) n++;
+  return n;
+}
+export const DEFAULT_MAX_HOLDS = 3;
 
 export function add(o) {
   const [id, ref] = String(o.pr ?? '').split('=');
@@ -186,6 +203,8 @@ export function run(o = {}) {
     const batches = [...q.filter((p) => alone.includes(p.pr)).map((p) => [p]), q.filter((p) => !alone.includes(p.pr))].filter((b) => b.length);
     const reject = (p, why) => { appendTsv('trainq-', TRAINQ_HEADER, [now(), p.pr, p.ref, p.sha, target, 'rejected', why]); out.rejected.push({ pr: p.pr, why }); say(`${p.pr} rejected: ${why}`); };
     const halted = () => out.invalidated || out.stopped;
+    // Heads of halves that were held too often and are bisected anyway (--max-holds).
+    const forced = new Map();
     // Gate `prs` on top of `tip`; land on green. Returns the red gate ({ merged,
     // head }) or null (green, conflicts only, or the train stopped).
     const gateOnce = (prs) => {
@@ -219,6 +238,15 @@ export function run(o = {}) {
       // A half red only where the base is red holds no culprit. It is not landed
       // (it is red) and not rejected; its PRs stay queued for the next train.
       if (v.verdict === 'do-not-bisect:base' && depth > 0) {
+        const note = `base-red ${[...(v.baseRed ?? [])].sort().join(',')}`;
+        const maxHolds = o['max-holds'] === undefined || o['max-holds'] === true ? DEFAULT_MAX_HOLDS : Number(o['max-holds']);
+        const streak = Math.min(...r.merged.map((p) => holdStreak(p.pr, note)));
+        if (maxHolds > 0 && streak >= maxHolds) {
+          forced.set(r.head, streak);
+          say(`red only where the base is (${r.merged.map((p) => p.pr).join(', ')}), but held ${streak} trains in a row for the same files (--max-holds ${maxHolds}): bisecting it.`);
+          return true;
+        }
+        for (const p of r.merged) appendTsv('trainq-', TRAINQ_HEADER, [now(), p.pr, p.ref, p.sha, target, 'held', note]);
         out.held.push({ prs: r.merged.map((p) => p.pr), head: r.head, reason: v.reason, packets: v.packets.map((p) => p.id) });
         say(`red only where the base is (${r.merged.map((p) => p.pr).join(', ')}): ${v.reason}. Not bisected, not rejected; kept in the queue.`);
         return false;
@@ -229,7 +257,7 @@ export function run(o = {}) {
     };
     const bisect = (r, depth = 0) => {
       if (!r || halted() || !mayBisect(r, depth)) return;
-      if (r.merged.length === 1) { reject(r.merged[0], `red gate at ${r.head.slice(0, 12)}`); return; }
+      if (r.merged.length === 1) { reject(r.merged[0], `red gate at ${r.head.slice(0, 12)}${forced.has(r.head) ? ` (red only where the base is, held ${forced.get(r.head)} trains in a row; --max-holds reached)` : ''}`); return; }
       const half = Math.ceil(r.merged.length / 2);
       say(`red: bisecting ${r.merged.length} PRs`);
       // Both halves are gated before either is bisected further, so two sibling
@@ -267,5 +295,5 @@ export function train(sub, o) {
   if (sub === 'drop') { drop(o); console.log(`tracegate train: ${o.pr} dropped`); return 0; }
   if (sub === 'status') { const s = status(o); console.log(o.json ? JSON.stringify(s, null, 2) : [`queued (${s.queued.length}):`, ...s.queued.map((p) => `  ${p.pr.padEnd(16)} ${p.sha} → ${p.target}  (${p.ref})`), 'recent:', ...s.recent.map((r) => `  ${r.at}  ${r.pr.padEnd(16)} ${r.event}${r.note ? `  ${r.note}` : ''}`)].join('\n')); return 0; }
   if (sub === 'run') { const r = run(o); if (o.json) console.log(JSON.stringify(r, null, 2)); return r.invalidated || r.stopped || r.rejected.length || r.held.length ? 1 : 0; }
-  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--push] [--json]');
+  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--max-holds n] [--push] [--json]');
 }

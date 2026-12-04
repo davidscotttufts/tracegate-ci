@@ -527,8 +527,11 @@ borrows the checkout's `node_modules`. It runs under the same caps, and only wit
 what is left of `budgetS` after the re-checks at the gate's own tree. Each failing
 file then carries `base: { result, ms, cases }`, and the packet carries
 `baseRecheck: { ref, cap, skipped }`. A file is **base-red** when it fails alone at
-the base with at least one failing test case of the same name. A pass, a timeout,
-a failure on other cases, or a suite that failed with no case names is not evidence.
+the base with exactly the same set of failing test cases as at the gate's tree.
+One shared case is not enough: a date bomb on the base can fail case X while a PR
+breaks case Y in the same file, and a broken base worktree fails every case. A pass,
+a timeout, a different set of cases (more or fewer), or a suite that failed with no
+case names is not evidence.
 The base re-check is skipped, and `skipped` says why, when the base is not an
 ancestor of the gate's tree, has the same tree, or has a different lockfile (the
 borrowed `node_modules` would then not be the base's), or when the budget is spent.
@@ -562,7 +565,10 @@ that siblings are seen early, and stops on `do-not-bisect` with nothing landed o
 rejected and the queue kept. The one exception is `do-not-bisect:base` on a HALF
 during a bisection: that half fails only where the base does, so it holds no culprit.
 It is not bisected further, not rejected and not landed; its PRs stay queued and are
-listed in the result's `held`. `--no-verdict` bisects regardless. Another train
+listed in the result's `held` (and logged as a `held` event per PR). The hold is
+bounded: a PR held `--max-holds` trains in a row (default 3) for the same base-red
+files falls through to bisection, and alone it is rejected, the reason saying how
+many times it was held. `--max-holds 0` holds forever. `--no-verdict` bisects regardless. Another train
 script sets the three environment variables (`TRACEGATE_TRAIN_ID`,
 `TRACEGATE_TRAIN_PRS`, `TRACEGATE_TRAIN_BASE`) on its gate and runs `red verdict
 --head`; to act on `do-not-bisect:base` it should stop at the first gate and, on a

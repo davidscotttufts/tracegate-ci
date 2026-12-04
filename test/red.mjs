@@ -202,6 +202,21 @@ check('escalation: score counts it raised, and overridden by the person', (() =>
   check('base: base-red plus files that pass alone under load → do-not-bisect:load, naming the base-red file', vPL.verdict === 'do-not-bisect:load' && vPL.baseRed.join() === 'test/a.test.ts', JSON.stringify(vPL));
   const vC = red.verdict(pk({ ...real, baseRun: atBase({ result: 'failed', cases: ['cannot find module ./generated'] }, { result: 'failed', cases: [] }) }));
   check('base: a base failure on OTHER test cases (or none) is not evidence → bisect', vC.verdict === 'bisect' && vC.baseRed.length === 0, JSON.stringify(vC));
+  // One shared case is not enough: the failing case SETS must be equal.
+  {
+    const twoCases = (file, names) => ({ name: path.join(repo, file), status: 'failed', startTime: 100, endTime: 350, assertionResults: names.map((n) => ({ fullName: n, status: 'failed', failureMessages: ['x'] })) });
+    const saved = fs.readFileSync(path.join(two, 'results.json'), 'utf8');
+    try {
+      // The base's date bomb fails case X; a PR breaks case Y in the same file.
+      fs.writeFileSync(path.join(two, 'results.json'), JSON.stringify({ testResults: [twoCases('test/a.test.ts', ['X', 'Y'])] }));
+      const vDB = red.verdict(pk({ solo: { results: { 'test/a.test.ts': { result: 'failed', ms: 40 } }, cap: null }, machine: quiet, baseRun: atBase({ result: 'failed', cases: ['X'] }, null) }));
+      check('base: date bomb fails X at the base, the train also fails Y in the same file → bisect, not base-red', vDB.verdict === 'bisect' && vDB.baseRed.length === 0, JSON.stringify(vDB));
+      // A broken base worktree fails every case; the train fails only X.
+      fs.writeFileSync(path.join(two, 'results.json'), JSON.stringify({ testResults: [twoCases('test/a.test.ts', ['X'])] }));
+      const vWT = red.verdict(pk({ solo: { results: { 'test/a.test.ts': { result: 'failed', ms: 40 } }, cap: null }, machine: quiet, baseRun: atBase({ result: 'failed', cases: ['X', 'Y', 'Z'] }, null) }));
+      check('base: a broken base worktree fails every case, the train fails one of them → bisect, not base-red', vWT.verdict === 'bisect' && vWT.baseRed.length === 0, JSON.stringify(vWT));
+    } finally { fs.writeFileSync(path.join(two, 'results.json'), saved); }
+  }
   const vT = red.verdict(pk({ ...real, baseRun: atBase({ result: 'timeout' }, { result: 'timeout' }) }));
   check('base: a base re-run that timed out is not evidence → bisect', vT.verdict === 'bisect' && vT.baseRed.length === 0);
   const vLB = red.verdict(pk({ solo: solo('passed', 'passed'), machine: busy, baseRun: atBase(both, both) }));

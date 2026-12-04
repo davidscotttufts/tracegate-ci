@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Fixed:
+- A file is base-red only when its set of failing test cases equals the base's. One
+  shared case hid a PR: a date bomb on the base failing case X while the PR broke case Y
+  in the same file, or a broken base worktree failing every case.
+- `tracegate train run` bounds the hold on a half red only where the base is: after
+  `--max-holds` (default 3) trains in a row for the same base-red files it bisects that
+  half, so a PR is never held forever. Each hold is logged as a `held` queue event.
+
 ## 0.11.1 (2026-12-02)
 
 Fixed:

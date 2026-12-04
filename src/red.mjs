@@ -38,8 +38,8 @@
 // The train's base. A gate inside a train that names its base
 // (TRACEGATE_TRAIN_BASE) re-runs each `real` file alone at that base too, in a
 // throwaway worktree, within what is left of the same red.recheck budget (run.mjs).
-// A file is BASE-RED when it failed alone at the base with at least one failing
-// test case of the same name as at the train tree (baseRedOf below): the base
+// A file is BASE-RED when it failed alone at the base with exactly the same set
+// of failing test cases as at the train tree (baseRedOf below): the base
 // already holds the failure, so no PR in the train can be its culprit (MEASURED in
 // a consumer repo: a date bomb turned main red at midnight and a 12-PR train
 // would have bisected for hours). Every failing file base-red → `do-not-bisect:base`;
@@ -146,14 +146,17 @@ export function recheckAlone({ files, misses = [], exec, maxFiles = 10, timeoutS
 /**
  * Is this failing file red on the train's base too? Pure over one `failed` entry
  * of a packet. True only when it fails alone at this tree (`real`), its re-run
- * alone at the base FAILED (not a timeout), and at least one failing test case has
- * the same name in both. A base failure with other cases (a worktree missing a
- * generated file, say) or a suite that failed with no case names is not evidence.
+ * alone at the base FAILED (not a timeout), and the SET of failing test cases is
+ * the same in both, and not empty. One shared case is not enough: the base's date
+ * bomb can fail case X while a PR breaks case Y in the same file, and a broken
+ * base worktree fails every case, so any case the train breaks is "shared". A
+ * strict superset or subset either way, other cases, or a suite that failed with
+ * no case names is not evidence, and the file is left to the class rules (bisect).
  */
 export function baseRedOf(f) {
   if (f?.class !== 'real' || f.base?.result !== 'failed') return false;
-  const here = new Set(f.cases ?? []);
-  return here.size > 0 && (f.base.cases ?? []).some((c) => here.has(c));
+  const here = new Set(f.cases ?? []); const there = new Set(f.base.cases ?? []);
+  return here.size > 0 && here.size === there.size && [...here].every((c) => there.has(c));
 }
 
 /**
