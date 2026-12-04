@@ -225,8 +225,11 @@ for (const [name, want, mutate, expectedValue] of cases) {
   check('CODE a `//` line continuing a single-quoted string', !blankAt(cont, 'm2.ts', '// b'));
   const jsx = 'export function V() {\n  return <p>\n    // shown as text\n  </p>;\n}\n';
   check('CODE a `//` line of JSX text', !blankAt(jsx, 'm3.tsx', '// shown'));
-  const re = 'export function g(s: string) {\n  return s.replace(/\\/\\*x/g, "") +\n    s;\n}\n';
-  check('CODE a regex holding `/*` does not open a comment', !blankAt(re, 'm4.ts', '    s;'));
+  // The regex source really holds `/*` (inside a character class), and the file
+  // has no `*/` anywhere, so a scan that did not step over the regex would open a
+  // comment there and class every later line <blank>.
+  const re = 'export function g(s: string) {\n  const r = /[/*]/g;\n  return s.length + r.lastIndex;\n}\n';
+  check('CODE a regex holding `/*` does not open a comment', re.includes('/*') && !re.includes('*/') && !blankAt(re, 'm4.ts', 'return s.length'));
   const broken = 'export function h() {\n  return `a\n// b\n';
   check('CODE a `//` line in an unterminated template', !blankAt(broken, 'm5.ts', '// b'));
   // Even a real comment line: in a file with parse errors no line is classed <blank>.
@@ -235,6 +238,19 @@ for (const [name, want, mutate, expectedValue] of cases) {
   const doc = 'export function k() {\n  /**\n   * doc\n   */\n  return 1; // trailing\n}\n';
   check('BLANK the lines of a block comment', ['/**', '* doc', '*/'].every((x) => blankAt(doc, 'm6.ts', x)));
   check('CODE a code line with a trailing comment', !blankAt(doc, 'm6.ts', 'return 1;'));
+  // A parser that reports no diagnostics array at all (`parseDiagnostics`
+  // undefined) is not a clean parse: no line may be classed <blank>. Stubbed on
+  // the SourceFile prototype, since the compiler's exports are not writable.
+  {
+    const proto = Object.getPrototypeOf(ts.createSourceFile('probe.ts', '', ts.ScriptTarget.Latest, true));
+    Object.defineProperty(proto, 'parseDiagnostics', { configurable: true, get: () => undefined, set: () => {} });
+    try {
+      const stubbed = ts.createSourceFile('probe2.ts', 'x', ts.ScriptTarget.Latest, true).parseDiagnostics === undefined;
+      const lines = doc.split('\n').filter((x) => x.trim());
+      const blanks = lines.filter((x) => blankAt(doc, 'm8-no-diagnostics.ts', x.trim()));
+      check('CODE every line when the parser gives no parseDiagnostics (stubbed undefined)', stubbed && blanks.length === 0, `stubbed=${stubbed} blank: ${JSON.stringify(blanks)}`);
+    } finally { delete proto.parseDiagnostics; }
+  }
 }
 
 // Unchanged tree: the footprint's own commit must be reusable.
