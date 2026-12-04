@@ -356,6 +356,13 @@ const WITNESSES = [
   ['log-rotates', 'src/broker/server.mjs',
     'if (logBytes > cfg.log.maxBytes) rotate();', '',
     'rotation: events.jsonl stays under its cap (plus one event)', 'broker.mjs'],
+  // History reads the rotated files too, oldest first.
+  ['history-reads-rotated-files', 'src/broker/server.mjs',
+    'out = [...evs, ...out];', 'out = [...evs, ...out]; if (!k) break;',
+    'rotation: history returns the newest events, across the rotated files, in order', 'broker.mjs'],
+  ['history-oldest-first', 'src/broker/server.mjs',
+    'out = [...evs, ...out];', 'out = [...out, ...evs];',
+    'rotation: history returns the newest events, across the rotated files, in order', 'broker.mjs'],
   // An operator can end a lease whose holder is alive but stuck (Part 5).
   ['force-release-ends-lease', 'src/broker/server.mjs',
     "endJob(j.id, j.state === 'running' ? 'release' : 'cancel', `forced by ${who}`, { forced: true, by, holderPid });", '',
