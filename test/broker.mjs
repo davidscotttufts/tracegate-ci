@@ -949,6 +949,30 @@ try {
     check('async ps: ...and the slow hello is still answered, in order', !!await a.wait((m) => m.ref === 'h', 8000));
     sleeper.kill('SIGKILL'); a.s.destroy(); q.s.destroy(); stopBrokerIn(e.TRACEGATE_BROKER_DIR); await sleep(200);
   }
+  // The async readers never block the event loop on `ps`, on every platform. The block
+  // above needs the broker to call ps, which it does not on Linux (it reads /proc), so
+  // this drives the ps path directly: a child with a 2 s `ps` first on its PATH reads its
+  // own start time and the parent table through the async readers (platform: darwin, so
+  // they take the ps path even on Linux), and counts timer ticks while they run.
+  {
+    const bin = path.join(tmp, 'ps-slow-direct'); fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nsleep 2\nexec /bin/ps "$@"\n');
+    fs.chmodSync(path.join(bin, 'ps'), 0o755);
+    const src = `
+      import { startOfAsync, ancestorsOfAsync } from ${JSON.stringify(path.join(PKG, 'src', 'broker', 'proc.mjs'))};
+      const o = { platform: 'darwin' };
+      const out = {};
+      for (const [k, f] of [['start', () => startOfAsync(process.pid, o)], ['ancestors', () => ancestorsOfAsync(process.pid, o)]]) {
+        let ticks = 0; const t = setInterval(() => { ticks++; }, 50);
+        const t0 = Date.now(); const v = await f(); out[k] = { ticks, ms: Date.now() - t0, ok: v !== null };
+        clearInterval(t);
+      }
+      console.log(JSON.stringify(out));`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', src], { env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` }, encoding: 'utf8', timeout: 20000 });
+    let o = null; try { o = JSON.parse(r.stdout.trim().split('\n').pop()); } catch { /* reported below */ }
+    const fine = (x) => !!x && x.ms >= 1500 && x.ticks >= 10;
+    check('async ps: startOfAsync and ancestorsOfAsync keep the event loop turning while a 2 s ps runs (any platform)', fine(o?.start) && fine(o?.ancestors), `${r.status} ${r.stdout}${r.stderr}`);
+  }
   // Rotation: the log stays bounded, history reads across files, and learning survives.
   {
     const e = envFor('rotate', { TRACEGATE_BROKER_LOG_MAX_MB: '0.002', TRACEGATE_BROKER_LOG_KEEP: '2' });
@@ -966,13 +990,23 @@ try {
     check('rotation: events.jsonl stays under its cap (plus one event)', size < 2097 + 2048, String(size));
     check('rotation: at most `keep` rotated files are kept', fs.existsSync(`${file}.1`) && fs.existsSync(`${file}.2`) && !fs.existsSync(`${file}.3`), fs.readdirSync(dir).join(','));
     check('rotation: the current file starts with a checkpoint', evsOf(dir)[0]?.type === 'checkpoint');
-    const h = await ask({ op: 'history', n: 30 });
-    const seqs = (h?.events ?? []).map((x) => x.seq);
-    const last = evsOf(dir).pop()?.seq;
-    // History can return only what is kept: with a 2 kB cap, fewer than 30 events may fit
-    // in the kept files when the lines are longer (macOS host names and paths).
-    const kept = [file, `${file}.1`, `${file}.2`].reduce((a, f) => { try { return a + fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length; } catch { return a; } }, 0);
-    check('rotation: history returns the newest events, across the rotated files, in order', seqs.length === Math.min(30, kept) && seqs.length >= 20 && seqs.at(-1) === last && seqs.every((x, i) => i === 0 || x === seqs[i - 1] + 1), JSON.stringify(seqs));
+    // What is on disk decides how many events history can return: event sizes differ by
+    // platform (hardware and memory samples), so a fixed count can exceed what `keep`
+    // rotated files retain. Ask for the newest events from the current file plus all of
+    // .1 and one event of .2, so the answer must cross two rotation boundaries.
+    const seqsIn = (f) => { try { return fs.readFileSync(f, 'utf8').trim().split('\n').map((l) => JSON.parse(l).seq); } catch { return []; } };
+    const kept = () => [...seqsIn(`${file}.2`), ...seqsIn(`${file}.1`), ...seqsIn(file)];
+    // The broker may log a sample while we read: retry until disk is unchanged across the ask.
+    let onDisk; let want; let seqs; let allSeqs;
+    for (let tries = 0; tries < 5; tries++) {
+      onDisk = kept();
+      want = seqsIn(file).length + seqsIn(`${file}.1`).length + 1;
+      seqs = ((await ask({ op: 'history', n: want }))?.events ?? []).map((x) => x.seq);
+      allSeqs = ((await ask({ op: 'history', n: onDisk.length + 10 }))?.events ?? []).map((x) => x.seq);
+      if (JSON.stringify(kept()) === JSON.stringify(onDisk)) break;
+    }
+    check('rotation: history returns the newest events, across the rotated files, in order', seqsIn(`${file}.2`).length > 1 && JSON.stringify(seqs) === JSON.stringify(onDisk.slice(-want)) && seqs.every((x, i) => i === 0 || x === seqs[i - 1] + 1), `${JSON.stringify(seqs)} vs ${JSON.stringify(onDisk)}`);
+    check('rotation: ...and asked for more than is kept, it returns every kept event, oldest first', JSON.stringify(allSeqs) === JSON.stringify(onDisk), JSON.stringify(allSeqs));
     c.s.destroy(); b.kill('SIGTERM'); await new Promise((r) => b.on('exit', r));
     await brokerUp(e);
     const hog = await rawTo(e.TRACEGATE_BROKER_SOCKET); hog.send({ op: 'request', class: 'gate', tokens: 2, label: 'hog' }); await hog.wait((x) => x.type === 'granted');

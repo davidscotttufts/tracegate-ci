@@ -375,7 +375,7 @@ const WITNESSES = [
   // ps never blocks the event loop while the broker serves.
   ['ps-is-async', 'src/broker/proc.mjs',
     "const psAsync = (args) => new Promise((resolve) => {", "const psAsync = async (args) => psSync(args); const psAsyncUnused = (args) => new Promise((resolve) => {",
-    'async ps: another client is answered while a 2 s ps runs (the event loop is not blocked)', 'broker.mjs'],
+    'async ps: startOfAsync and ancestorsOfAsync keep the event loop turning while a 2 s ps runs (any platform)', 'broker.mjs'],
   // broker.log is rotated by the broker itself.
   ['broker-log-rotates', 'src/broker/server.mjs',
     'if (outBytes > cfg.log.maxBytes) { try {', 'if (false) { try {',
