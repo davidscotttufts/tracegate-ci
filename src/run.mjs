@@ -23,6 +23,7 @@ import { rank, recentFailures, scoreOrder } from './conductor.mjs';
 import { ctx, git, lane, lockfileOf } from './config.mjs';
 import { lockDiff, writeDepsPacket } from './deps.mjs';
 import { effectiveMode, fullDone, head, ingest, loadResults, report, savings, savingsLine, select, triage } from './predictor.mjs';
+import { autoPrune } from './prune.mjs';
 import { snapshotSync } from './broker/sampler.mjs';
 import { recheckAlone, verdict, writePacket } from './red.mjs';
 import { runnerOf } from './runners/index.mjs';
@@ -161,6 +162,8 @@ export function runLane(o, userArgs) {
     catch (e) { console.log(`tracegate (${ln.name}): could not write the red packet (${e.message}); the run is red either way.`); }
   }
   const ing = ingest({ lane: ln.name, run, 'expect-head': headAtStart });
+  // Keep the cache bounded: at most once every few hours, within a few seconds, never red.
+  autoPrune({ quiet: true });
   // Only a run of exactly HEAD's tree is evidence about HEAD: clean when it
   // started and when it ended (ingest's own check), and HEAD unmoved.
   const exact = !dirtyAtStart && !ing?.refused && head() === headAtStart;

@@ -13,7 +13,7 @@
 //   green-<host>.tsv    one row per green `tracegate run`: what `attest` signs
 //
 // It is a CACHE plus a LOG. Deleting `fp/` and `blobs/` is always safe and only
-// costs predictions. The .tsv logs are the evidence; never delete them. Logs are
+// costs predictions (`tracegate prune`, src/prune.mjs, keeps them bounded). The .tsv logs are the evidence; never delete them. Logs are
 // per host, so ledgers synced between machines never write the same file.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -38,6 +38,9 @@ export function putBlob(list) {
   const h = crypto.createHash('sha256').update(JSON.stringify(list)).digest('hex').slice(0, 32);
   const p = blobPath(h);
   if (!fs.existsSync(p)) writeAtomic(p, gz(list));
+  // An existing blob is about to be named again: refresh its mtime, so `tracegate prune`
+  // (src/prune.mjs) sees it as fresh before the footprint naming it is written.
+  else { try { const t = new Date(); fs.utimesSync(p, t, t); } catch { /* pruned meanwhile: the footprint reads "blob missing" and runs */ } }
   return h;
 }
 const _blobs = new Map();
