@@ -142,10 +142,12 @@ A lane in `auto` enforces once all of these hold, re-checked on every run:
   the prediction was checked against a real result. In shadow that is every reusable file
   that ran; under enforce, the audit sample. A run that predicted nothing reusable, or
   whose predicted files never reported (a crash, a file filter passed to the runner),
-  verifies nothing however many runs there are. With 0 misses in 1000 checks, the 95%
-  upper bound on the miss rate is about 0.3%.
-- **On ≥ `verifiedRuns` (10) distinct commits.** Many predictions from one change are one
-  sample of the footprints; re-running the same commit adds none.
+  verifies nothing however many runs there are. Don't read 0 misses in 1000 as a
+  0.3% bound on the miss rate: predictions made on one commit share its footprints and
+  its change, so they are correlated, not 1000 independent trials.
+- **On ≥ `verifiedRuns` (10) distinct commits.** This floor is the real evidence. Many
+  predictions from one change are one sample of the footprints; re-running the same
+  commit adds none.
 - **Over ≥ `days` (14) days**, from the lane's first observation.
 - **No untriaged miss** in the last `missSuspendDays`.
 - **≥ `observations` runs**, only if you set it. It was the whole bar up to v0.11.1
