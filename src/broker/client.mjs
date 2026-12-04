@@ -6,11 +6,12 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { brokerConfig, brokerDir, EX_PROTOCOL, ledgerIdentity, packageVersion, PROTOCOL, socketPath } from './paths.mjs';
+import { brokerConfig, brokerDir, EX_PROTOCOL, legacySocketPath, ledgerIdentity, logLimits, packageVersion, PROTOCOL, REATTACH_PROTOCOL, socketPath } from './paths.mjs';
 
 // The broker-only entry: autostart loads nothing but the broker (see main.mjs).
 const MAIN = path.join(path.dirname(fileURLToPath(import.meta.url)), 'main.mjs');
 export const EX_TEMPFAIL = 75; // preempted: try again later
+const REASK = Symbol('reask'); // lease(): the broker went away while the request was queued
 export { EX_PROTOCOL }; // the broker on the socket cannot serve this client (76)
 
 /** The broker on the socket cannot serve this client. Nothing is started beside it. */
@@ -28,22 +29,41 @@ const warnOnce = (key, text) => { if (warned.has(key)) return; warned.add(key); 
  * never run beside. `hello` adds fields to the handshake (owner, pid).
  */
 export async function connect({ autostart = true, timeoutMs = 8000, need = 1, hello = {} } = {}) {
-  const sock = socketPath();
+  let sock = socketPath();
   // The socket sits in a temp dir: never talk to one another user put there.
-  if (typeof process.getuid === 'function') {
-    let st = null; try { st = fs.lstatSync(sock); } catch { /* none yet */ }
-    if (st && st.uid !== process.getuid()) throw new Error(`refusing the broker socket ${sock}: it belongs to uid ${st.uid}, not to you (${process.getuid()})`);
-  }
-  const tryOnce = () => new Promise((resolve, reject) => {
-    const s = net.connect(sock);
+  const mine = (p) => {
+    if (typeof process.getuid !== 'function') return;
+    let st = null; try { st = fs.lstatSync(p); } catch { /* none yet */ }
+    if (st && st.uid !== process.getuid()) throw new Error(`refusing the broker socket ${p}: it belongs to uid ${st.uid}, not to you (${process.getuid()})`);
+  };
+  mine(sock);
+  const tryAt = (p) => new Promise((resolve, reject) => {
+    const s = net.connect(p);
     s.once('connect', () => resolve(s));
     s.once('error', reject);
   });
+  // After a host rename, an older broker (≤ 0.11.1) listens on the socket named by the
+  // NEW host name (paths.mjs). Use it, and say so: never start a second queue beside it.
+  const legacy = legacySocketPath();
+  const tryLegacy = async () => {
+    if (!legacy) return null;
+    try { mine(legacy); return wrap(await tryAt(legacy)); } catch (e) { if (e.code === undefined) throw e; return null; }
+  };
+  const viaLegacy = (c) => {
+    warnOnce(`legacy:${legacy}`, `a broker started by an older tracegate-ci answers on ${legacy}, the socket named by this machine's current host name; this client's socket is ${sock}. Using it, so the machine keeps one queue. Stop it once its jobs end (\`tracegate broker stop\`) so a current broker starts`);
+    sock = legacy; return c;
+  };
   let c = null;
-  try { c = wrap(await tryOnce()); } catch (e) {
-    if (!autostart || !['ENOENT', 'ECONNREFUSED'].includes(e.code)) throw e;
+  try { c = wrap(await tryAt(sock)); } catch (e) {
+    if (!['ENOENT', 'ECONNREFUSED'].includes(e.code)) throw e;
+    const old = await tryLegacy();
+    if (old) c = viaLegacy(old);
+    else if (!autostart) throw e;
   }
-  if (!c) c = await start(sock, timeoutMs, tryOnce);
+  if (!c) {
+    const r = await start(sock, timeoutMs, () => tryAt(sock), tryLegacy);
+    c = r.legacy ? viaLegacy(r.c) : r.c;
+  }
   try { await handshake(c, sock, need, hello); } catch (e) { c.close(); throw e; }
   return c;
 }
@@ -65,24 +85,34 @@ async function handshake(c, sock, need, extra) {
   const theirs = Number.isInteger(reply.protocol) ? reply.protocol : 1;
   const who = `the broker on ${sock} (pid ${reply.pid ?? '?'}, tracegate-ci ${reply.version ?? (theirs === 1 ? '0.10.x or older' : '?')}, protocol ${theirs}${reply.startedBy?.repo ? `, started by ${reply.startedBy.repo}` : ''})`;
   if (theirs < need) throw new BrokerProtocolError(`${who} cannot honour this request: it needs protocol ${need} or later, and an older broker would silently ignore what it adds. Nothing was started beside it. Stop it once its jobs end (\`tracegate broker stop\`) so the next lease starts a current one`);
-  if (theirs < PROTOCOL) warnOnce(`old:${sock}`, `${who} is older than this client (protocol ${PROTOCOL}); it does not record which repo a job came from, or serve --on-demand. Stop it once its jobs end to start a current one`);
+  if (theirs < PROTOCOL) {
+    const lacks = [...(theirs < 2 ? ['record which repo a job came from', 'serve --on-demand'] : []), ...(theirs < REATTACH_PROTOCOL ? ['keep a running lease across its own restart', 'check nesting against process ancestry'] : [])];
+    warnOnce(`old:${sock}`, `${who} is older than this client (protocol ${PROTOCOL}); it does not ${lacks.join(', or ')}. Stop it once its jobs end to start a current one`);
+  }
   if (mine && Number.isInteger(reply.capacity) && reply.capacity !== mine.capacity && reply.startedBy?.ledger !== me.ledger) {
     warnOnce(`cap:${sock}`, `${who} hands out ${reply.capacity} token(s); this repo's config gives ${mine.capacity}. One broker serves the whole machine, and the config of the repo that started it wins until it exits${reply.startedBy?.config ? ` (${reply.startedBy.config})` : ''}`);
   }
   c.broker = reply;
 }
 
-async function start(sock, timeoutMs, tryOnce) {
+async function start(sock, timeoutMs, tryOnce, tryLegacy = async () => null) {
   const dir = brokerDir();
   fs.mkdirSync(dir, { recursive: true });
-  const out = fs.openSync(path.join(dir, 'broker.log'), 'a');
+  // The broker's stdout log is bounded like its event log: one rotated copy.
+  const logPath = path.join(dir, 'broker.log');
+  let lim; try { lim = brokerConfig().log; } catch { lim = logLimits(); }
+  try { if (fs.statSync(logPath).size > lim.maxBytes) fs.renameSync(logPath, `${logPath}.1`); } catch { /* none yet */ }
+  const out = fs.openSync(logPath, 'a');
   // Another client may have started one meanwhile: the duplicate exits (server.mjs listen).
   const child = spawn(process.execPath, [MAIN, 'serve'], { detached: true, stdio: ['ignore', out, out], env: process.env });
   child.unref();
   const until = Date.now() + timeoutMs;
   for (;;) {
     await new Promise((r) => setTimeout(r, 100));
-    try { return wrap(await tryOnce()); } catch (e) {
+    try { return { c: wrap(await tryOnce()), legacy: false }; } catch (e) {
+      // The one we started saw an older broker on the legacy socket and stepped aside.
+      const old = await tryLegacy();
+      if (old) return { c: old, legacy: true };
       if (Date.now() > until) throw new Error(`no broker on ${sock} after starting one (see ${path.join(dir, 'broker.log')}): ${e.code ?? e.message}`);
     }
   }
@@ -104,16 +134,25 @@ function wrap(s) {
       for (const l of listeners) l(m);
     }
   });
-  const closed = new Promise((r) => s.once('close', r));
+  let dead = false;
+  const closed = new Promise((r) => s.once('close', () => {
+    dead = true;
+    // A call still waiting will never be answered: fail it rather than hang the caller.
+    for (const [, fn] of waiting) fn({ type: 'error', error: 'the broker connection closed' });
+    waiting.clear(); r();
+  }));
+  s.on('error', () => { /* 'close' follows */ });
   return {
     socket: s,
     closed,
+    get dead() { return dead; },
     on: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
-    send: (msg) => s.write(JSON.stringify(msg) + '\n'),
+    send: (msg) => { if (!dead) s.write(JSON.stringify(msg) + '\n'); },
     call(msg) {
       const r = ++ref;
       return new Promise((resolve, reject) => {
-        waiting.set(r, (m) => (m.type === 'error' ? reject(new Error(m.error)) : resolve(m)));
+        if (dead) { reject(new Error('the broker connection closed')); return; }
+        waiting.set(r, (m) => (m.type === 'error' ? reject(Object.assign(new Error(m.error), { code: m.code })) : resolve(m)));
         s.write(JSON.stringify({ ...msg, ref: r }) + '\n');
       });
     },
@@ -208,27 +247,36 @@ export async function lease(o, argv) {
     }
     role.recheck = () => { try { R.check(role.name, { epoch: role.epoch }); return null; } catch (e) { if (e instanceof R.RoleError) return e; throw e; } };
   }
+  const hello = { owner: `${process.pid}`, pid: process.pid };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Loud whatever --quiet says: from here on the command runs without a lease.
+  const lost = (id, why) => process.stderr.write(`\n!!! tracegate lease: ${id}: the lease is LOST (${why}). The command keeps running WITHOUT a lease, so its tokens may be granted to another job.\n\n`);
+  let reasks = 0;
   for (;;) {
     let c;
-    try { c = await connect({ need: req.onDemand ? 2 : 1, hello: { owner: `${process.pid}`, pid: process.pid } }); } catch (e) {
+    try { c = await connect({ need: req.onDemand ? 2 : 1, hello }); } catch (e) {
       if (e.code !== 'EBROKERPROTO') throw e;
       process.stderr.write(`tracegate lease: ${e.message}\n`); return EX_PROTOCOL;
     }
     const rc = await new Promise((resolve) => {
-      let id = null; let child = null; let preempted = false; let lastSay = 0;
-      c.on((m) => {
+      let id = null; let child = null; let preempted = false; let lastSay = 0; let fence = null; let exited = false;
+      const running = () => !!child && child !== true && !exited;
+      const onMsg = (conn) => (m) => {
+        if (conn !== c) return; // a connection a reattach replaced
         if (m.type === 'queued' && !id) {
           id = m.id;
           say(`${id} queued — ${m.explain?.text ?? ''}`); lastSay = Date.now();
+          if (m.parentRefused) say(`${id} is not nested: ${m.parentRefused}`);
         } else if (m.type === 'accepted' && !id) {
           id = m.id;
+          if (m.parentRefused) say(`${id} is not nested: ${m.parentRefused}`);
         } else if (m.type === 'granted' && m.id === (id ?? m.id) && !child) {
-          id = m.id;
+          id = m.id; fence = m.fence;
           say(`${id} granted ${m.tokens} token(s)${m.memMB ? ` and ${m.memMB} MB` : ''}, fence ${m.fence}${m.nested ? ' (inside the parent lease)' : ''}`);
           if (m.contended) say(`${id} starts CONTENDED: the machine stayed busy past the starvation limit, so a red here is not evidence on its own`);
           // The role may have moved while this lease waited in the queue.
-          const lost = role?.recheck();
-          if (lost) { process.stderr.write(`tracegate lease: refused at grant: ${lost.message}\n`); child = true; c.call({ op: 'release', id }).catch(() => {}).finally(() => { c.close(); resolve(lost.exitCode); }); return; }
+          const gone = role?.recheck();
+          if (gone) { process.stderr.write(`tracegate lease: refused at grant: ${gone.message}\n`); child = true; c.call({ op: 'release', id }).catch(() => {}).finally(() => { c.close(); resolve(gone.exitCode); }); return; }
           const contended = m.contended || process.env.TRACEGATE_CONTENDED === '1';
           // A nested lease runs inside its parent's grant: it inherits the parent's jobserver.
           const js = o.jobserver && !m.nested ? makeJobserver(m.tokens) : null;
@@ -256,11 +304,12 @@ export async function lease(o, argv) {
           process.on('SIGINT', () => fwd('SIGINT'));
           process.on('SIGTERM', () => fwd('SIGTERM'));
           child.on('exit', (code, sig) => {
+            exited = true;
             const r = preempted ? EX_TEMPFAIL : code ?? (sig ? 128 + (os.constants.signals[sig] ?? 1) : 1);
-            c.call({ op: 'release', id, reason: preempted ? 'preempted' : 'done' }).catch(() => {}).finally(() => { c.close(); resolve(r); });
+            finish(preempted ? 'preempted' : 'done').finally(() => resolve(r));
           });
-          child.on('error', (e) => { say(`could not start ${argv[0]}: ${e.message}`); c.call({ op: 'release', id }).catch(() => {}).finally(() => { c.close(); resolve(127); }); });
-        } else if (m.type === 'preempt' && m.id === id && child) {
+          child.on('error', (e) => { exited = true; say(`could not start ${argv[0]}: ${e.message}`); finish('done').finally(() => resolve(127)); });
+        } else if (m.type === 'preempt' && m.id === id && running()) {
           preempted = true;
           say(`${id} preempted for ${m.by} — stopping the command`);
           try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ }
@@ -268,18 +317,64 @@ export async function lease(o, argv) {
         } else if (m.type === 'ended' && m.id === id) {
           if (child) { say(`${id} ended by the broker (${m.reason}) — stopping the command`); preempted = true; try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ } }
           else { say(`${id} ${m.reason === 'deadline' ? 'expired before it could start' : `ended (${m.reason})`}`); c.close(); resolve(m.reason === 'deadline' ? EX_TEMPFAIL : 1); }
-        } else if (m.type === 'error') {
+        } else if (m.type === 'error' && m.ref === undefined) {
+          // Only a refusal of the request itself (calls carry a ref and are answered to their caller).
           say(`broker refused: ${m.error}`); c.close(); resolve(2);
         }
-      });
+      };
+      // Release, on the connection that holds the lease. If the broker restarted and no
+      // reattach happened yet, take the lease back first so it ends now, not when this
+      // process exits (which, under --requeue, it does not).
+      const finish = async (reason) => {
+        if (!c.dead) { await c.call({ op: 'release', id, reason }).catch(() => {}); c.close(); return; }
+        let c2 = null;
+        try {
+          c2 = await connect({ autostart: false, hello });
+          await c2.call({ op: 'reattach', id, fence });
+          await c2.call({ op: 'release', id, reason });
+        } catch { /* the broker ends it when this process exits */ } finally { c2?.close(); }
+      };
+      // The broker restarted (or died) under a running command: a protocol-3 broker kept
+      // the lease for this live holder; take it back. Anything else is said loudly.
+      const reattach = async () => {
+        say(`${id} lost the broker connection; reattaching (the command keeps running)`);
+        for (let i = 0; i < 20 && running(); i++) {
+          await sleep(Math.min(250 * (i + 1), 2000));
+          if (!running()) return;
+          let c2;
+          try { c2 = await connect({ hello }); } catch (e) { if (e.code === 'EBROKERPROTO') { lost(id, e.message); return; } continue; }
+          const theirs = Number.isInteger(c2.broker?.protocol) ? c2.broker.protocol : 1;
+          if (theirs < REATTACH_PROTOCOL) { c2.close(); lost(id, `the broker now on the socket (pid ${c2.broker?.pid ?? '?'}, protocol ${theirs}) does not keep leases across a restart; upgrade it`); return; }
+          try { await c2.call({ op: 'reattach', id, fence }); } catch (e) { c2.close(); lost(id, e.message); return; }
+          if (!running()) { await c2.call({ op: 'release', id, reason: preempted ? 'preempted' : 'done' }).catch(() => {}); c2.close(); return; }
+          bind(c2);
+          say(`${id} reattached to the broker (pid ${c2.broker?.pid ?? '?'}), fence ${fence}`);
+          return;
+        }
+        if (running()) lost(id, 'no broker answered for ~30 s');
+      };
+      const bind = (conn) => {
+        c = conn;
+        conn.on(onMsg(conn));
+        conn.closed.then(() => {
+          if (conn !== c) return;
+          if (!child) { resolve(id ? REASK : 2); return; }
+          if (running()) reattach();
+        });
+      };
       const heartbeat = setInterval(() => {
-        if (child || !id || quiet || Date.now() - lastSay < 60_000) return;
+        if (child || !id || quiet || c.dead || Date.now() - lastSay < 60_000) return;
         c.call({ op: 'explain', id }).then((e) => { say(`${id} still waiting — ${e.text}`); lastSay = Date.now(); }).catch(() => {});
       }, 5_000);
       heartbeat.unref();
-      c.closed.then(() => { clearInterval(heartbeat); if (!child) resolve(id ? 1 : 2); else if (child.exitCode === null) say('lost the broker connection; the command keeps running without a lease'); });
+      bind(c);
       c.send(req);
     });
+    // The broker went away while this lease was queued: ask the next one, a few times.
+    if (rc === REASK) {
+      if (++reasks > 5) { say('lost the broker while queued, 5 times; giving up'); return 1; }
+      say('lost the broker while queued; asking again'); await sleep(500 * reasks); continue;
+    }
     if (rc === EX_TEMPFAIL && o.requeue) { say('requeueing'); continue; }
     return rc;
   }

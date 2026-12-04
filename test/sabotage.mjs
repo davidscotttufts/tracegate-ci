@@ -326,7 +326,7 @@ const WITNESSES = [
     'I11: work that is not preemptible is not held', 'broker.mjs'],
   // One broker per machine, the handshake and on-demand (test/broker.mjs Part 4, I12).
   ['machine-socket-not-ledger', 'src/broker/paths.mjs',
-    "update(`machine\\u0000${hostName()}\\u0000${uid}\\u0000${dir}`)", "update(`machine\\u0000${hostName()}\\u0000${uid}\\u0000${ledgerIdentity().ledger}`)",
+    "update(`machine\\u0000${host}\\u0000${uid}\\u0000${dir}`)", "update(`machine\\u0000${host}\\u0000${uid}\\u0000${ledgerIdentity().ledger}`)",
     "scope machine: repo A's daemon lease yields (exit 75) to repo B's gate", 'broker.mjs'],
   ['scope-ledger-opt-out', 'src/broker/paths.mjs',
     "process.env.TRACEGATE_BROKER_SCOPE || fromConfig || 'machine'", "'machine'",
@@ -334,6 +334,56 @@ const WITNESSES = [
   ['learned-per-ledger', 'src/broker/core.mjs',
     "${ledger ? `\\u0000${ledger}` : ''}", '',
     'ledgers: durations are kept per ledger', 'broker.mjs'],
+  // A broker restart keeps the leases of live holders, and only theirs (test/broker.mjs Part 5).
+  ['restart-restores-live-holder', 'src/broker/server.mjs',
+    'if (parentKept && live !== false) {', 'if (false) {',
+    'restart: after the broker is killed, a second full-width lease does NOT run beside the first', 'broker.mjs'],
+  ['restart-checks-start-time', 'src/broker/proc.mjs',
+    'const verdictOf = (now, start) => (now === null ? null : now === start);', 'const verdictOf = () => true;',
+    'restart: a reused pid, a dead pid, an unrecorded holder and a holder with no start time are not restored; the machine is free at once', 'broker.mjs'],
+  // Nesting follows process ancestry, not only TRACEGATE_LEASE (Part 5).
+  ['nest-by-ancestry', 'src/broker/server.mjs',
+    'if (!parent && anc) for (const p of anc)', 'if (false) for (const p of anc)',
+    'I2 ancestry: a lease asked for by a descendant WITHOUT TRACEGATE_LEASE runs inside the exclusive parent (no self-deadlock)', 'broker.mjs'],
+  ['stray-lease-env-not-trusted', 'src/broker/server.mjs',
+    'if (!anc || !claim.holder || anc.includes(claim.holder.pid)) parent = claim.id;', 'if (true) parent = claim.id;',
+    "I2 ancestry: a process that is NOT a descendant but carries the holder's TRACEGATE_LEASE waits in the queue", 'broker.mjs'],
+  // The host name is pinned per machine (Part 4).
+  ['host-name-pinned', 'src/broker/paths.mjs',
+    'return path.join(base, pinnedHostName(base));', 'return path.join(base, hostName());',
+    'rename: after the host name changes, a client reaches the SAME broker', 'broker.mjs'],
+  // The event log rotates (Part 5).
+  ['log-rotates', 'src/broker/server.mjs',
+    'if (logBytes > cfg.log.maxBytes) rotate();', '',
+    'rotation: events.jsonl stays under its cap (plus one event)', 'broker.mjs'],
+  // An operator can end a lease whose holder is alive but stuck (Part 5).
+  ['force-release-ends-lease', 'src/broker/server.mjs',
+    "endJob(j.id, j.state === 'running' ? 'release' : 'cancel', `forced by ${who}`, { forced: true, by, holderPid });", '',
+    'force-release: an operator ends a restored lease whose holder is alive but stuck; the waiter is granted', 'broker.mjs'],
+  // A holder with no recorded start time is never restored (a reused pid would inherit it).
+  ['restore-needs-start-time', 'src/broker/server.mjs',
+    "if (j.holder && !j.holder.start) { endJob(j.id, 'release', 'holder-unverified');", "if (false) { endJob(j.id, 'release', 'holder-unverified');",
+    'restart: a live pid with no recorded start time is ended (holder-unverified), never inherited', 'broker.mjs'],
+  // A start time that cannot be read now is unknown, not gone.
+  ['ps-failure-is-unknown', 'src/broker/proc.mjs',
+    'const verdictOf = (now, start) => (now === null ? null : now === start);', 'const verdictOf = (now, start) => (now === null ? false : now === start);',
+    'proc: ps failing → a live holder with a recorded start is unknown (null), not gone', 'broker.mjs'],
+  // A duplicate serve exits before it replays or writes anything.
+  ['lock-before-replay', 'src/broker/server.mjs',
+    'if (!lock.ok) {', 'if (false) {',
+    'lock: ...and wrote nothing: every file in the broker directory is byte-identical', 'broker.mjs'],
+  // ps never blocks the event loop while the broker serves.
+  ['ps-is-async', 'src/broker/proc.mjs',
+    "const psAsync = (args) => new Promise((resolve) => {", "const psAsync = async (args) => psSync(args); const psAsyncUnused = (args) => new Promise((resolve) => {",
+    'async ps: another client is answered while a 2 s ps runs (the event loop is not blocked)', 'broker.mjs'],
+  // broker.log is rotated by the broker itself.
+  ['broker-log-rotates', 'src/broker/server.mjs',
+    'if (outBytes > cfg.log.maxBytes) { try {', 'if (false) { try {',
+    'broker.log: rotated by size while the broker runs (broker.log.1 exists, broker.log under the cap plus a line)', 'broker.mjs'],
+  // An explicit TRACEGATE_HOST wins over the pinned name.
+  ['explicit-host-wins', 'src/broker/paths.mjs',
+    'if (process.env.TRACEGATE_HOST) return now;', '',
+    'rename: an explicit TRACEGATE_HOST wins over the pinned host name', 'broker.mjs'],
   ['protocol-refuses-old-broker', 'src/broker/client.mjs',
     '  if (theirs < need) throw', '  if (false) throw',
     'skew: --on-demand against a protocol-1 broker exits 76 without running the command', 'broker.mjs'],

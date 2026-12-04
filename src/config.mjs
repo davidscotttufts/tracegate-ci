@@ -112,6 +112,14 @@ export function patternSource(pat) {
   return dir ? `${body}/` : `${body}$`;
 }
 
+/**
+ * The machine's own host name. TRACEGATE_TEST_HOSTNAME stands in for os.hostname()
+ * in tests that fake a rename: unlike TRACEGATE_HOST (an explicit choice, which wins
+ * over the broker's pinned name), it is what the OS would say.
+ */
+export const osHostname = () => process.env.TRACEGATE_TEST_HOSTNAME || os.hostname();
+/** A host name as used in file names: first label, [A-Za-z0-9_-] only. Pure. */
+export const hostNameOf = (h) => (String(h ?? '').split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_');
 export const isTestFile = (p) => /\.(test|spec)\.tsx?$/.test(p);
 export const isTsFile = (p) => /\.tsx?$/.test(p);
 
@@ -173,7 +181,7 @@ export function ctx() {
     fullRunMaxHours: cfg.fullRunMaxHours ?? DEFAULTS.fullRunMaxHours,
     keepPerTest: cfg.keepPerTest ?? DEFAULTS.keepPerTest,
     ingestBudgetSeconds: num('TRACEGATE_INGEST_BUDGET_S', 'ingestBudgetSeconds'),
-    host: (process.env.TRACEGATE_HOST || os.hostname().split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_'),
+    host: hostNameOf(process.env.TRACEGATE_HOST || osHostname()),
     sync: cfg.sync ?? null,
     bus: cfg.bus ?? null, // the release bus reads it (src/bus.mjs)
     roles: cfg.roles ?? null, // cross-machine roles read it (src/role/)
