@@ -381,7 +381,7 @@ const WITNESSES = [
     'report card: the window is the earliest to the latest row across hosts', 'evidence.mjs'],
   // Merge train (test/train.mjs).
   ['train-red-never-lands', 'src/train.mjs',
-    'if (gate(b.dir, o, label, trainId, b.merged)) {', 'if (gate(b.dir, o, label, trainId, b.merged) || b.merged.length === 1) {',
+    'if (gate(b.dir, o, label, trainId, b.merged, tip)) {', 'if (gate(b.dir, o, label, trainId, b.merged, tip) || b.merged.length === 1) {',
     'a red PR never lands', 'train.mjs'],
   ['train-gates-the-merged-tree', 'src/train.mjs',
     "const r = sh(leased, { cwd: dir, env,", "const r = sh(leased, { cwd: ctx().root, env,",
@@ -390,7 +390,7 @@ const WITNESSES = [
     "'update-ref', `refs/heads/${target}`, to, from);", "'update-ref', `refs/heads/${target}`, to);",
     'a target that moved during the gate lands nothing', 'train.mjs'],
   ['train-bisects', 'src/train.mjs',
-    'const a = gateOnce(r.merged.slice(0, half));\n      const b = gateOnce(r.merged.slice(half));\n      bisect(a); bisect(b);', "for (const p of r.merged) reject(p, 'red batch');",
+    'const a = gateOnce(r.merged.slice(0, half));\n      const b = gateOnce(r.merged.slice(half));\n      bisect(a, depth + 1); bisect(b, depth + 1);', "for (const p of r.merged) reject(p, 'red batch');",
     'the two green PRs land, the red one is rejected', 'train.mjs'],
   ['train-leaves-local-changes', 'src/train.mjs',
     "if (gitIn(wt, 'status', '--porcelain', '--untracked-files=no').stdout.trim()) return", 'if (false) return',
