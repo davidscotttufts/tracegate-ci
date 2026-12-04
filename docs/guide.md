@@ -244,6 +244,9 @@ npx tracegate sync --remote user@host:/abs/path/.git/tracegate
   test fails on its own. `--head` takes the first 12 characters of the commit, as the miss
   log records it; without it, every logged miss of that file is triaged. Only `flake` lifts a suspension. A test that passes when re-run
   alone isn't proven a flake: read the failure first.
+  **Caution:** a blanket `flake` verdict (no `--head`) also marks every OLDER miss of that
+  file a flake, so it lifts a real hole recorded earlier too. Pass `--head` unless you have
+  read each logged miss of that file.
 - **savings** works from the shadow log, so it has numbers from the first run. A miss is
   never counted as a saving.
 - **report-card** publishes the miss rate per checked verdict and per run, with 95% Wilson
