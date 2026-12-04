@@ -108,6 +108,8 @@ Broker (one queue for the machine's CI work; see docs/design/broker.md):
   explain <job id>                     why a job waits, and when it is reserved to start
   history [--n 50]                     recent broker events
   broker  serve | stop                 run the broker in the foreground / stop it
+  broker release <job id> --force      end a lease its holder cannot (alive but stuck);
+                                       logged with who asked and the holder's pid
   mcp     [--allow-write]              Model Context Protocol server (stdio) for agents
 
 --lane may be omitted when the config has exactly one lane.`;
@@ -195,6 +197,15 @@ try {
     const s = await (await import('./broker/client.mjs')).call({ op: 'status' }, { autostart: false }).catch(() => null);
     if (!s) console.log('tracegate broker: not running');
     else { process.kill(s.pid, 'SIGTERM'); console.log(`tracegate broker: stopped pid ${s.pid}`); }
+  } else if (cmd === 'broker' && process.argv[3] === 'release') {
+    // An operator ends a lease its holder cannot: a holder that is alive but stuck.
+    const id = process.argv[4];
+    if (!id || id.startsWith('--')) throw new Error('broker release: give a job id, e.g. `tracegate broker release j42 --force`');
+    if (o.force !== true) { console.error(`tracegate broker release: this takes ${id} away from a holder that may still be working; pass --force to do it (see \`tracegate queue\`)`); process.exit(2); }
+    const os = await import('node:os');
+    const by = { user: (() => { try { return os.userInfo().username; } catch { return process.env.USER ?? '?'; } })(), pid: process.pid, host: os.hostname().split('.')[0] };
+    const r = await (await import('./broker/client.mjs')).call({ op: 'force-release', id, force: true, by }, { autostart: false });
+    console.log(`tracegate broker: released ${r.id ?? id} (holder pid ${r.holderPid ?? '?'}), asked by ${by.user}`);
   } else if (cmd === 'mcp') await (await import('./mcp.mjs')).mcp(o);
   else { console.error(USAGE); process.exit(cmd === undefined || cmd === 'help' || cmd === '--help' ? 0 : 2); }
 } catch (e) {

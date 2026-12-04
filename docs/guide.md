@@ -285,13 +285,17 @@ tracegate explain j42      # why j42 waits, and when it starts
 A broker restart keeps the leases of holders that are still running, and `tracegate lease`
 reattaches to them.
 
+A holder that is alive but stuck keeps its lease. End it yourself:
+`tracegate broker release <job id> --force` (ids from `tracegate queue`). The broker logs
+who asked and the holder's pid.
+
 A lease asked for from inside another lease's process tree runs inside it, even when
 `TRACEGATE_LEASE` was lost on the way.
 
 `log` bounds the broker's event log: past `maxMB` it is rotated to `events.jsonl.1`,
 keeping `keep` old files, and the new file starts with a checkpoint of everything learned
 so far (`TRACEGATE_BROKER_LOG_MAX_MB`, `TRACEGATE_BROKER_LOG_KEEP`). `broker.log` keeps one
-rotated copy at the same size.
+rotated copy at the same size; the broker rotates it itself while it runs.
 
 ### One broker for the machine
 
@@ -299,7 +303,10 @@ rotated copy at the same size.
   directory, named by your user id and the host. `<host>` is the name the machine had when
   the broker first ran there, pinned by the machine's id, so a host rename (macOS does this
   on a network name clash) does not start a second broker. Set `TRACEGATE_MACHINE_ID` where
-  the platform has no id, or where cloned machines share one.
+  the platform has no id, or where cloned machines share one. An explicit `TRACEGATE_HOST`
+  wins over the pinned name. To re-pin after a rename: `tracegate broker stop`, delete
+  `~/.tracegate/broker/.machines/` (rename `~/.tracegate/broker/<old>/` to the new name to
+  keep what it learned), and the next broker pins the current name.
 - Each job carries its repo's ledger. Durations and memory are learned per repo, so two
   repos' `gate main` don't share an estimate.
 - **One capacity per host.** The first broker to start uses its repo's config (capacity,

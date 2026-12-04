@@ -61,7 +61,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ctx } from '../config.mjs';
+import { ctx, hostNameOf, osHostname } from '../config.mjs';
 import { resolvePolicy } from './adapt.mjs';
 import { DEFAULT_CLASSES } from './core.mjs';
 import { parseCgroupCpu } from './sampler.mjs';
@@ -92,7 +92,7 @@ export function packageVersion() {
   try { return JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version ?? null; } catch { return null; }
 }
 
-const hostName = () => { try { return ctx().host; } catch { return (os.hostname().split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_'); } };
+const hostName = () => { try { return ctx().host; } catch { return hostNameOf(process.env.TRACEGATE_HOST || osHostname()); } };
 
 export const SCOPES = Object.freeze(['machine', 'ledger']);
 
@@ -131,10 +131,17 @@ const NAME_RE = /^[A-Za-z0-9_-]{1,128}$/;
  * The host name this machine's broker files under `base` are named by: the one it had
  * when they were first used, pinned in <base>/.machines/<key>. The current host name
  * when there is no machine id (as before), or when the pin cannot be read or written.
+ * An explicit TRACEGATE_HOST wins over the pin (and writes none).
+ *
+ * To re-pin after a rename (to name the broker by the new host name): stop the broker
+ * once its jobs end (`tracegate broker stop`), delete <base>/.machines/, and the next
+ * broker pins the current name. Or set TRACEGATE_HOST everywhere the broker is used.
  */
 export function pinnedHostName(base) {
-  const id = machineId();
   const now = hostName();
+  // An explicit TRACEGATE_HOST is a choice, not a guess: it wins over the pin.
+  if (process.env.TRACEGATE_HOST) return now;
+  const id = machineId();
   if (!id) return now;
   const pin = path.join(base, '.machines', machineKeyOf(id));
   try { const v = fs.readFileSync(pin, 'utf8').trim(); if (NAME_RE.test(v)) return v; } catch { /* not pinned yet */ }

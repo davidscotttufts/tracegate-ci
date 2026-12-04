@@ -138,9 +138,17 @@ Newline-delimited JSON over a unix socket. Requests:
 pid the client sent in `hello` and that process's start time, read by the broker (Linux
 `/proc/<pid>/stat`; elsewhere `ps -o lstart=` in UTC). A starting broker replays the log
 and, for each running lease, checks that the holder is the same process: kept
-(`restore`), or ended (`holder-exited`; `broker-restart` when no holder was recorded).
-Queued jobs are cancelled (`broker-restart`); a current `lease` asks again. A kept lease
-with no connection is checked every 3 s and ends when its holder exits. A current `lease`
+(`restore`), or ended (`holder-exited`; `holder-unverified` when the holder's start time
+was not recorded, since a reused pid could not be ruled out; `broker-restart` when no
+holder was recorded). When the start time cannot be READ now (`ps` failing or timing out),
+the answer is unknown, never "gone": the lease is kept (`verified: false`) and checked
+again. Queued jobs are cancelled (`broker-restart`); a current `lease` asks again. A kept
+lease with no connection is checked every 3 s and ends when its holder definitely exits.
+A holder that is alive but stuck never exits, so an operator can end any lease with
+`tracegate broker release <id> --force` (op `force-release`); the `release` event and the
+broker's log record who asked and the holder's pid. While serving, the broker reads the
+process table asynchronously, and one `ps -A` is shared for 1 s, so a slow `ps` never
+stalls the event loop. A current `lease`
 whose connection closes under a running command reconnects (starting a broker if none
 answers) and sends `reattach` with its lease id and fence; the broker accepts it only
 from the same holder process. On a broker older than protocol 3 the wrapper cannot
@@ -389,7 +397,20 @@ were first used, recorded in `<base>/.machines/<hash of the machine id>` (macOS
 `IOPlatformUUID`, Linux `/etc/machine-id`, or `TRACEGATE_MACHINE_ID`; the id itself is
 never written). Until a rename this is the current host name, so the directory and socket
 are byte for byte what 0.11.x used. With no machine id it is the current host name, as
-before.
+before. An explicit `TRACEGATE_HOST` wins over the pin (and writes none).
+
+**Re-pinning after a rename**, to name the broker by the new host name: stop the broker
+once its jobs end (`tracegate broker stop`), delete `<base>/.machines/`
+(`~/.tracegate/broker/.machines/` in machine scope), and run anything that starts the
+broker; it pins the current name. The old `<base>/<old name>/` directory holds the
+learned durations: rename it to the new name first to keep them. Or set `TRACEGATE_HOST`
+in every environment that uses the broker (shells, `daemon install`, `broker install`).
+
+**One broker per directory.** `serve` takes `<dir>/broker.lock` (its pid and start time)
+before it replays anything. A duplicate exits having written nothing; a lock whose holder
+has exited, or whose pid was reused, is taken over. `broker.log`, when it is the broker's
+stdout (a client-started broker), is rotated by size by the broker itself (copied to
+`broker.log.1`, then truncated in place), at the event log's `maxMB`.
 
 | After a rename | What happens |
 |---|---|
