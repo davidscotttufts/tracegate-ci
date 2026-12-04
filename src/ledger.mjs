@@ -96,7 +96,18 @@ export function appendTsv(prefix, header, values) {
   else upgradeHeader(f, header);
   fs.appendFileSync(f, values.map((v) => String(v).replace(/[\t\n]/g, ' ')).join('\t') + '\n');
 }
-export const SHADOW_HEADER = ['at', 'lane', 'mode', 'head', 'files', 'must_run', 'reusable', 'audited', 'run_time_pct', 'misses', 'total_s', 'reusable_s'];
+// `verified` (added after v0.11.1): reuse predictions checked against a real result, i.e.
+// files predicted reusable that then ran and reported passed or failed. In shadow
+// that is every reusable file that ran; in enforce, the audit sample.
+export const SHADOW_HEADER = ['at', 'lane', 'mode', 'head', 'files', 'must_run', 'reusable', 'audited', 'run_time_pct', 'misses', 'total_s', 'reusable_s', 'verified'];
+/** Verified predictions in one shadow-log row. A row written before `verified`
+ *  existed is DERIVED the way the report card counts checked verdicts: every
+ *  reusable file in shadow (which runs everything), the audit sample in enforce.
+ *  Such a row cannot say whether a result was actually read; see docs/guide.md. */
+export function verifiedOf(r) {
+  if (r.verified !== undefined && r.verified !== '') return Number(r.verified) || 0;
+  return Number(r.mode === 'enforce' ? r.audited : r.reusable) || 0;
+}
 export const MISSES_HEADER = ['at', 'lane', 'head', 'file', 'reason'];
 export const TRIAGE_HEADER = ['at', 'lane', 'file', 'head', 'verdict'];
 export const REASONS_HEADER = ['at', 'lane', 'mode', 'head', 'files', 'must_run', 'top'];

@@ -74,7 +74,7 @@ w('tracegate.config.json', JSON.stringify({
     // Early entry: 1 day instead of the default 14, auditing 20% until day 14.
     api: { dir: 'packages/api', src: 'src', globals: ['test/setup/'], entryBar: { days: 1, earlyAudit: 0.2 } },
     web: { dir: 'packages/web', src: 'src', entryBar: { days: 1, earlyAudit: 0.2 } },
-    // The default bar (14 days, 20 observations).
+    // The default bar (14 days, 1000 verified predictions on 10 trees).
     plain: { dir: 'packages/plain', src: 'src' },
   },
 }, null, 2));
@@ -413,8 +413,11 @@ recordAt(execAt(base));
 // ── modes and the entry bar ──────────────────────────────────────────────────
 fs.rmSync(path.join(ledger, missLog));
 const shadow = 'shadow-selftest.tsv';
+// The v0.11.1 header (no `verified`): an old log, whose verified predictions are
+// derived from `reusable` (shadow) and `audited` (enforce). Each row is its own
+// tree with 60 reusable verdicts, so 20 rows are 1200 verified on 20 trees.
 const HDR = 'at\tlane\tmode\thead\tfiles\tmust_run\treusable\taudited\trun_time_pct\tmisses\n';
-const obsRows = (laneName, n, startDaysAgo, stepDays) => Array.from({ length: n }, (_, i) => [new Date(Date.now() - (startDaysAgo - i * stepDays) * 86_400_000).toISOString(), laneName, 'shadow', 'x', 10, 1, 9, 0, '10.0', 0].join('\t'));
+const obsRows = (laneName, n, startDaysAgo, stepDays) => Array.from({ length: n }, (_, i) => [new Date(Date.now() - (startDaysAgo - i * stepDays) * 86_400_000).toISOString(), laneName, 'shadow', `h${i}`, 100, 40, 60, 0, '40.0', 0].join('\t'));
 const writeObs = (rows) => fs.writeFileSync(path.join(ledger, shadow), HDR + rows.join('\n') + '\n');
 // A recent complete full run, so these entry-bar cases see the bar, not the backstop.
 const fullLog = path.join(ledger, 'full-selftest.tsv');
@@ -433,7 +436,7 @@ check('...and a lane past the default 14-day bar audits at the normal 5%', tg.en
   fs.rmSync(ml);
 }
 writeObs(obsRows('api', 20, 15, 0.7).slice(-10));
-check('entry bar NOT met with 10 observations → auto = shadow', !tg.entryBar('api').ok && tg.effectiveMode('api') === 'shadow');
+check('entry bar NOT met with 10 observations (600 verified predictions) → auto = shadow', !tg.entryBar('api').ok && tg.effectiveMode('api') === 'shadow');
 // Early entry (a per-lane bar): 20 clean observations over 2 days.
 const early = (laneName) => obsRows(laneName, 20, 2, 0.09);
 writeObs([...early('api'), ...early('web'), ...early('plain')]);
@@ -461,6 +464,79 @@ process.env.TRACEGATE_API = 'shadow';
 check('a per-lane TRACEGATE_<LANE> wins over TRACEGATE', tg.effectiveMode('api') === 'shadow' && tg.effectiveMode('web') === 'off');
 delete process.env.TRACEGATE; delete process.env.TRACEGATE_API;
 fs.rmSync(fullLog);
+
+// ── the entry bar counts VERIFIED predictions, not runs ─────────────────────
+// A run that predicted nothing reusable, or whose files never reported a result,
+// checked nothing. The bar asks for predictions met by a real result, spread over
+// distinct trees. `plain` is on the default bar: 14 days, 1000 on 10 trees.
+{
+  const { appendTsv, SHADOW_HEADER } = await import('../src/ledger.mjs');
+  const NEW_HDR = SHADOW_HEADER.join('\t') + '\n';
+  const at = (i, n, span) => new Date(Date.now() - (span - (i * span) / n) * 86_400_000).toISOString();
+  // [at, lane, mode, head, files, must_run, reusable, audited, run_time_pct, misses, total_s, reusable_s, verified]
+  const rowsNew = (laneName, n, span, f) => Array.from({ length: n }, (_, i) => [at(i, n, span), laneName, ...f(i)].join('\t'));
+  const writeNew = (rows) => fs.writeFileSync(path.join(ledger, shadow), NEW_HDR + rows.join('\n') + '\n');
+  const fakeMiss = (daysAgo) => fs.writeFileSync(path.join(ledger, 'misses-selftest.tsv'), 'at\tlane\thead\tfile\treason\n' + [new Date(Date.now() - daysAgo * 86_400_000).toISOString(), 'plain', 'deadbeef0000', TEST, 'x'].join('\t') + '\n');
+  const noMiss = () => fs.rmSync(path.join(ledger, 'misses-selftest.tsv'), { force: true });
+
+  // 40 runs over 15 days that verified nothing: almost every file had to run, or
+  // the predicted ones never ran (a crash, a filter). 40 ≥ 20 met the old bar.
+  writeNew(rowsNew('plain', 40, 15, (i) => ['shadow', `e${i}`, 100, 100 - (i % 2), i % 2, 0, '100.0', 0, '10', '0', 0]));
+  const empty = tg.entryBar('plain');
+  check('verified bar: 40 runs over 15 days that verified NO prediction do not meet it', !empty.ok && empty.verified === 0 && empty.observations === 40, JSON.stringify(empty));
+  // The same, in the old log format: each run predicted 0 or 1 file reusable.
+  writeObs(Array.from({ length: 40 }, (_, i) => [at(i, 40, 15), 'plain', 'shadow', `e${i}`, 100, 100 - (i % 2), i % 2, 0, '100.0', 0].join('\t')));
+  const thin = tg.entryBar('plain');
+  check('verified bar: 40 old-format runs checking 0–1 predictions each (20 in all) do not meet it', !thin.ok && thin.verified === 20, JSON.stringify(thin));
+
+  // 10 runs on 10 trees, 200 verified each, no miss: the evidence the bar asks for.
+  writeNew(rowsNew('plain', 10, 15, (i) => ['shadow', `t${i}`, 300, 100, 200, 0, '30.0', 0, '10', '7', 200]));
+  const strong = tg.entryBar('plain');
+  check('verified bar: 10 runs on 10 trees verifying 2000 predictions with no miss MEET it (10 < 20 runs)', strong.ok && strong.verified === 2000 && strong.verifiedRuns === 10, JSON.stringify(strong));
+  // ...and a recent miss still blocks that same record; an old one does not.
+  fakeMiss(0.1);
+  const held = tg.entryBar('plain');
+  fakeMiss(20);
+  const freed = tg.entryBar('plain');
+  noMiss();
+  check('verified bar: a recent un-triaged MISS still holds a lane with that evidence', strong.ok && !held.ok && held.recentMiss && freed.ok, JSON.stringify({ held, freed }));
+
+  // Spread: the same predictions concentrated on one tree are one sample.
+  writeNew(rowsNew('plain', 25, 15, () => ['shadow', 'same', 300, 100, 200, 0, '30.0', 0, '10', '7', 200]));
+  const oneTree = tg.entryBar('plain');
+  check('verified bar: 25 re-runs of ONE tree (5000 verified) do not meet it: 1 of 10 trees', !oneTree.ok && oneTree.verified === 5000 && oneTree.verifiedRuns === 1, JSON.stringify(oneTree));
+
+  // The `verified` column wins over the derivation: a run whose reusable files
+  // never reported a result (say vitest crashed) predicted 200 and verified 0.
+  writeNew(rowsNew('plain', 20, 15, (i) => ['shadow', `c${i}`, 300, 100, 200, 0, '30.0', 0, '10', '7', 0]));
+  check('verified bar: predictions that never met a result (verified 0) do not count', tg.entryBar('plain').verified === 0 && !tg.entryBar('plain').ok, JSON.stringify(tg.entryBar('plain')));
+
+  // An old log still loads, read beside new rows: old rows derive `verified` from
+  // reusable (shadow) and audited (enforce); new rows carry it.
+  fs.writeFileSync(path.join(ledger, shadow), HDR + [
+    [at(0, 3, 15), 'plain', 'shadow', 'o1', 100, 40, 60, 0, '40.0', 0].join('\t'),
+    [at(1, 3, 15), 'plain', 'enforce', 'o2', 100, 40, 60, 3, '40.0', 0].join('\t'),
+  ].join('\n') + '\n');
+  appendTsv('shadow-', SHADOW_HEADER, [at(2, 3, 15), 'plain', 'shadow', 'o3', 100, 40, 60, 0, '40.0', 0, '10', '6', 55]);
+  const mixed = tg.entryBar('plain');
+  check('verified bar: an old-format log loads and derives verified (60 shadow + 3 audited) beside a new row (55)', mixed.observations === 3 && mixed.verified === 118 && mixed.verifiedRuns === 3, JSON.stringify(mixed));
+
+  // UPGRADE: a lane that already ENFORCED under the run-count bar keeps it, as
+  // long as it verified something; it is not kicked back to shadow by the upgrade.
+  // 20 runs over 40 days on one tree: 5 enforce runs first (1 audit each), then 15 shadow.
+  const legacy = (verifiedPerRun) => Array.from({ length: 20 }, (_, i) => [at(i, 20, 40), 'plain', i < 5 ? 'enforce' : 'shadow', 'g', 100, 95, verifiedPerRun ? 5 : 0, i < 5 ? verifiedPerRun : 0, '95.0', 0].join('\t'));
+  writeObs(legacy(1));
+  const kept = tg.entryBar('plain');
+  check('upgrade: a lane that enforced on 20 runs with 80 verified predictions stays eligible', kept.ok && kept.grandfathered && kept.verified === 80, JSON.stringify(kept));
+  writeObs(legacy(0));
+  check('upgrade: ...but not when it never verified a single prediction', !tg.entryBar('plain').ok, JSON.stringify(tg.entryBar('plain')));
+  writeObs(legacy(1)); fakeMiss(20);
+  check('upgrade: ...and a miss after its enforce runs ends that: it must meet the verified bar', !tg.entryBar('plain').ok && !tg.entryBar('plain').recentMiss, JSON.stringify(tg.entryBar('plain')));
+  noMiss();
+  writeObs(Array.from({ length: 20 }, (_, i) => [at(i, 20, 15), 'plain', 'shadow', 'g', 100, 95, 5, 0, '95.0', 0].join('\t')));
+  check('upgrade: a lane that never enforced gets no such pass (20 runs, 100 verified, 1 tree)', !tg.entryBar('plain').ok, JSON.stringify(tg.entryBar('plain')));
+  writeObs([...early('api'), ...obsRows('web', 20, 0.5, 0.02)]); // as the checks above left it
+}
 
 // ── replay: a past run re-decided offline, with causes removed ───────────────
 {

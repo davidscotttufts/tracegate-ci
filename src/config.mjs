@@ -36,9 +36,16 @@ export const TOOL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 export const FP_VERSION = 1;
 
 export const DEFAULTS = Object.freeze({
-  // ≥ `observations` shadow/enforce observations spanning ≥ `days` days, and no
-  // un-triaged miss in the last `missSuspendDays` days.
-  entryBar: { days: 14, observations: 20 },
+  // ≥ `verified` predictions checked against a real result (a file predicted
+  // reusable that then ran), on ≥ `verifiedRuns` distinct trees, spanning ≥ `days`
+  // days, and no un-triaged miss in the last `missSuspendDays` days. The real
+  // evidence is the 10-commit floor, not the 1000: predictions made on one commit
+  // share its footprints and its change, so they are correlated and do not count as
+  // 1000 independent trials (no "rule of three" bound follows from them). The 1000
+  // only keeps a commit with few reusable files from carrying the bar.
+  // `observations` (runs, verified or not) is no longer a default; set, it is an
+  // extra floor.
+  entryBar: { days: 14, verified: 1000, verifiedRuns: 10 },
   // Share of reusable verdicts re-run anyway, uniformly at random, under enforce.
   audit: 0.05,
   // A miss suspends enforcement for this long, whatever the lane's entry bar.

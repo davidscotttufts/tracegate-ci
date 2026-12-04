@@ -3,8 +3,9 @@
 // Everything here is read from the append-only logs (ledger.mjs); nothing is
 // re-derived from footprints and nothing is written to the ledger. Per lane:
 //   observations   runs in shadow or enforce, and how much of each had to run
-//   misses         per CHECKED reused verdict (every reusable file in shadow, the
-//                  audit sample in enforce), with a 95% Wilson interval, and per run
+//   misses         per CHECKED reused verdict (a reusable file that ran and reported a
+//                  result; rows before `verified` existed: every reusable file in
+//                  shadow, the audit sample in enforce), with a 95% Wilson interval, and per run
 //   triage         each miss's latest verdict (hole / flake / untriaged)
 //   exposure       per hole: the time since the lane's last complete full run
 //                  before the miss. A full run checks every verdict, so this is an
@@ -16,7 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ctx, lane } from './config.mjs';
 import { orderSummary, trainScore } from './conductor.mjs';
-import { readTsv } from './ledger.mjs';
+import { readTsv, verifiedOf } from './ledger.mjs';
 import { score as redScore } from './red.mjs';
 
 /** The 95% Wilson score interval for k successes in n trials, as [lo, hi]; null when n = 0. */
@@ -35,7 +36,7 @@ export function laneCard(name) {
   const obs = readTsv('shadow-').filter((r) => r.lane === name && (r.mode === 'shadow' || r.mode === 'enforce'));
   const enf = obs.filter((r) => r.mode === 'enforce');
   const sh = obs.filter((r) => r.mode === 'shadow');
-  const checked = sh.reduce((a, r) => a + num(r.reusable), 0) + enf.reduce((a, r) => a + num(r.audited), 0);
+  const checked = obs.reduce((a, r) => a + verifiedOf(r), 0);
   const missed = obs.reduce((a, r) => a + num(r.misses), 0);
   const runsWithMiss = obs.filter((r) => num(r.misses) > 0).length;
   const mean = (xs) => (xs.length ? +(xs.reduce((a, b) => a + b, 0) / xs.length).toFixed(3) : null);

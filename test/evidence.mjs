@@ -37,6 +37,17 @@ quiet(() => P.report({ lane: 'app', run }));
 const row = readTsv('shadow-').at(-1);
 check('the shadow row records the total test time', row.total_s === '9.000', JSON.stringify(row));
 check('a MISS is not a saving: only the reusable files that passed count', row.reusable_s === '3.000', JSON.stringify(row));
+check('the shadow row records VERIFIED predictions: reusable files that reported a result (b passed, c failed)', row.verified === '2' && row.reusable === '2', JSON.stringify(row));
+// The same prediction, but the run reported only a: b and c never ran (a crash, a
+// filter in the runner's args). They were predicted, not verified.
+{
+  const run2 = path.join(tmp, 'run2'); fs.mkdirSync(run2);
+  fs.copyFileSync(path.join(run, 'predict.json'), path.join(run2, 'predict.json'));
+  fs.writeFileSync(path.join(run2, 'results.json'), JSON.stringify({ testResults: [res('a.test.ts', 'passed', 2000)] }));
+  const r2 = quiet(() => P.report({ lane: 'app', run: run2 }));
+  const row2 = readTsv('shadow-').at(-1);
+  check('...and a reusable file with no result is predicted but NOT verified', row2.reusable === '2' && row2.verified === '0' && r2.verified === 0, JSON.stringify(row2));
+}
 
 // ── an older log gains the new columns without losing its rows ──────────────
 reset(); fs.mkdirSync(ledger);
@@ -55,8 +66,18 @@ const s = P.savings({ lane: 'app' })[0];
 check('savings counts every observed run, timed or not', s.runs === 2 && s.files === 20 && s.reusableFiles === 14, JSON.stringify(s));
 check('...minutes only from rows that carry them', s.timedRuns === 1 && s.totalS === 100 && s.reusableS === 80, JSON.stringify(s));
 check('...and the projection keeps the audit (5%: 80 s → 76 s)', s.projectedS === 76 && s.projectedPct === 76, JSON.stringify(s));
-check('...and counts down to the entry bar', !s.entryBar.ok && s.entryBar.observationsLeft === 18 && s.entryBar.daysLeft === 11, JSON.stringify(s.entryBar));
-check('the one-line summary names the saving and the countdown', /14 of 20 file runs .* 1\.3 min of 1\.7 min .* 1\.3 min \(76%\).* 18 observation\(s\) and 11 day\(s\)/.test(P.savingsLine(s)), P.savingsLine(s));
+// Both rows lack `verified` (one is the old format, one predates the column's
+// value), so it is derived from `reusable`: 6 + 8 = 14 on 2 trees.
+check('...and counts down to the entry bar in verified predictions and trees', !s.entryBar.ok && s.entryBar.verified === 14 && s.entryBar.verifiedLeft === 986 && s.entryBar.verifiedRuns === 2 && s.entryBar.verifiedRunsLeft === 8 && s.entryBar.daysLeft === 11, JSON.stringify(s.entryBar));
+check('...keeping observationsLeft (0: no run-count floor is configured)', s.entryBar.observationsLeft === 0, JSON.stringify(s.entryBar));
+check('the one-line summary names the saving and the countdown', /14 of 20 file runs .* 1\.3 min of 1\.7 min .* 1\.3 min \(76%\).* 986 verified prediction\(s\), 8 tree\(s\) with one, 11 day\(s\)/.test(P.savingsLine(s)), P.savingsLine(s));
+{
+  const out = []; const log = console.log; console.log = (...a) => out.push(a.join(' '));
+  try { P.status(); } finally { console.log = log; }
+  const line = out.find((l) => l.startsWith('app: mode')) ?? '';
+  check('status shows verified predictions and trees next to the run count', /14\/1000 verified predictions on 2\/10 trees, 2 observations/.test(line), line);
+  check('...and each recent observation says how many it verified', out.some((l) => /verified 6 {2}misses 0/.test(l)), out.join('\n'));
+}
 
 // ── Wilson interval ─────────────────────────────────────────────────────────
 const w0 = E.wilson(0, 10), w5 = E.wilson(5, 10);
