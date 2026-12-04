@@ -127,6 +127,14 @@ export function socketPath() {
   return path.join(os.tmpdir(), `tracegate-m${uid}-${h}.sock`);
 }
 
+// A minute count, or null when unset or not a non-negative number: `abc` would
+// otherwise become NaN, and a NaN idle limit is neither "off" nor a number of minutes.
+const idleMinutesOf = (v) => {
+  if (v === undefined || v === null || String(v).trim() === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+};
+
 export function brokerConfig() {
   let raw = {};
   try { raw = ctx().broker ?? {}; } catch { /* not in a repo: defaults */ }
@@ -136,5 +144,5 @@ export function brokerConfig() {
   const adaptive = resolvePolicy({ ...(raw.adaptive ?? {}), ...(mine.adaptive ?? {}), ...(process.env.TRACEGATE_BROKER_ADAPTIVE ? { mode: process.env.TRACEGATE_BROKER_ADAPTIVE } : {}) });
   const classes = { ...DEFAULT_CLASSES };
   for (const [k, v] of Object.entries(raw.classes ?? {})) classes[k] = { ...(DEFAULT_CLASSES[k] ?? { priority: 30, preemptible: false }), ...v };
-  return { capacity, classes, adaptive, host: hostName(), scope: brokerScope(), idleMinutes: process.env.TRACEGATE_BROKER_IDLE_MIN !== undefined && process.env.TRACEGATE_BROKER_IDLE_MIN !== '' ? Number(process.env.TRACEGATE_BROKER_IDLE_MIN) : raw.idleMinutes ?? 30, advisor: raw.advisor ?? null };
+  return { capacity, classes, adaptive, host: hostName(), scope: brokerScope(), idleMinutes: idleMinutesOf(process.env.TRACEGATE_BROKER_IDLE_MIN) ?? idleMinutesOf(raw.idleMinutes) ?? 30, advisor: raw.advisor ?? null };
 }

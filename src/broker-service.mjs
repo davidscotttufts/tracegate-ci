@@ -121,7 +121,7 @@ export async function brokerService(sub, o = {}) {
   if (sub === 'status') {
     const installed = !u.unsupported && u.files.every((f) => fs.existsSync(f.path));
     let loaded = null;
-    if (installed && !o['no-probe']) { const r = spawnSync(u.probe[0], u.probe.slice(1), { stdio: 'ignore' }); loaded = r.error ? null : r.status === 0; }
+    if (installed && !o['no-probe']) { const r = (o.spawn ?? ((c) => spawnSync(c[0], c.slice(1), { stdio: 'ignore' })))(u.probe); loaded = r.error ? null : r.status === 0; }
     let live = null;
     try { live = await (await import('./broker/client.mjs')).call({ op: 'status' }, { autostart: false }); } catch { /* not running */ }
     const s = { platform: process.platform, supported: !u.unsupported, installed, unit: u.name, loaded, files: u.files?.map((f) => f.path) ?? [], socket: u.where.socket, scope: u.where.scope,

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Broker service tests (src/broker-service.mjs): the launchd plist and systemd unit are
 // generated into a temp HOME and never loaded. No service manager is ever called: every
-// install/uninstall here passes --no-load or a recording `spawn`, and status passes
-// --no-probe. The broker socket and directory point into the temp dir, so nothing here
+// install/uninstall/status here passes a `spawn` that throws on launchctl/systemctl, or a
+// pure recorder that runs nothing (status's probe included). The broker socket and directory point into the temp dir, so nothing here
 // can reach a broker running on this machine.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -25,6 +25,11 @@ Object.assign(process.env, {
 execFileSync('git', ['-C', repo, 'init', '-q']);
 const S = await import('../src/broker-service.mjs');
 const quiet = async (fn) => { const log = console.log; const err = console.error; const out = []; console.log = (...a) => out.push(a.join(' ')); console.error = (...a) => out.push(a.join(' ')); try { return { r: await fn(), out: out.join('\n') }; } finally { console.log = log; console.error = err; } };
+// No call below may reach a real service manager. `guard` is passed to every call
+// that must not load anything, and throws if it is ever asked to run launchctl or
+// systemctl. `spawn` is a pure recorder for the reload cases: it runs nothing.
+const touched = [];
+const guard = (c) => { const cmd = path.basename(String(c[0])); if (cmd === 'launchctl' || cmd === 'systemctl') { touched.push(c.join(' ')); throw new Error(`test tried to run ${c.join(' ')}`); } return { status: 0 }; };
 const calls = []; const spawn = (c) => { calls.push(c.join(' ')); return { status: 0 }; };
 
 // ── macOS: a LaunchAgent under ~/Library/LaunchAgents ───────────────────────
@@ -63,14 +68,14 @@ const calls = []; const spawn = (c) => { calls.push(c.join(' ')); return { statu
 {
   const u = await S.serviceFiles({ platform: 'win32', home });
   check('win32: no files, marked unsupported', u.unsupported === 'win32' && !u.files);
-  const { r, out } = await quiet(() => S.brokerService('install', { platform: 'win32', home }));
+  const { r, out } = await quiet(() => S.brokerService('install', { platform: 'win32', home, spawn: guard }));
   check('win32: install says unsupported, clearly, and exits 2', r === 2 && /unsupported on win32/.test(out) && /tracegate broker serve/.test(out), out);
   check('win32: and wrote nothing', fs.readdirSync(home).length === 0);
 }
 
 // ── install / uninstall: idempotent, never loaded here ──────────────────────
 for (const platform of ['darwin', 'linux']) {
-  const o = { platform, home, cwd: repo, 'no-load': true };
+  const o = { platform, home, cwd: repo, 'no-load': true, spawn: guard };
   const u = await S.serviceFiles(o);
   const p = u.files[0].path;
   const a = await quiet(() => S.brokerService('install', o));
@@ -86,7 +91,7 @@ for (const platform of ['darwin', 'linux']) {
   calls.length = 0;
   await quiet(() => S.brokerService('install', { platform, home, cwd: repo, spawn, node: '/other/node' }));
   check(`${platform}: a changed unit is rewritten and reloaded (unload, then load)`, fs.readFileSync(p, 'utf8').includes('/other/node') && calls.length === u.unload.length + u.load.length && calls[0] === u.unload[0].join(' '), calls.join('; '));
-  const s = await quiet(() => S.brokerService('status', { platform, home, cwd: repo, 'no-probe': true, json: true }));
+  const s = await quiet(() => S.brokerService('status', { platform, home, cwd: repo, 'no-probe': true, json: true, spawn: guard }));
   const js = JSON.parse(s.out);
   check(`${platform}: status reports installed, and not running (no broker on the test socket)`, js.installed === true && js.running === null && js.unit === u.name, s.out);
   calls.length = 0;
@@ -95,14 +100,37 @@ for (const platform of ['darwin', 'linux']) {
   calls.length = 0;
   const e = await quiet(() => S.brokerService('uninstall', { platform, home, cwd: repo, spawn }));
   check(`${platform}: uninstall again is not an error, and calls nothing`, e.r === 0 && /not installed/.test(e.out) && calls.length === 0, e.out);
-  const s2 = JSON.parse((await quiet(() => S.brokerService('status', { platform, home, cwd: repo, 'no-probe': true, json: true }))).out);
+  const s2 = JSON.parse((await quiet(() => S.brokerService('status', { platform, home, cwd: repo, 'no-probe': true, json: true, spawn: guard }))).out);
   check(`${platform}: status then reports not installed`, s2.installed === false);
 }
 
+// The guard itself: it does throw on a service manager, so the passes above mean
+// nothing reached one.
+{
+  let threw = 0;
+  for (const c of [['launchctl', 'list'], ['/bin/launchctl', 'list'], ['systemctl', '--user', 'is-active']]) { try { guard(c); } catch { threw++; } }
+  touched.length = 0;
+  check('guard: throws on launchctl and systemctl (bare or by path)', threw === 3);
+  // status's probe goes through the injected spawn too, so the guard covers it.
+  const o = { platform: 'darwin', home, cwd: repo, 'no-load': true, spawn: guard };
+  await quiet(() => S.brokerService('install', o));
+  calls.length = 0;
+  const st = await quiet(() => S.brokerService('status', { platform: 'darwin', home, cwd: repo, json: true, spawn }));
+  const u = await S.serviceFiles(o);
+  check('status probes through the injected spawn (so the guard can see it)', calls.length === 1 && calls[0] === u.probe.join(' ') && JSON.parse(st.out).loaded === true, calls.join('; '));
+  await quiet(() => S.brokerService('uninstall', o));
+}
+
 // ── the CLI, --print (writes nothing) ───────────────────────────────────────
+// A stub launchctl and systemctl come first on PATH; each exits 1 and leaves a
+// marker. --print must reach neither.
 {
   const home2 = path.join(tmp, 'home2'); fs.mkdirSync(home2);
-  const out = execFileSync(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), 'broker', 'install', '--print'], { encoding: 'utf8', env: { ...process.env, HOME: home2 }, cwd: repo });
+  const bin = path.join(tmp, 'stub-bin'); fs.mkdirSync(bin);
+  const marker = path.join(tmp, 'service-manager-called');
+  for (const n of ['launchctl', 'systemctl']) { fs.writeFileSync(path.join(bin, n), `#!/bin/sh\necho "${n} $*" >> "${marker}"\nexit 1\n`); fs.chmodSync(path.join(bin, n), 0o755); }
+  const out = execFileSync(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), 'broker', 'install', '--print'], { encoding: 'utf8', env: { ...process.env, HOME: home2, PATH: `${bin}${path.delimiter}${process.env.PATH}` }, cwd: repo });
+  check('cli: --print runs no service manager (stub launchctl/systemctl never called)', !fs.existsSync(marker), fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : '');
   const kind = process.platform === 'darwin' ? '<plist' : process.platform === 'linux' ? '[Service]' : null;
   check('cli: `tracegate broker install --print` prints the unit and the load command', kind ? out.includes(kind) && /# then: (launchctl|systemctl)/.test(out) : true, out.slice(0, 200));
   check('cli: ...and writes nothing', fs.readdirSync(home2).length === 0);
@@ -115,7 +143,14 @@ for (const platform of ['darwin', 'linux']) {
   const zero = P.brokerConfig().idleMinutes;
   delete process.env.TRACEGATE_BROKER_IDLE_MIN;
   check('paths: TRACEGATE_BROKER_IDLE_MIN=0 turns the idle exit off; unset keeps the default', zero === 0 && P.brokerConfig().idleMinutes === 30);
+  const bad = {};
+  for (const v of ['abc', '-5', 'NaN', ' ']) { process.env.TRACEGATE_BROKER_IDLE_MIN = v; bad[v] = P.brokerConfig().idleMinutes; }
+  process.env.TRACEGATE_BROKER_IDLE_MIN = '12'; const twelve = P.brokerConfig().idleMinutes;
+  delete process.env.TRACEGATE_BROKER_IDLE_MIN;
+  check('paths: a non-numeric or negative TRACEGATE_BROKER_IDLE_MIN falls back to the default (never NaN)', Object.values(bad).every((x) => x === 30) && twelve === 12, JSON.stringify(bad));
 }
+
+check('no test reached launchctl or systemctl', touched.length === 0, touched.join('; '));
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\n== broker service tests: ${pass} passed${fail ? `, ${fail} FAILED` : ''} ==`);
