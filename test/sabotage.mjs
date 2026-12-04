@@ -844,7 +844,13 @@ function runWitness(dir, script) {
 }
 
 const only = process.argv.slice(2);
-const todo = only.length ? WITNESSES.filter((w) => only.includes(w[0])) : WITNESSES;
+// A witness whose check only runs on some platforms cannot be witnessed elsewhere:
+// the broker's slow-`ps` check is skipped on Linux, which reads /proc and never calls ps.
+const PLATFORM_ONLY = { 'ps-is-async': (p) => p !== 'linux' };
+const runsHere = (w) => !PLATFORM_ONLY[w[0]] || PLATFORM_ONLY[w[0]](process.platform);
+const todo = (only.length ? WITNESSES.filter((w) => only.includes(w[0])) : WITNESSES).filter(runsHere);
+const skipped = WITNESSES.filter((w) => (!only.length || only.includes(w[0])) && !runsHere(w));
+if (skipped.length) console.log(`  (not on ${process.platform}: ${skipped.map((w) => w[0]).join(', ')})`);
 let bad = 0;
 for (const [id, file, from, to, mustFail, script = 'selftest.mjs'] of todo) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `tracegate-sabotage-${id}-`));

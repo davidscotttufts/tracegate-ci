@@ -969,7 +969,10 @@ try {
     const h = await ask({ op: 'history', n: 30 });
     const seqs = (h?.events ?? []).map((x) => x.seq);
     const last = evsOf(dir).pop()?.seq;
-    check('rotation: history returns the newest events, across the rotated files, in order', seqs.length === 30 && seqs.at(-1) === last && seqs.every((x, i) => i === 0 || x === seqs[i - 1] + 1), JSON.stringify(seqs));
+    // History can return only what is kept: with a 2 kB cap, fewer than 30 events may fit
+    // in the kept files when the lines are longer (macOS host names and paths).
+    const kept = [file, `${file}.1`, `${file}.2`].reduce((a, f) => { try { return a + fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length; } catch { return a; } }, 0);
+    check('rotation: history returns the newest events, across the rotated files, in order', seqs.length === Math.min(30, kept) && seqs.length >= 20 && seqs.at(-1) === last && seqs.every((x, i) => i === 0 || x === seqs[i - 1] + 1), JSON.stringify(seqs));
     c.s.destroy(); b.kill('SIGTERM'); await new Promise((r) => b.on('exit', r));
     await brokerUp(e);
     const hog = await rawTo(e.TRACEGATE_BROKER_SOCKET); hog.send({ op: 'request', class: 'gate', tokens: 2, label: 'hog' }); await hog.wait((x) => x.type === 'granted');
