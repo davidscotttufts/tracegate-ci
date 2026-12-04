@@ -112,6 +112,62 @@ function localBindings(sf) {
   return b;
 }
 
+// What each character of a file is, for deciding whether an edit can matter.
+// A changed line is non-code only when the PARSER says so: a line that starts
+// with `*` or `//`, or is blank, is part of the program when it sits inside a
+// template literal (a SQL or prompt template, generated code) or continues an
+// expression (`n\n  * 2`). A guess from the line's text alone classed those as
+// <blank>, so a real change reused a stale green verdict.
+//   SPACE   - layout whitespace (space, tab, CR, LF) outside any literal
+//   COMMENT - inside a // or /* */ comment
+//   CODE    - any other character outside a literal
+//   LITERAL - inside a string, template, regex or JSX text token; whitespace
+//             there is data, so it is never SPACE
+// The literal ranges come from the AST; comments are then found by a scan that
+// steps over those ranges, so a `//` or `/*` inside a string is never a comment.
+// When the file does not parse cleanly, the AST cannot be trusted to have found
+// every literal, so every character is LITERAL: nothing is <blank> but a line
+// whose characters no function or statement owns.
+const SPACE = 0, COMMENT = 1, CODE = 2, LITERAL = 3;
+let _litKinds = null;
+const literalKinds = () => _litKinds ??= new Set([ts.SyntaxKind.StringLiteral, ts.SyntaxKind.NoSubstitutionTemplateLiteral,
+  ts.SyntaxKind.TemplateHead, ts.SyntaxKind.TemplateMiddle, ts.SyntaxKind.TemplateTail,
+  ts.SyntaxKind.RegularExpressionLiteral, ts.SyntaxKind.JsxText]);
+function charClasses(src, sf) {
+  const n = src.length;
+  const cls = new Uint8Array(n);
+  if (!Array.isArray(sf.parseDiagnostics) || sf.parseDiagnostics.length) return cls.fill(LITERAL);
+  const lits = [];
+  const stack = [sf];
+  while (stack.length) {
+    const node = stack.pop();
+    if (literalKinds().has(node.kind)) {
+      // JsxText has no trivia of its own, and getStart() skips its leading whitespace.
+      lits.push([node.kind === ts.SyntaxKind.JsxText ? node.pos : node.getStart(sf), node.getEnd()]);
+      continue;
+    }
+    node.forEachChild((k) => { stack.push(k); });
+  }
+  lits.sort((x, y) => x[0] - y[0]);
+  let li = 0;
+  for (let i = 0; i < n;) {
+    while (li < lits.length && lits[li][1] <= i) li++;
+    if (li < lits.length && lits[li][0] <= i) { const e = lits[li][1]; cls.fill(LITERAL, i, e); i = e; continue; }
+    const ch = src.charCodeAt(i), next = src.charCodeAt(i + 1);
+    if (ch === 47 && (next === 47 || next === 42)) { // `//` or `/*`
+      let e;
+      if (next === 47) { e = src.indexOf('\n', i); if (e < 0) e = n; }
+      else { e = src.indexOf('*/', i + 2); e = e < 0 ? n : e + 2; }
+      // A comment never runs into a literal; stop at the next one regardless.
+      if (li < lits.length && lits[li][0] < e) e = lits[li][0];
+      cls.fill(COMMENT, i, e); i = e; continue;
+    }
+    cls[i] = ch === 32 || ch === 9 || ch === 10 || ch === 13 ? SPACE : CODE;
+    i++;
+  }
+  return cls;
+}
+
 const _model = new Map();
 /** Parse once per (file, content): spans of functions, const names, line classes. */
 export function model(src, file) {
@@ -163,15 +219,19 @@ export function model(src, file) {
   }
   const lines = src.split('\n');
   const lineStart = [0]; for (let i = 0; i < src.length; i++) if (src.charCodeAt(i) === 10) lineStart.push(i + 1);
+  const cls = charClasses(src, sf);
   /** Owners of line l, optionally only of its columns [c0, c1). */
   const keysAt = (l, c0 = 0, c1 = Infinity) => {
     const ls = lineStart[l - 1]; if (ls === undefined) return ['<blank>'];
     const le = l < lineStart.length ? lineStart[l] : src.length;
     const a = Math.min(le, ls + c0), b = Math.min(le, ls + c1);
-    const text = lines[l - 1] ?? '';
-    if (/^\s*(\/\/.*|\/?\*.*|\*\/)?\s*$/.test(text)) return ['<blank>'];
+    // A line that holds nothing but comments and layout whitespace is <blank>. A
+    // comment on a line that also holds code counts as code, as it always has.
+    let code = false;
+    for (let i = ls; i < le && !code; i++) code = cls[i] === CODE || cls[i] === LITERAL;
+    if (!code) return ['<blank>'];
     const out = new Set();
-    for (let i = a; i < b; i++) { const ch = src.charCodeAt(i); if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) out.add(names[owner[i]]); }
+    for (let i = a; i < b; i++) if (cls[i] !== SPACE) out.add(names[owner[i]]);
     return out.size ? [...out] : ['<blank>'];
   };
   /** Functions whose declaration STARTS on line l (what a V8 start offset maps to). */
