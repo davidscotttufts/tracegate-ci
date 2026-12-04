@@ -642,25 +642,59 @@ triaged as before); other files up to `maxFiles` (10), each killed after `timeou
 and which files it skipped. `red.recheck.mode: "off"` or `TRACEGATE_RED_RECHECK=off`
 re-runs misses only.
 
+**The train's base.** When the gate's environment names the commit the train was
+built on (`TRACEGATE_TRAIN_BASE`; `tracegate train run` sets it), each file classed
+`real` is also re-run alone at that base, in a throwaway detached worktree that
+borrows the checkout's `node_modules`. It runs under the same caps, and only within
+what is left of `budgetS` after the re-checks at the gate's own tree. Each failing
+file then carries `base: { result, ms, cases }`, and the packet carries
+`baseRecheck: { ref, cap, skipped }`. A file is **base-red** when it fails alone at
+the base with exactly the same set of failing test cases as at the gate's tree.
+One shared case is not enough: a date bomb on the base can fail case X while a PR
+breaks case Y in the same file, and a broken base worktree fails every case. A pass,
+a timeout, a different set of cases (more or fewer), or a suite that failed with no
+case names is not evidence.
+The base re-check is skipped, and `skipped` says why, when the base is not an
+ancestor of the gate's tree, has the same tree, or has a different lockfile (the
+borrowed `node_modules` would then not be the base's), or when the budget is spent.
+
 ```sh
 tracegate red verdict <packet-id> [--json]
 tracegate red verdict --head <ref> [--train <id>] [--lane l] [--json]
 ```
 
-prints `bisect`, `do-not-bisect:load` or `do-not-bisect:environment`, with a reason:
+prints `bisect`, `do-not-bisect:load`, `do-not-bisect:environment` or
+`do-not-bisect:base`, with a reason. `--json` adds `baseRed`, the failing files that
+are base-red (empty when none or when there is no base evidence):
 
+- `do-not-bisect:base`: every failing file is base-red. The train's base is already
+  red on them (a date bomb that went off on main, say), so no PR in the train is
+  the culprit. This rule comes before the sibling rule.
 - `do-not-bisect:environment`: a sibling gate of the same train (`TRACEGATE_TRAIN_ID`,
   no PR in common, from `TRACEGATE_TRAIN_PRS`) failed on exactly the same files. The
   cause is on the base branch or in the environment.
-- `do-not-bisect:load`: every failing file is `load`.
-- `bisect` otherwise: a file is `real` or `unchecked`, nothing failed by name, or a
-  file is `unexplained-pass-alone` (then `escalate: true`).
+- `do-not-bisect:load`: every failing file that is not base-red is `load`.
+- `bisect` otherwise: a file that is not base-red is `real` or `unchecked`, nothing
+  failed by name, or a file is `unexplained-pass-alone` (then `escalate: true`).
+  When some files are base-red, the reason names them; the train bisects for the
+  others.
 
+Without base evidence (no `TRACEGATE_TRAIN_BASE`, an older packet, or a skipped base
+re-check) the verdict is exactly what it was before.
 The verdict never turns a red green: `red` is always `true`. `tracegate train run`
 consults it before bisecting or rejecting, gates both halves before going deeper so
 that siblings are seen early, and stops on `do-not-bisect` with nothing landed or
-rejected and the queue kept. `--no-verdict` bisects regardless. Another train script
-sets the two environment variables on its gate and runs `red verdict --head`.
+rejected and the queue kept. The one exception is `do-not-bisect:base` on a HALF
+during a bisection: that half fails only where the base does, so it holds no culprit.
+It is not bisected further, not rejected and not landed; its PRs stay queued and are
+listed in the result's `held` (and logged as a `held` event per PR). The hold is
+bounded: a PR held `--max-holds` trains in a row (default 3) for the same base-red
+files falls through to bisection, and alone it is rejected, the reason saying how
+many times it was held. `--max-holds 0` holds forever. `--no-verdict` bisects regardless. Another train
+script sets the three environment variables (`TRACEGATE_TRAIN_ID`,
+`TRACEGATE_TRAIN_PRS`, `TRACEGATE_TRAIN_BASE`) on its gate and runs `red verdict
+--head`; to act on `do-not-bisect:base` it should stop at the first gate and, on a
+half, stop descending into that half without rejecting it.
 
 ## Conductor
 

@@ -19,6 +19,8 @@
 //   TRACEGATE_DEPS          off|shadow|auto: the dependency rule for lockfile changes (default auto)
 //   TRACEGATE_CONDUCTOR     off|shadow|order: fail-first ordering (default shadow)
 //   TRACEGATE_PRUNE         off: no automatic ledger pruning (`tracegate prune` still works)
+//   TRACEGATE_TRAIN_BASE    a merge train's base commit: a red `run` re-checks its `real`
+//                           files there too (run.mjs recheckAtBase; set by `train run`)
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';

@@ -50,6 +50,10 @@ with them only by escalating, never by calling something green.
 
 - **Fails alone** (`class: real`): the tree at `head` is broken. Bisecting can find
   the PR, unless the next rule applies.
+- **Fails alone at the train's base too** (`base.result: failed` on the same test
+  case, listed in `red_verdict`'s `baseRed`; `do-not-bisect:base` when every failing
+  file is): main was already red there, so no PR in the train caused it. Say so,
+  and look at what changed on main or in time (a date bomb), not in the PRs.
 - **The same failing files in every half** of one train (two sibling gates with no PR
   in common, `red_verdict` says `do-not-bisect:environment`): the cause is on the
   base branch or in the environment, not in any PR. Say so, and look at what the

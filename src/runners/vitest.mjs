@@ -3,7 +3,7 @@
 // A runner adapter answers five questions, and nothing outside src/runners/ asks
 // a runner anything else:
 //   list(ln)                   the lane's test files, from the runner itself
-//   spawn(ln, args, env, {timeoutMs})  run it; the exit code is the runner's (TIMED_OUT if killed)
+//   spawn(ln, args, env, {timeoutMs, root})  run it (in another checkout with `root`); the exit code is the runner's (TIMED_OUT if killed)
 //   recordArgs(run)            arguments for a recorded run (reporters, results file)
 //   filesArgs(files)           arguments that run exactly these test files
 //   workersArg(n) / hasWorkersArg(args)   size it to a broker grant
@@ -18,7 +18,8 @@ import { fileURLToPath } from 'node:url';
 import { ctx } from '../config.mjs';
 
 const REPORTER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vitest-reporter.mjs');
-const laneAbs = (ln) => path.join(ctx().root, ln.dir);
+// `root` lets a solo re-check run the lane in another checkout (the train base's worktree).
+const laneAbs = (ln, root = ctx().root) => path.join(root, ln.dir);
 
 export const name = 'vitest';
 export const setupHint = "add 'tracegate-ci/vitest-setup' to setupFiles when TRACEGATE_RECORD is set (see README)";
@@ -38,8 +39,8 @@ export function list(ln) {
 export const TIMED_OUT = 124; // as timeout(1) exits
 
 // `timeoutMs` bounds a solo re-check; a run killed by it exits TIMED_OUT.
-export function spawn(ln, args, env, { timeoutMs } = {}) {
-  const r = spawnSync(process.execPath, [bin(laneAbs(ln)), 'run', ...args], { cwd: laneAbs(ln), stdio: 'inherit', env: { ...process.env, ...env }, ...(timeoutMs ? { timeout: timeoutMs, killSignal: 'SIGKILL' } : {}) });
+export function spawn(ln, args, env, { timeoutMs, root } = {}) {
+  const r = spawnSync(process.execPath, [bin(laneAbs(ln, root)), 'run', ...args], { cwd: laneAbs(ln, root), stdio: 'inherit', env: { ...process.env, ...env }, ...(timeoutMs ? { timeout: timeoutMs, killSignal: 'SIGKILL' } : {}) });
   if (r.error?.code === 'ETIMEDOUT') return TIMED_OUT;
   return r.status ?? 1;
 }
