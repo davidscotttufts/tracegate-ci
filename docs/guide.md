@@ -17,6 +17,7 @@ The [README](../README.md) gets you running. This is the reference.
 - [Dependency changes](#dependency-changes)
 - [Jest](#jest)
 - [Attestation](#attestation)
+- [Per-PR bar and roles](#per-pr-bar-and-roles)
 - [Testing and releasing](#testing-and-releasing)
 
 ## Running a lane
@@ -31,7 +32,8 @@ npx tracegate run --lane api -- --maxWorkers=2    # arguments after -- go to the
 2. Selects the files to run.
 3. Runs the tests with the recorder on.
 4. Reports misses.
-5. Re-runs each miss alone, and triages it `flake` if it passes.
+5. Re-runs each failing file alone (each miss always, others within `red.recheck`), and
+   triages a miss `flake` if it passes alone.
 6. Ingests the new footprints, unless HEAD moved during the run.
 7. Records a full run if the whole lane ran green.
 
@@ -128,10 +130,13 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 | `sync` | — | Default remote for `tracegate sync`. |
 | `bus` | — | The [release bus](#release-bus) store. |
 | `daemon` | — | [Daemon](#daemon) settings. |
+| `pr` | — | The [per-PR bar](../README.md#per-pr-bar-tracegate-pr): `base`, `alwaysRun`, `commands`, `mustRun`. |
+| `roles` | — | The [role](../README.md#roles) store and per-role settings. |
 | `broker`, `red`, `conductor`, `silence`, `deps` | — | See each section. |
 
 Environment overrides: `TRACEGATE_LEDGER`, `TRACEGATE_MAX_AGE_HOURS`,
-`TRACEGATE_INGEST_BUDGET_S`, `TRACEGATE_CONFIG` (another config file).
+`TRACEGATE_INGEST_BUDGET_S`, `TRACEGATE_CONFIG` (another config file), `TRACEGATE_ROOT`
+(the repository to work on), `TRACEGATE_HOST` (the host name in log file names).
 
 ### The pre-select hook
 
@@ -229,15 +234,19 @@ npx tracegate status                       # mode, entry bar and ledger per lane
 npx tracegate savings [--json]             # what reuse would have saved, from the first run
 npx tracegate report-card [--json] [--redact] [--out file]
 npx tracegate mode --lane api              # off | shadow | enforce
-npx tracegate triage --lane api --file <test> --verdict flake|hole [--head <sha>]
+npx tracegate triage --lane api --file <test> --verdict flake|hole [--head <sha12>]
 npx tracegate replay --lane api --head <commit> --at <time> [--drop <regex>]
 npx tracegate full-done --lane api
 npx tracegate sync --remote user@host:/abs/path/.git/tracegate
 ```
 
 - **triage.** `hole` means the footprint missed an input: a recorder bug. `flake` means the
-  test fails on its own. Only `flake` lifts a suspension. A test that passes when re-run
+  test fails on its own. `--head` takes the first 12 characters of the commit, as the miss
+  log records it; without it, every logged miss of that file is triaged. Only `flake` lifts a suspension. A test that passes when re-run
   alone isn't proven a flake: read the failure first.
+  **Caution:** a blanket `flake` verdict (no `--head`) also marks every OLDER miss of that
+  file a flake, so it lifts a real hole recorded earlier too. Pass `--head` unless you have
+  read each logged miss of that file.
 - **savings** works from the shadow log, so it has numbers from the first run. A miss is
   never counted as a saving.
 - **report-card** publishes the miss rate per checked verdict and per run, with 95% Wilson
@@ -261,6 +270,8 @@ tracegate lease --class measure --exclusive -- ./bench.sh       # waits for the 
 tracegate lease --class daemon --tokens 2 --requeue -- tracegate run --lane api
 tracegate queue            # who holds what, and who waits
 tracegate explain j42      # why j42 waits, and when it starts
+tracegate history --n 50   # recent broker events
+tracegate broker stop      # stop the broker (`broker serve` runs one in the foreground)
 ```
 
 - There is one broker per machine (and user), shared by every repo on it. A daemon in one
@@ -275,6 +286,7 @@ tracegate explain j42      # why j42 waits, and when it starts
 |---|---|---|
 | `deploy` | 70 | no |
 | `gate`, `train`, `measure` | 50 | no |
+| `pr` | 40 | no |
 | `adhoc` | 30 | no |
 | `daemon` | 10 | yes |
 
@@ -447,7 +459,7 @@ can read:
 - `tracegate sync --remote gs://my-bucket/ledger` shares the ledger the same way.
 
 GCS goes through the `gcloud` CLI and its login. A directory path works too, for a shared
-disk or for testing.
+disk or for testing. `TRACEGATE_BUS=<store>|off` overrides the config.
 
 ## Merge train
 
@@ -546,7 +558,8 @@ sets the two environment variables on its gate and runs `red verdict --head`.
 whose test file changed, whose executed code changed, whose inputs changed, and lane-wide
 reasons, with quicker files first among equals. On a red run the first failure's rank is
 logged against what a random order would give. The set of files never changes.
-`"conductor": { "mode": "order" }` passes the order to Vitest through the sequencer:
+`"conductor": { "mode": "order" }` (or `TRACEGATE_CONDUCTOR=off|shadow|order`) passes the
+order to Vitest through the sequencer:
 
 ```ts
 import TracegateSequencer from 'tracegate-ci/sequencer';
@@ -582,6 +595,8 @@ never reported.
 - `enforce`: the run fails until a person approves each finding with
   `tracegate silence allow --file <f> --by <name>`, for that version of the file.
 - `off`: does nothing.
+
+`TRACEGATE_SILENCE=off|shadow|enforce` overrides the mode.
 
 No agent tool can lift it. [recipes/edit-guards.md](recipes/edit-guards.md) pairs it with
 edit-level guards.
@@ -636,6 +651,14 @@ Every lane needs a green run at that exact tree, or nothing is attested. It sign
 your git signing key (`gpg.format` ssh or openpgp). Without one it's stored unsigned, and
 `verify` rejects it unless given `--allow-unsigned`. `attest --status` also sets a GitHub
 commit status through your `gh` login.
+
+## Per-PR bar and roles
+
+`tracegate pr` (the per-PR bar) and `tracegate role` (which machine deploys) are
+described in the README: [Per-PR bar](../README.md#per-pr-bar-tracegate-pr) and
+[Roles](../README.md#roles), with the design in [design/roles.md](design/roles.md).
+`tracegate version` (or `--version`) prints the installed version, and `tracegate --help`
+lists every command and flag.
 
 ## Testing and releasing
 

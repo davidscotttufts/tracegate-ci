@@ -112,6 +112,7 @@ tracegate lease --class gate --tokens 4 --est 900 --label "gate main@abc123" -- 
 | `deploy` | 70 | no | short local build phases |
 | `gate`, `train` | 50 | no | |
 | `measure` | 50 | no | normally `--exclusive` |
+| `pr` | 40 | no | `tracegate pr`, the per-PR bar, below a gate |
 | `adhoc` | 30 | no | an agent's targeted run |
 | `daemon` | 10 | **yes** | pre-gating, nightly |
 

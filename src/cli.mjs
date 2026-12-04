@@ -14,7 +14,7 @@ const USAGE = `usage: tracegate <command> [options]
                                        writes tracegate.config.json and wires the recorder
   doctor  [--lane <l>] [--canary]      check Node, Vitest, the recorder and the ledger;
                                        --canary records one test file to check the seam
-  run     --lane <l> [--mode m] [--run <dir>] [--audit r] -- <vitest args>
+  run     --lane <l> [--mode m] [--run <dir>] [--audit r] [--base <ref>] -- <vitest args>
                                        select → vitest (recorded) → report → ingest
   pr      [--base <ref>] [--head <ref>] [--post-status] [--repo <owner/name>] [--sha <sha>]
           [--dry-run] [--json] [--fail-fast] [--tokens n] [--no-lease]
@@ -23,7 +23,7 @@ const USAGE = `usage: tracegate <command> [options]
                                        --post-status sets the GitHub status local/pr-bar on
                                        HEAD (clean tree only). Exit 0 green, 1 red, 3 refused,
                                        4 green but not posted
-  mode    --lane <l>                   print the effective mode (off|shadow|enforce)
+  mode    --lane <l> [--why]           print the effective mode (off|shadow|enforce)
   select  --lane <l> --run <dir> [--mode m] [--audit r]
                                        write <dir>/selected.txt and <dir>/predict.json
   report  --lane <l> --run <dir>       prediction vs <dir>/results.json; log misses
@@ -35,8 +35,10 @@ const USAGE = `usage: tracegate <command> [options]
   red     list | show <id> | write --lane <l> --run <dir> [--base ref] | score
           | annotate <id> --verdict real|flake-suspect|infra|unclear --escalate true|false
                      --confidence 0..1 --reasons "…"
+          | verdict <id> | verdict --head <ref> [--train <id>] [--lane l] [--json]
                                        Red Reader: packets for red runs, and escalate-only
-                                       opinions on them (an agent writes these over MCP)
+                                       opinions on them (an agent writes these over MCP);
+                                       verdict: bisect or do-not-bisect for a red run
   deps    list | show <id> | score | bar [--lane l]
           | annotate <id> --affected all|none|<file,file…> --confidence 0..1 --reasons "…"
                                        dependency rule (Phase 3) and its oracle in shadow:
@@ -46,10 +48,12 @@ const USAGE = `usage: tracegate <command> [options]
                                        fail-first order score, and train-composition advice
   train   add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json]
           | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--push]
+                [--remote origin] [--no-verdict] [--json] [--quiet]
                                        local merge train: each batch is gated as its exact
                                        merge commit, red batches are bisected, green ones land
                                        by compare-and-swap; pushing is opt-in
-  daemon  tick [--dry-run] [--lane l] | status [--json] | install [--every 20] [--print] | uninstall
+  daemon  tick [--dry-run] [--lane l] [--gate "<cmd>"] [--no-lease] | status [--json]
+          | install [--every 20] [--print] [--no-load] | uninstall [--no-load]
                                        work for an idle machine: the nightly full lane, and
                                        pre-gating PRs queued for the train, each in a
                                        throwaway worktree under a preemptible broker lease
