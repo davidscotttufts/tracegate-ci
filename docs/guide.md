@@ -352,7 +352,8 @@ tracegate broker stop      # stop the broker (`broker serve` runs one in the for
 
 - There is one broker per machine (and user), shared by every repo on it. A daemon in one
   repo yields to a gate in another. `tracegate queue` shows which repo each job is from.
-- The first `lease` starts the broker. It stops after 30 idle minutes.
+- The first `lease` starts the broker. It stops after 30 idle minutes, unless it is
+  [installed as a service](#as-a-service).
 - The command gets `TRACEGATE_TOKENS` and `VITEST_MAX_WORKERS` set to its grant, and
   `TRACEGATE_CONTENDED=1` if it started on a busy machine.
 - A lease taken inside another lease runs at once, within the parent's tokens.
@@ -388,6 +389,38 @@ tracegate broker stop      # stop the broker (`broker serve` runs one in the for
   runs on an older broker, with a warning. `--on-demand` on an older broker exits 76
   without running the command. No client ever starts a second broker beside a live one.
   A repo still on 0.10.x keeps its own per-ledger broker until it upgrades.
+
+### As a service
+
+```sh
+tracegate broker install             # launchd agent (macOS) or systemd --user service (Linux)
+tracegate broker install --print     # show the file instead of writing it
+tracegate broker status [--json]     # installed?, loaded?, and the broker on the socket
+tracegate broker uninstall
+```
+
+Installed, the broker starts at login, never stops when idle
+(`TRACEGATE_BROKER_IDLE_MIN=0`), and is restarted within a minute if it stops. So
+`tracegate broker stop` restarts it with the installed code, and `uninstall` is how to stop
+it for good. Everything is per user: `~/Library/LaunchAgents/` or `~/.config/systemd/user/`,
+no sudo. Other platforms get a clear "unsupported"; run `tracegate broker serve` from your
+own service manager there.
+
+- **Which broker.** The default machine broker is `dev.tracegate.broker`. A ledger-scoped
+  broker, or one at an explicit `TRACEGATE_BROKER_DIR` or `TRACEGATE_BROKER_SOCKET`, gets
+  its own unit, named by its socket.
+- **Which config.** The service runs in the repo you install it from, so that repo's
+  `broker` block is the one in force.
+- **What it carries.** Like `daemon install`, it writes `TRACEGATE_CONFIG`,
+  `TRACEGATE_LEDGER`, the broker's directory, socket and scope, `TMPDIR`, `TRACEGATE_HOST`
+  and `PATH`, as set when you run it, into the unit. A broker started under another host
+  name or temp dir listens where your clients never look.
+- **Idempotent.** Installing again with nothing changed does nothing. A changed unit (a new
+  Node path, say) is rewritten and reloaded. Re-run `install` after moving Node or the
+  package.
+- **Where it runs from.** Install it from a copy that stays put, in the project's
+  `node_modules` or a global install, not an `npx` cache, which npm may clear.
+  `--no-load` writes the unit without loading it.
 
 ### On demand
 

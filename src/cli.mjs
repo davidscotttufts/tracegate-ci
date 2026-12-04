@@ -116,6 +116,10 @@ Broker (one queue for the machine's CI work; see docs/design/broker.md):
   explain <job id>                     why a job waits, and when it is reserved to start
   history [--n 50]                     recent broker events
   broker  serve | stop                 run the broker in the foreground / stop it
+  broker  install [--print] [--no-load] | uninstall [--no-load] | status [--json]
+                                       the broker as a per-user service (launchd on macOS,
+                                       systemd --user on Linux): starts at login, never
+                                       idles out, restarts if it stops. No sudo
   mcp     [--allow-write]              Model Context Protocol server (stdio) for agents
 
 --lane may be omitted when the config has exactly one lane.`;
@@ -200,6 +204,7 @@ try {
   } else if (cmd === 'history') {
     for (const e of (await (await import('./broker/client.mjs')).call({ op: 'history', n: Number(o.n ?? 50) })).events) console.log(JSON.stringify(e));
   } else if (cmd === 'broker' && process.argv[3] === 'serve') await (await import('./broker/server.mjs')).serve();
+  else if (cmd === 'broker' && ['install', 'uninstall', 'status'].includes(process.argv[3])) process.exitCode = await (await import('./broker-service.mjs')).brokerService(process.argv[3], o);
   else if (cmd === 'broker' && process.argv[3] === 'stop') {
     const s = await (await import('./broker/client.mjs')).call({ op: 'status' }, { autostart: false }).catch(() => null);
     if (!s) console.log('tracegate broker: not running');
