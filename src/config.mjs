@@ -18,6 +18,9 @@
 //   TRACEGATE_RED_ESCALATE  on|off: may a Red Reader escalation raise a flake to a hole (default on)
 //   TRACEGATE_DEPS          off|shadow|auto: the dependency rule for lockfile changes (default auto)
 //   TRACEGATE_CONDUCTOR     off|shadow|order: fail-first ordering (default shadow)
+//   TRACEGATE_PRUNE         off: no automatic ledger pruning (`tracegate prune` still works)
+//   TRACEGATE_TRAIN_BASE    a merge train's base commit: a red `run` re-checks its `real`
+//                           files there too (run.mjs recheckAtBase; set by `train run`)
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -35,9 +38,16 @@ export const TOOL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 export const FP_VERSION = 1;
 
 export const DEFAULTS = Object.freeze({
-  // ≥ `observations` shadow/enforce observations spanning ≥ `days` days, and no
-  // un-triaged miss in the last `missSuspendDays` days.
-  entryBar: { days: 14, observations: 20 },
+  // ≥ `verified` predictions checked against a real result (a file predicted
+  // reusable that then ran), on ≥ `verifiedRuns` distinct trees, spanning ≥ `days`
+  // days, and no un-triaged miss in the last `missSuspendDays` days. The real
+  // evidence is the 10-commit floor, not the 1000: predictions made on one commit
+  // share its footprints and its change, so they are correlated and do not count as
+  // 1000 independent trials (no "rule of three" bound follows from them). The 1000
+  // only keeps a commit with few reusable files from carrying the bar.
+  // `observations` (runs, verified or not) is no longer a default; set, it is an
+  // extra floor.
+  entryBar: { days: 14, verified: 1000, verifiedRuns: 10 },
   // Share of reusable verdicts re-run anyway, uniformly at random, under enforce.
   audit: 0.05,
   // A miss suspends enforcement for this long, whatever the lane's entry bar.
@@ -102,6 +112,14 @@ export function patternSource(pat) {
   return dir ? `${body}/` : `${body}$`;
 }
 
+/**
+ * The machine's own host name. TRACEGATE_TEST_HOSTNAME stands in for os.hostname()
+ * in tests that fake a rename: unlike TRACEGATE_HOST (an explicit choice, which wins
+ * over the broker's pinned name), it is what the OS would say.
+ */
+export const osHostname = () => process.env.TRACEGATE_TEST_HOSTNAME || os.hostname();
+/** A host name as used in file names: first label, [A-Za-z0-9_-] only. Pure. */
+export const hostNameOf = (h) => (String(h ?? '').split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_');
 export const isTestFile = (p) => /\.(test|spec)\.tsx?$/.test(p);
 export const isTsFile = (p) => /\.tsx?$/.test(p);
 
@@ -163,12 +181,13 @@ export function ctx() {
     fullRunMaxHours: cfg.fullRunMaxHours ?? DEFAULTS.fullRunMaxHours,
     keepPerTest: cfg.keepPerTest ?? DEFAULTS.keepPerTest,
     ingestBudgetSeconds: num('TRACEGATE_INGEST_BUDGET_S', 'ingestBudgetSeconds'),
-    host: (process.env.TRACEGATE_HOST || os.hostname().split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_'),
+    host: hostNameOf(process.env.TRACEGATE_HOST || osHostname()),
     sync: cfg.sync ?? null,
     bus: cfg.bus ?? null, // the release bus reads it (src/bus.mjs)
     roles: cfg.roles ?? null, // cross-machine roles read it (src/role/)
     commonDir: common,
     daemon: cfg.daemon ?? null, // `tracegate daemon` reads it (src/daemon.mjs)
+    prune: cfg.prune ?? null, // `tracegate prune` reads it (src/prune.mjs)
     broker: cfg.broker ?? null, // the broker reads it (src/broker/paths.mjs)
     red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}),
       recheck: { ...DEFAULTS.red.recheck, ...(cfg.red?.recheck ?? {}), ...(process.env.TRACEGATE_RED_RECHECK ? { mode: process.env.TRACEGATE_RED_RECHECK } : {}) },

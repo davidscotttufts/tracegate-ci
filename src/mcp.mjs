@@ -61,7 +61,7 @@ const READ_TOOLS = [
   },
   {
     name: 'red_verdict',
-    description: 'Whether a merge train should bisect a red gate: `bisect`, `do-not-bisect:load` (every failing file passed when re-run alone, and the machine was contended) or `do-not-bisect:environment` (a sibling half of the same train failed on exactly the same files), with the reason and each file\'s class (real, load, unexplained-pass-alone, unchecked). Give a packet `id`, or a gate `head` (and its `train` id). The run is red either way.',
+    description: 'Whether a merge train should bisect a red gate: `bisect`, `do-not-bisect:load` (every failing file passed when re-run alone, and the machine was contended) or `do-not-bisect:environment` (a sibling half of the same train failed on exactly the same files) or `do-not-bisect:base` (every failing file also fails alone, on the same test case, at the train\'s base), with the reason, each file\'s class (real, load, unexplained-pass-alone, unchecked) and `baseRed` (the files red on the base too). Give a packet `id`, or a gate `head` (and its `train` id). The run is red either way.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' }, head: { type: 'string' }, train: { type: 'string' } }, additionalProperties: false },
     annotations: { readOnlyHint: true },
     run: async ({ id, head, train }) => { const r = await import('./red.mjs'); return id ? r.packetVerdict(id) : r.gateVerdict({ head, trainId: train ?? null }); },

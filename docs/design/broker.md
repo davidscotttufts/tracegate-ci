@@ -96,13 +96,13 @@ tracegate lease --class gate --tokens 4 --est 900 --label "gate main@abc123" -- 
 | | Invariant | Fixes |
 |---|---|---|
 | I1 | **One queue, no cycles.** Waiters wait only on the broker, never on each other's signals | F1, F4, F6 |
-| I2 | **Nested requests run inside their parent.** A request carrying `TRACEGATE_LEASE` (set by the wrapper for every child) runs within the parent's tokens immediately. A holder can never queue behind itself | F2 |
-| I3 | **Liveness is the connection.** A lease lives exactly as long as its holder's socket; the kernel closes it on any death, SIGKILL included. No stale-lock cleanup exists to race | F7 |
+| I2 | **Nested requests run inside their parent.** A request from a descendant process of a running lease's holder runs within the parent's tokens immediately. `TRACEGATE_LEASE` (set by the wrapper for every child) names the parent; the broker believes it when the requester's process ancestry confirms it or cannot be read, and nests a descendant that lost the variable (a login shell, `env -i`, launchd) by ancestry alone. A process that is not a descendant is not nested on a stray inherited variable; the refusal is logged (`parentRefused`). A holder can never queue behind itself | F2 |
+| I3 | **Liveness is the connection, and the holder.** A lease lives exactly as long as its holder's socket; the kernel closes it on any death, SIGKILL included. No stale-lock cleanup exists to race. When the **broker** dies instead (protocol 3), the next one keeps every running lease whose holder is still the same process, by pid and start time (`restore`), until that holder reattaches (`reattach`) or exits. A dead holder, a reused pid, or a lease from a log with no holder recorded is ended, never resurrected | F7 |
 | I4 | **Reservations are state, not messages.** A blocked head job gets a computed start time; it starts by itself when capacity frees. A deadline expires it with a logged reason | F3 |
 | I5 | **EASY backfill.** A later job may jump ahead only if it fits now and, by its duration estimate, ends before the head job's reservation. Preemptible jobs may always backfill, since they can be evicted | F8 |
 | I6 | **Preempt only preemptible work, across a priority gap of ≥ 10.** Lowest priority first; a running gate is never preempted | F1 (the daemon yields by rule, not by `pgrep`) |
 | I7 | **Fencing.** Every grant carries a strictly increasing fence token (`TRACEGATE_FENCE`), so a writer can refuse stale authority | F7, and future ledger writes |
-| I8 | **Event-sourced and deterministic.** All state is a pure function of an append-only JSONL event log. The scheduler is a pure function of (state, now). Replaying the log reproduces every decision | Audit, debugging, the "never delete evidence" rule |
+| I8 | **Event-sourced and deterministic.** All state is a pure function of an append-only JSONL event log. The scheduler is a pure function of (state, now). Replaying the log reproduces every decision. Past `log.maxMB` (default 16) the log is rotated to `events.jsonl.1` … `.N` (`log.keep`, default 2), and the new file opens with a `checkpoint` event that carries the whole state, so a replay from it decides exactly as one from the start | Audit, debugging, the "never delete evidence" rule |
 | I12 | **On demand.** A lease marked `--on-demand` (work a person asked for now, such as a deploy) is ordered ahead of every queued job that is not on demand. While it lives, preemptible work yields at once, with no priority gap, and none starts. It never preempts work that is not preemptible. A preemptible class cannot be on demand | A requested deploy waiting behind the queue |
 
 **Job classes** (defaults; the config can override them):
@@ -112,6 +112,7 @@ tracegate lease --class gate --tokens 4 --est 900 --label "gate main@abc123" -- 
 | `deploy` | 70 | no | short local build phases |
 | `gate`, `train` | 50 | no | |
 | `measure` | 50 | no | normally `--exclusive` |
+| `pr` | 40 | no | `tracegate pr`, the per-PR bar, below a gate |
 | `adhoc` | 30 | no | an agent's targeted run |
 | `daemon` | 10 | **yes** | pre-gating, nightly |
 
@@ -131,7 +132,34 @@ to the child's process group and exits 75 (`EX_TEMPFAIL`). `--requeue` asks agai
 ### 5.2 Socket protocol
 
 Newline-delimited JSON over a unix socket. Requests:
-- `hello`, `request`, `release`, `cancel`, `status`, `explain`, `history`.
+- `hello`, `request`, `release`, `cancel`, `status`, `explain`, `history`, `reattach`
+  (protocol 3).
+
+**Protocol 3** adds what a broker restart needs. Every `enqueue` records its holder: the
+pid the client sent in `hello` and that process's start time, read by the broker (Linux
+`/proc/<pid>/stat`; elsewhere `ps -o lstart=` in UTC). A starting broker replays the log
+and, for each running lease, checks that the holder is the same process: kept
+(`restore`), or ended (`holder-exited`; `holder-unverified` when the holder's start time
+was not recorded, since a reused pid could not be ruled out; `broker-restart` when no
+holder was recorded). When the start time cannot be READ now (`ps` failing or timing out),
+the answer is unknown, never "gone": the lease is kept (`verified: false`) and checked
+again. Queued jobs are cancelled (`broker-restart`); a current `lease` asks again. A kept
+lease with no connection is checked every 3 s and ends when its holder definitely exits.
+A holder that is alive but stuck never exits, so an operator can end any lease with
+`tracegate broker release <id> --force` (op `force-release`); the `release` event and the
+broker's log record who asked and the holder's pid. While serving, the broker reads the
+process table asynchronously, and one `ps -A` is shared for 1 s, so a slow `ps` never
+stalls the event loop. A current `lease`
+whose connection closes under a running command reconnects (starting a broker if none
+answers) and sends `reattach` with its lease id and fence; the broker accepts it only
+from the same holder process. On a broker older than protocol 3 the wrapper cannot
+reattach and says so loudly: the command keeps running without a lease, as before.
+
+| Upgrade case | What happens |
+|---|---|
+| Current broker restarts; an older client holds a lease | The lease is kept while the old client's process lives (it sent its pid in `hello`), and ends when it exits. The old client does not reattach, so preemption cannot reach it until it exits |
+| Older broker (≤ 0.11.1) restarts; a current client holds a lease | The old broker ends the lease (`broker-restart`); the client's `reattach` is refused, and it prints `the lease is LOST` and keeps the command running. Upgrade the broker |
+| Old log (no holders recorded) read by a current broker | Running leases end with `broker-restart`, as before |
 
 **Handshake (protocol 2).** A client's first message is `hello` with `protocol`, its
 `version`, `ledger`, `repo` and its own configured `capacity`. The broker answers with its
@@ -153,7 +181,7 @@ its own exit code, and names the fix (`tracegate broker stop`, or
 `TRACEGATE_BROKER_SCOPE=ledger` on purpose).
 
 Pushes from the broker:
-- `granted`, `queued`, `preempt`, `expired`.
+- `granted`, `queued`, `preempt`, `expired`; `reattached` answers a `reattach`.
 
 ### 5.3 MCP server (agents)
 
@@ -217,6 +245,10 @@ is granted the widest width in `[minTokens, need]` that fits.
 | `observe --yield` (I11): an observed gate holds off preemptible work | 0.5.0 | |
 | `lease --jobserver` | 0.5.0 | Tested through a real lease; not yet measured on a mixed workload with make ≥ 4.4. |
 | One broker per machine (§10), the protocol handshake (§5.2), `lease --on-demand` (I12) | 0.11.0 | Each sabotage-witnessed in `test/broker.mjs`. |
+| Leases survive a broker restart (I3, protocol 3) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
+| Nesting by process ancestry (I2) | next | Sabotage-witnessed in `test/broker.mjs` Part 5. |
+| `<host>` pinned per machine (§10) | next | Sabotage-witnessed in `test/broker.mjs` Part 4. |
+| Event-log rotation with checkpoints (I8) | next | Sabotage-witnessed in `test/broker.mjs` Parts 1 and 5. |
 | Recurring night windows for deploys | — | The next phase (ROADMAP). On-demand leases will be exempt. |
 | Footprint-partitioned trains | — | Waits for the Conductor's false-independence rate. |
 
@@ -231,9 +263,8 @@ on observe data.
 - [ ] **Remote runners:** each machine has its own broker. The release bus (0.10.0)
       lets two machines see each other's trains and deploys, but it only warns; no
       broker schedules another machine's work.
-- [ ] **Broker restart:** jobs from a previous broker instance are released with reason
-      `broker-restart`, and wrappers see their socket close. Should a wrapper re-attach
-      instead of failing its job? Today it keeps running its child and warns.
+- [x] **Broker restart:** a running lease survives a restart while its holder is the same
+      process, and the wrapper reattaches (§5.2, protocol 3). A queued request asks again.
 
 ## 9. Adaptive capacity
 
@@ -281,7 +312,8 @@ fit. The load average is only a fallback when there is no second reading.
 - **The broker's state is per host** (`$HOME/.tracegate/broker/<host>/`, or
   `<ledger>/broker/<host>/` with scope `ledger`), because what it learns (durations, memory
   per token) is a property of one machine, and a home directory or a ledger may sit on
-  storage several machines share.
+  storage several machines share. `<host>` is pinned per machine (§10), so a host rename
+  keeps the same directory.
 - **The broker logs the hardware profile** (cores, performance cores, RAM, arch,
   container limits) in its start-up `capacity` event.
 
@@ -356,7 +388,37 @@ I1 ("one queue") held per repo and failed for the machine, which is what it is f
 | Set by | default | `TRACEGATE_BROKER_SCOPE=ledger` or `"broker": {"scope": "ledger"}` |
 
 `TRACEGATE_BROKER_DIR` and `TRACEGATE_BROKER_SOCKET` still win over either scope. A socket
-owned by another user is refused. The socket stays in the temp directory because of the
+owned by another user is refused.
+
+**`<host>` is pinned per machine.** A host name changes under a running machine: macOS
+renames it (`MacBook-Pro-4`) when another on the network claims the name. Both the
+directory and the socket used to follow it, so a rename started a second broker beside the
+first, with a second queue. Now `<host>` is the name the machine had when its broker files
+were first used, recorded in `<base>/.machines/<hash of the machine id>` (macOS
+`IOPlatformUUID`, Linux `/etc/machine-id`, or `TRACEGATE_MACHINE_ID`; the id itself is
+never written). Until a rename this is the current host name, so the directory and socket
+are byte for byte what 0.11.x used. With no machine id it is the current host name, as
+before. An explicit `TRACEGATE_HOST` wins over the pin (and writes none).
+
+**Re-pinning after a rename**, to name the broker by the new host name: stop the broker
+once its jobs end (`tracegate broker stop`), delete `<base>/.machines/`
+(`~/.tracegate/broker/.machines/` in machine scope), and run anything that starts the
+broker; it pins the current name. The old `<base>/<old name>/` directory holds the
+learned durations: rename it to the new name first to keep them. Or set `TRACEGATE_HOST`
+in every environment that uses the broker (shells, `daemon install`, `broker install`).
+
+**One broker per directory.** `serve` takes `<dir>/broker.lock` (its pid and start time)
+before it replays anything. A duplicate exits having written nothing; a lock whose holder
+has exited, or whose pid was reused, is taken over. `broker.log`, when it is the broker's
+stdout (a client-started broker), is rotated by size by the broker itself (copied to
+`broker.log.1`, then truncated in place), at the event log's `maxMB`.
+
+| After a rename | What happens |
+|---|---|
+| A current client, a current broker | Same directory, same socket: one queue |
+| A current client; an older broker started under the NEW name | The client finds it on the socket named by the current host name, uses it, and warns, naming it. It starts nothing beside it; a current broker that starts and sees it there exits |
+| An older client; a current broker | The broker also answers on the socket named by the current host name, so the older client joins its queue (`status` shows it as `legacySocket`). A rename *while* the broker runs is not followed: an older client then starts its own, as before. Upgrade the client |
+| A home directory shared by machines whose clones share a machine id | They would share `<host>`; set `TRACEGATE_MACHINE_ID` per machine | The socket stays in the temp directory because of the
 ~104-byte limit on macOS; `daemon install` carries `TMPDIR` so a scheduled tick finds the
 same socket as a shell.
 

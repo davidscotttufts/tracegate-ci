@@ -7,7 +7,10 @@
 //   4. report   prediction vs reality; misses logged, failing files' footprints dropped
 //   5. recheck  each failing file re-run ONCE, alone, at the same tree (bounded by
 //               red.recheck; every MISS always). A MISS that passes is triaged `flake`;
-//               every file gets a class in the red packet (red.mjs)
+//               every file gets a class in the red packet (red.mjs). In a train that
+//               names its base (TRACEGATE_TRAIN_BASE), each file that failed alone
+//               is re-run alone at the base too, within what is left of the budget
+//               (recheckAtBase below), so the verdict can see a red base
 //   6. ingest   footprints of green files, only if HEAD did not move during the run
 //   7. full     a green whole-lane run is recorded as a complete full run
 // After report, the silence guard (silence.mjs) checks the change for skipped,
@@ -16,6 +19,7 @@
 // vitest under conductor.mode `order`) and scored on a red run; a lockfile run
 // leaves a dependency packet for the oracle (Phases 2 and 3, both shadow).
 // The exit code is vitest's. Nothing here can turn a red run green.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,8 +27,9 @@ import { rank, recentFailures, scoreOrder } from './conductor.mjs';
 import { ctx, git, lane, lockfileOf } from './config.mjs';
 import { lockDiff, writeDepsPacket } from './deps.mjs';
 import { effectiveMode, fullDone, head, ingest, loadResults, report, savings, savingsLine, select, triage } from './predictor.mjs';
+import { autoPrune } from './prune.mjs';
 import { snapshotSync } from './broker/sampler.mjs';
-import { recheckAlone, verdict, writePacket } from './red.mjs';
+import { failuresOf, recheckAlone, verdict, writePacket } from './red.mjs';
 import { runnerOf } from './runners/index.mjs';
 import * as vitestAdapter from './runners/vitest.mjs';
 import { TIMED_OUT } from './runners/vitest.mjs';
@@ -39,6 +44,56 @@ function vitest(ln, args, env, opts) {
   const tokens = Number(process.env.TRACEGATE_TOKENS);
   const workers = Number.isInteger(tokens) && tokens > 0 && !r.hasWorkersArg(args) ? [r.workersArg(tokens)] : [];
   return r.spawn(ln, [...workers, ...args], env, opts);
+}
+
+/**
+ * Re-run `files` (each failed alone at HEAD) alone at the train's base, in a
+ * throwaway detached worktree, under the same red.recheck caps: at most maxFiles,
+ * timeoutS each, and only what is left of budgetS. Returns the packet's `baseRun`:
+ * { ref, results: { file: { result, ms, cases } }, cap, skipped }. `skipped` says
+ * why nothing ran; the verdict then has no base evidence and stays as it was.
+ */
+export function recheckAtBase({ ln, base, head: H, files, rcfg, budgetLeftS }) {
+  const c = ctx();
+  const skip = (ref, why) => ({ ref, results: {}, cap: null, skipped: why });
+  let ref; try { ref = git('rev-parse', '--verify', `${base}^{commit}`).trim(); } catch { return skip(null, `base ${base} is not a commit here`); }
+  if (!files.length) return skip(ref, 'no file failed alone at this tree');
+  try { if (git('rev-parse', `${ref}^{tree}`).trim() === git('rev-parse', `${H}^{tree}`).trim()) return skip(ref, 'the base has the same tree as this run'); } catch { /* compared below */ }
+  try { git('merge-base', '--is-ancestor', ref, H); } catch { return skip(ref, 'the base is not an ancestor of this run'); }
+  // The worktree borrows this checkout's node_modules, so a base whose lockfile
+  // differs would run on the train's dependencies, not its own: no evidence.
+  const lf = lockfileOf(ln);
+  if (lf) { try { if (git('diff', '--name-only', ref, H, '--', lf).trim()) return skip(ref, `${lf} differs between the base and this run`); } catch { return skip(ref, `could not compare ${lf}`); } }
+  if (budgetLeftS <= 0) return skip(ref, `the ${rcfg.budgetS} s re-check budget was spent at this tree`);
+  const wt = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `tracegate-base-${ln.name}-`)));
+  const g = (...a) => spawnSync('git', ['-C', c.root, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    const add = g('worktree', 'add', '--detach', '--quiet', wt, ref);
+    if (add.status !== 0) return skip(ref, `worktree add failed: ${add.stderr.trim()}`);
+    for (const d of [...new Set(['.', ln.dir || '.'])]) {
+      const from = path.join(c.root, d, 'node_modules'); const to = path.join(wt, d, 'node_modules');
+      if (fs.existsSync(from) && fs.existsSync(path.dirname(to)) && !fs.existsSync(to)) fs.symlinkSync(from, to);
+    }
+    const r = recheckAlone({
+      files, maxFiles: rcfg.maxFiles, timeoutS: rcfg.timeoutS, budgetS: budgetLeftS,
+      exec: (f, timeoutMs) => {
+        console.log(`tracegate (${ln.name}): re-running ${f} alone at the train's base ${ref.slice(0, 12)} …`);
+        const out = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-base-run-'));
+        try {
+          const t0 = Date.now();
+          const rc = vitest(ln, [...runnerOf(ln).resultsArgs(out), ...runnerOf(ln).filesArgs([path.join(wt, f)])], { TRACEGATE_RECORD: '' }, { timeoutMs, root: wt });
+          let cases = [];
+          try { cases = failuresOf(JSON.parse(fs.readFileSync(path.join(out, 'results.json'), 'utf8')), wt).filter((x) => x.file === f).flatMap((x) => x.cases); } catch { /* no report: no cases */ }
+          return { rc, ms: Date.now() - t0, timedOut: rc === TIMED_OUT, cases };
+        } finally { fs.rmSync(out, { recursive: true, force: true }); }
+      },
+    });
+    return { ref, results: r.results, cap: r.cap, skipped: null };
+  } finally {
+    g('worktree', 'remove', '--force', wt);
+    fs.rmSync(wt, { recursive: true, force: true });
+    g('worktree', 'prune');
+  }
 }
 
 export function runLane(o, userArgs) {
@@ -96,6 +151,7 @@ export function runLane(o, userArgs) {
   const missList = rep?.misses ?? [];
   const rcfg = c.red.recheck;
   const H12 = (rep?.head ?? headAtStart).slice(0, 12);
+  const soloT0 = Date.now();
   const solo = recheckAlone({
     files: [...new Set([...missList, ...(rcfg.mode === 'off' ? [] : failing)])], misses: missList,
     maxFiles: rcfg.maxFiles, timeoutS: rcfg.timeoutS, budgetS: rcfg.budgetS,
@@ -107,6 +163,17 @@ export function runLane(o, userArgs) {
     },
   });
   if (solo.cap.capHit) console.log(`tracegate (${ln.name}): ${solo.cap.skipped.length} failing file(s) not re-run alone (${solo.cap.why.join('; ')}); they are classed \`unchecked\`.`);
+  // The train's base: is it red on the files that fail alone here? Only those can
+  // be base-red (red.mjs baseRedOf), and only what is left of the budget is spent.
+  let baseRun = null;
+  const trainBase = process.env.TRACEGATE_TRAIN_BASE;
+  if (rc !== 0 && trainBase && rcfg.mode !== 'off' && process.env.TRACEGATE_RED !== 'off') {
+    const real = failing.filter((f) => solo.results[f]?.result === 'failed');
+    try {
+      baseRun = recheckAtBase({ ln, base: trainBase, head: rep?.head ?? headAtStart, files: real, rcfg, budgetLeftS: rcfg.budgetS - (Date.now() - soloT0) / 1000 });
+      if (baseRun.skipped) console.log(`tracegate (${ln.name}): not re-checked at the train's base (${baseRun.skipped}).`);
+    } catch (e) { baseRun = { ref: null, results: {}, cap: null, skipped: `base re-check failed: ${e.message}` }; console.log(`tracegate (${ln.name}): ${baseRun.skipped}.`); }
+  }
   const rechecks = {};
   for (const m of missList) {
     rechecks[m] = solo.results[m]?.result ?? 'failed';
@@ -153,14 +220,16 @@ export function runLane(o, userArgs) {
   // TRACEGATE_RED=off skips it.
   if (rc !== 0 && process.env.TRACEGATE_RED !== 'off') {
     try {
-      const p = writePacket({ lane: ln.name, run, base: o.base, rechecks, solo, machine, silenced: silenced?.findings?.length ? silenced.findings : null });
+      const p = writePacket({ lane: ln.name, run, base: o.base, rechecks, solo, baseRun, machine, silenced: silenced?.findings?.length ? silenced.findings : null });
       console.log(`tracegate (${ln.name}): red packet ${p.id} — an agent can read it with \`tracegate red show ${p.id}\` or the MCP tool read_red.`);
       const v = verdict(p, []);
-      console.log(`tracegate (${ln.name}): ${Object.entries(v.classes).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ') || 'no failing file'}${p.contention.contended ? ` (contended: ${p.contention.why.join('; ')})` : ''}. Bisect verdict: \`tracegate red verdict ${p.id}\`.`);
+      console.log(`tracegate (${ln.name}): ${Object.entries(v.classes).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ') || 'no failing file'}${p.contention.contended ? ` (contended: ${p.contention.why.join('; ')})` : ''}${v.baseRed.length ? `; ${v.baseRed.length} also red at the train's base` : ''}. Bisect verdict: \`tracegate red verdict ${p.id}\`.`);
     }
     catch (e) { console.log(`tracegate (${ln.name}): could not write the red packet (${e.message}); the run is red either way.`); }
   }
   const ing = ingest({ lane: ln.name, run, 'expect-head': headAtStart });
+  // Keep the cache bounded: at most once every few hours, within a few seconds, never red.
+  autoPrune({ quiet: true });
   // Only a run of exactly HEAD's tree is evidence about HEAD: clean when it
   // started and when it ended (ingest's own check), and HEAD unmoved.
   const exact = !dirtyAtStart && !ing?.refused && head() === headAtStart;

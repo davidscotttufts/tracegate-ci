@@ -10,8 +10,9 @@ inputs didn't change can reuse its last green result. The rest run.
 It doesn't skip anything until that has been shown to be safe:
 
 - **Shadow first.** Every test still runs, and Tracegate logs what it would have skipped.
-- **Entry bar.** A lane starts skipping only after 20 runs over 14 days, with no untriaged
-  miss in the last 14 days.
+- **Entry bar.** A lane starts skipping only after 1,000 of its skip predictions have been
+  checked against a real result, on at least 10 different commits, over at least 14 days,
+  with no untriaged miss in the last 14 days. Runs that predicted nothing don't count.
 - **Random audits.** 5% of the skippable tests run anyway.
 - **A miss suspends it.** If a test predicted safe to skip fails anyway, the lane runs
   everything for 14 days, unless someone triages the miss as a flaky test.
@@ -37,6 +38,22 @@ To try it for two weeks and share what it measured, see [docs/trial.md](docs/tri
 
 `init` without `--write` only prints what it would do. It never overwrites an existing
 config, and it tells you which Vitest configs to edit by hand.
+
+**From your own scripts**, import the package's subpaths rather than its `src/` files:
+
+| Import | What it gives you |
+|---|---|
+| `tracegate-ci` | The predictor: `select`, `report`, `ingest`, `decide`, `status`, … |
+| `tracegate-ci/config` | `ctx`, `resetContext`, `lane`, `DEFAULTS` |
+| `tracegate-ci/ledger` | Read-only: `ledgerDir`, `readTsv`, `readFps`, `getBlob` and each log's header |
+| `tracegate-ci/red` | Red packets: `listRed`, `readPacket`, `writePacket`, `opinions`, `verdict`, `gateVerdict` |
+| `tracegate-ci/train` | The merge train: `queue`, `status`, `history`, `add`, `drop`, `run` |
+| `tracegate-ci/broker/client` | `lease`, `observe` and `call` against the machine's broker |
+| `tracegate-ci/broker/main` | The broker-only CLI, to resolve and run: `node "$(node -p "require.resolve('tracegate-ci/broker/main')")" lease …` |
+| `tracegate-ci/agents/<file>`, `/skills/<path>`, `/hooks/<file>` | The shipped agent procedures, skills and hooks (for example `agents/red-reader.md`) |
+
+To keep the broker running as a per-user service, run `tracegate broker install`. See
+[the guide](docs/guide.md#as-a-service).
 
 **Requirements:** Node 22+, git, Vitest 4.1–5.x or Jest 30, and TypeScript 5 or 6 in your
 repository. On TypeScript 7, also install 6 under an alias Tracegate looks for:
@@ -100,6 +117,7 @@ those. The full rules are in [How a decision is made](docs/guide.md#how-a-decisi
 | `tracegate pr` | The per-PR bar: run what a branch can affect, and post `local/pr-bar` on its head. |
 | `tracegate train` | Gate a queue of branches and land the green ones. |
 | `tracegate daemon` | Run full lanes at night and pre-test queued branches. |
+| `tracegate prune` | Keep the ledger's cache bounded. `--dry-run` shows what would go. Never touches the logs. |
 | `tracegate bus` | See what another machine is gating or deploying. |
 | `tracegate attest` / `verify` | Sign, and check, what was tested on a commit. |
 | `tracegate mcp` | The MCP server for agents. |

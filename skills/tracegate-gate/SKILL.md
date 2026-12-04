@@ -32,7 +32,8 @@ test runs on this machine so they do not starve each other.
   `red_runs` / `read_red` MCP tools. Each failing file was re-run alone; its `class`
   says `real`, `load`, `unexplained-pass-alone` (escalate, never a flake) or
   `unchecked`. Before bisecting a red merge train, read `npx tracegate red verdict
-  <id>` (or the `red_verdict` tool): `do-not-bisect` means no PR can be isolated.
+  <id>` (or the `red_verdict` tool): `do-not-bisect` means no PR can be isolated
+  (`do-not-bisect:base`: the train's base is already red on those files).
 
 ## Landing changes
 

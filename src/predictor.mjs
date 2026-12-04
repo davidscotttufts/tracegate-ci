@@ -12,8 +12,10 @@
 //            sample of the files it would reuse. An audited file that fails is a MISS.
 //   auto     (default) enforce once the lane has cleared its entry bar, else shadow.
 //   off      do nothing.
-// ENTRY BAR: ≥ N observations spanning ≥ D days and no un-triaged miss in the
-// last missSuspendDays. A miss — a file predicted reusable that then FAILED — is
+// ENTRY BAR: ≥ P VERIFIED predictions (files predicted reusable that then ran and
+// reported a result) on ≥ R distinct trees, spanning ≥ D days, and no un-triaged
+// miss in the last missSuspendDays. A run that predicted nothing proves nothing, so
+// runs alone do not count. A miss — a file predicted reusable that then FAILED — is
 // a hole in the footprint. It drops `auto` back to shadow by itself, because the
 // bar is re-checked on every run. No human has to notice.
 //
@@ -30,7 +32,7 @@ import { model } from './model.mjs';
 import { ModuleMap } from './recorder.mjs';
 import { runnerOf } from './runners/index.mjs';
 import {
-  appendTsv, dropFps, getBlob, ledgerDir, putBlob, readFps, readTsv, writeFp,
+  appendTsv, dropFps, getBlob, ledgerDir, putBlob, readFps, readTsv, verifiedOf, writeFp,
   DEPS_HEADER, FULL_HEADER, MISSES_HEADER, REASONS_HEADER, SEAM_HEADER, SHADOW_HEADER, TRIAGE_HEADER,
 } from './ledger.mjs';
 
@@ -539,6 +541,17 @@ export function seamOf(laneName) {
 }
 
 // ── mode + entry bar ─────────────────────────────────────────────────────────
+/** The run-count bar before verified predictions were counted (v0.11.1 and earlier). */
+export const LEGACY_OBSERVATIONS = 20;
+/** What the bar still needs besides days, in words (empty when only days, or nothing, are left). */
+export function barNeeds(b) {
+  const need = [];
+  const left = (want, have) => Math.max(0, (want ?? 0) - have);
+  if (left(b.bar.verified, b.verified)) need.push(`${left(b.bar.verified, b.verified)} verified prediction(s)`);
+  if (left(b.bar.verifiedRuns, b.verifiedRuns)) need.push(`${left(b.bar.verifiedRuns, b.verifiedRuns)} tree(s) with one`);
+  if (left(b.bar.observations, b.observations)) need.push(`${left(b.bar.observations, b.observations)} observation(s)`);
+  return need;
+}
 export function entryBar(laneName) {
   const ln = lane(laneName);
   const c = ctx();
@@ -562,11 +575,25 @@ export function entryBar(laneName) {
   const bar = ln.bar;
   const recentMiss = misses.some((m) => now - Date.parse(m.at) < c.missSuspendDays * day);
   const spanDays = (now - first) / day;
-  const ok = spanDays >= bar.days && obs.length >= bar.observations && !recentMiss;
+  // The evidence: predictions checked against a real result, and on how many
+  // distinct trees. Re-running one tree, or one run with a huge lane, is one sample
+  // of the footprint's quality, not many.
+  const verified = obs.reduce((a, r) => a + verifiedOf(r), 0);
+  const verifiedRuns = new Set(obs.filter((r) => verifiedOf(r) > 0).map((r) => r.head)).size;
+  // `observations` is no longer a default; set explicitly, it is still a floor.
+  const runFloor = bar.observations ?? 0;
+  const evidence = verified >= bar.verified && verifiedRuns >= bar.verifiedRuns && obs.length >= runFloor;
+  // UPGRADE: a lane that already enforced under the run-count bar (an enforce row
+  // after its last counted miss) keeps that bar, provided it verified at least one
+  // prediction. Never looser than the bar it entered on; a miss ends it.
+  const lastMiss = misses.reduce((a, m) => (m.at > a ? m.at : a), '');
+  const grandfathered = obs.some((r) => r.mode === 'enforce' && r.at > lastMiss)
+    && obs.length >= (bar.observations ?? LEGACY_OBSERVATIONS) && verified >= 1;
+  const ok = spanDays >= bar.days && (evidence || grandfathered) && !recentMiss;
   // An early entry (a lane bar shorter than the default) audits harder until the
   // default bar would have been met.
   const auditRate = spanDays < c.entryBar.days && bar.earlyAudit !== undefined ? bar.earlyAudit : c.audit;
-  return { ok, spanDays: +spanDays.toFixed(1), observations: obs.length, degradedExcluded: all.length - obs.length, recentMiss, missesTotal: misses.length, auditRate, bar };
+  return { ok, spanDays: +spanDays.toFixed(1), observations: obs.length, verified, verifiedRuns, grandfathered: grandfathered && !evidence, degradedExcluded: all.length - obs.length, recentMiss, missesTotal: misses.length, auditRate, bar };
 }
 
 // The full miss sweep over every reusable verdict needs a FULL run. A backstop
@@ -676,7 +703,7 @@ export function select(o) {
     console.log(`tracegate (${ln.name}, enforce): running ${selected.length} of ${files.length} files — ${reuse - audit} verdicts reused, ${audit} of those re-run as an audit.`);
   } else {
     console.log(`tracegate (${ln.name}, ${mode}): ${reuse} of ${files.length} files could reuse a verdict at ${H.slice(0, 9)} — this run still executes all of them.`);
-    console.log(`tracegate (${ln.name}): entry bar for enforcement — ${bar.observations}/${bar.bar.observations} observations over ${bar.spanDays}/${bar.bar.days} days, ${bar.recentMiss ? 'a recent MISS' : 'no recent miss'}.`);
+    console.log(`tracegate (${ln.name}): entry bar for enforcement — ${bar.verified}/${bar.bar.verified} verified predictions on ${bar.verifiedRuns}/${bar.bar.verifiedRuns} trees, ${bar.observations} observations, over ${bar.spanDays}/${bar.bar.days} days, ${bar.recentMiss ? 'a recent MISS' : 'no recent miss'}.`);
   }
   if (top.length) {
     console.log(`tracegate (${ln.name}): why ${files.length - reuse} file(s) must run (top ${Math.min(5, top.length)} of ${why.size} reasons):`);
@@ -691,7 +718,7 @@ export function report(o) {
   const run = o.run; if (!run || run === true) throw new Error('--run <dir> is required');
   let pred; try { pred = JSON.parse(fs.readFileSync(path.join(run, 'predict.json'), 'utf8')); } catch { console.log(`tracegate report (${ln.name}): no prediction for this run.`); return null; }
   const results = loadResults(run, ln);
-  let total = 0, reusable = 0, audited = 0, totalMs = 0, runMs = 0, savedMs = 0;
+  let total = 0, reusable = 0, audited = 0, verified = 0, totalMs = 0, runMs = 0, savedMs = 0;
   const misses = [];
   for (const [f, d] of Object.entries(pred.decisions)) {
     const r = results.get(f);
@@ -700,12 +727,15 @@ export function report(o) {
     if (d.run) { runMs += ms; continue; }
     reusable++;
     if (d.audit) audited++;
+    // VERIFIED: the prediction met a real result. A file that never ran (a crash,
+    // a filter in the runner's args, a reused verdict under enforce) proves nothing.
+    if (r && (r.status === 'passed' || r.status === 'failed')) verified++;
     // A MISS is a hole, not a saving: its time never counts as reusable.
     if (r && r.status === 'failed') misses.push(f); else savedMs += ms;
   }
   const share = totalMs ? (100 * runMs / totalMs).toFixed(1) : '0.0';
   const sec = (ms) => (ms / 1000).toFixed(3);
-  appendTsv('shadow-', SHADOW_HEADER, [new Date().toISOString(), ln.name, pred.mode, pred.head.slice(0, 12), total, total - reusable, reusable, audited, share, misses.length, sec(totalMs), sec(savedMs)]);
+  appendTsv('shadow-', SHADOW_HEADER, [new Date().toISOString(), ln.name, pred.mode, pred.head.slice(0, 12), total, total - reusable, reusable, audited, share, misses.length, sec(totalMs), sec(savedMs), verified]);
   // Any file that failed here must run next time, whatever happens to ingest.
   for (const [f, r] of results) if (r.status === 'failed') dropFps(ln.name, f);
   for (const m of misses) appendTsv('misses-', MISSES_HEADER, [new Date().toISOString(), ln.name, pred.head.slice(0, 12), m, pred.decisions[m].reason]);
@@ -732,7 +762,7 @@ export function report(o) {
   } else {
     console.log(`tracegate (${ln.name}): 0 misses.`);
   }
-  return { total, reusable, audited, misses, head: pred.head, mode: pred.mode };
+  return { total, reusable, audited, verified, misses, head: pred.head, mode: pred.mode };
 }
 
 // ── savings: what reuse would have saved, from day one ───────────────────────
@@ -759,7 +789,8 @@ export function savings(o = {}) {
     s.auditRate = b.auditRate;
     s.projectedS = +(s.reusableS * (1 - b.auditRate)).toFixed(3);
     s.projectedPct = s.totalS ? +(100 * s.projectedS / s.totalS).toFixed(1) : null;
-    s.entryBar = { ok: b.ok, observationsLeft: Math.max(0, b.bar.observations - b.observations), daysLeft: +Math.max(0, b.bar.days - b.spanDays).toFixed(1), recentMiss: b.recentMiss };
+    s.entryBar = { ok: b.ok, observationsLeft: Math.max(0, (b.bar.observations ?? 0) - b.observations), daysLeft: +Math.max(0, b.bar.days - b.spanDays).toFixed(1), recentMiss: b.recentMiss,
+      verified: b.verified, verifiedLeft: Math.max(0, b.bar.verified - b.verified), verifiedRuns: b.verifiedRuns, verifiedRunsLeft: Math.max(0, b.bar.verifiedRuns - b.verifiedRuns), grandfathered: b.grandfathered, needs: barNeeds(b) };
     out.push(s);
   }
   return out;
@@ -770,7 +801,7 @@ export function savingsLine(s) {
   const mins = timeIn(s.totalS);
   const bar = s.entryBar.ok ? 'entry bar met'
     : s.entryBar.recentMiss ? 'entry bar held by a recent MISS'
-    : `entry bar in ${s.entryBar.observationsLeft} observation(s) and ${s.entryBar.daysLeft} day(s)`;
+    : `entry bar in ${[...(s.entryBar.needs ?? []), `${s.entryBar.daysLeft} day(s)`].join(', ')}`;
   if (!s.runs) return `tracegate (${s.lane}): no observed runs yet.`;
   const time = s.timedRuns ? ` — ${mins(s.reusableS)} of ${mins(s.totalS)} test time; at a ${Math.round(s.auditRate * 100)}% audit enforce would have saved ${mins(s.projectedS)} (${s.projectedPct ?? 0}%)` : '';
   return `tracegate (${s.lane}): over ${s.runs} run(s), ${s.reusableFiles} of ${s.files} file runs could have reused a verdict${time}; ${s.misses} miss(es); ${bar}.`;
@@ -809,8 +840,9 @@ export function status() {
     const seam = !sm ? 'seam: not recorded yet' : sm.degraded
       ? `\x1b[33mseam: DEGRADED (${sm.unmappedPct}% unmapped at ${sm.head.slice(0, 9)}${sm.vitest ? `, vitest ${sm.vitest}` : ''}; safe but coarse, \`tracegate doctor\`)\x1b[0m`
       : `seam: ok (${sm.unmappedPct}% unmapped)`;
-    console.log(`${ln}: mode ${d.mode} (${d.why}) · entry bar ${b.ok ? 'MET' : 'not met'} (${b.observations}/${b.bar.observations} observations${b.degradedExcluded ? `, ${b.degradedExcluded} degraded not counted` : ''}, ${b.spanDays}/${b.bar.days} days, misses: ${b.missesTotal}${b.recentMiss ? ', a recent one' : ''}; audit ${Math.round(b.auditRate * 100)}% once enforcing) · ${seam}`);
+    const runs = `${b.observations}${b.bar.observations !== undefined ? `/${b.bar.observations}` : ''} observations`;
+    console.log(`${ln}: mode ${d.mode} (${d.why}) · entry bar ${b.ok ? `MET${b.grandfathered ? ' (on the run-count bar it entered on)' : ''}` : 'not met'} (${b.verified}/${b.bar.verified} verified predictions on ${b.verifiedRuns}/${b.bar.verifiedRuns} trees, ${runs}${b.degradedExcluded ? `, ${b.degradedExcluded} degraded not counted` : ''}, ${b.spanDays}/${b.bar.days} days, misses: ${b.missesTotal}${b.recentMiss ? ', a recent one' : ''}; audit ${Math.round(b.auditRate * 100)}% once enforcing) · ${seam}`);
   }
   const rows = readTsv('shadow-').slice(-8);
-  if (rows.length) { console.log('\nlast observations:'); for (const r of rows) console.log(`  ${r.at}  ${r.lane.padEnd(8)} ${r.mode.padEnd(7)} ${r.head}  must-run ${r.must_run}/${r.files}  time ${r.run_time_pct}%  misses ${r.misses}`); }
+  if (rows.length) { console.log('\nlast observations:'); for (const r of rows) console.log(`  ${r.at}  ${r.lane.padEnd(8)} ${r.mode.padEnd(7)} ${r.head}  must-run ${r.must_run}/${r.files}  time ${r.run_time_pct}%  verified ${verifiedOf(r)}  misses ${r.misses}`); }
 }

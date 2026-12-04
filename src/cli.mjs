@@ -14,7 +14,7 @@ const USAGE = `usage: tracegate <command> [options]
                                        writes tracegate.config.json and wires the recorder
   doctor  [--lane <l>] [--canary]      check Node, Vitest, the recorder and the ledger;
                                        --canary records one test file to check the seam
-  run     --lane <l> [--mode m] [--run <dir>] [--audit r] -- <vitest args>
+  run     --lane <l> [--mode m] [--run <dir>] [--audit r] [--base <ref>] -- <vitest args>
                                        select → vitest (recorded) → report → ingest
   pr      [--base <ref>] [--head <ref>] [--post-status] [--repo <owner/name>] [--sha <sha>]
           [--dry-run] [--json] [--fail-fast] [--tokens n] [--no-lease]
@@ -23,7 +23,7 @@ const USAGE = `usage: tracegate <command> [options]
                                        --post-status sets the GitHub status local/pr-bar on
                                        HEAD (clean tree only). Exit 0 green, 1 red, 3 refused,
                                        4 green but not posted
-  mode    --lane <l>                   print the effective mode (off|shadow|enforce)
+  mode    --lane <l> [--why]           print the effective mode (off|shadow|enforce)
   select  --lane <l> --run <dir> [--mode m] [--audit r]
                                        write <dir>/selected.txt and <dir>/predict.json
   report  --lane <l> --run <dir>       prediction vs <dir>/results.json; log misses
@@ -32,11 +32,17 @@ const USAGE = `usage: tracegate <command> [options]
   triage  --lane <l> --file <path> --verdict flake|hole [--head <sha12>]
   replay  --lane <l> --head <commit> --at <iso> [--drop <regex>] [--ignore-lock] [--node <v>] [--out <json>]
   full-done --lane <l>                 record a complete, green whole-lane run
+  prune   [--dry-run] [--json] [--keep-hours h] [--max-mb n] [--grace-min m] [--budget-s s] [--auto]
+                                       remove footprints past the reuse window (and, over the
+                                       size cap, the oldest) and blobs no footprint names;
+                                       never the logs or packets. --dry-run reports only
   red     list | show <id> | write --lane <l> --run <dir> [--base ref] | score
           | annotate <id> --verdict real|flake-suspect|infra|unclear --escalate true|false
                      --confidence 0..1 --reasons "…"
+          | verdict <id> | verdict --head <ref> [--train <id>] [--lane l] [--json]
                                        Red Reader: packets for red runs, and escalate-only
-                                       opinions on them (an agent writes these over MCP)
+                                       opinions on them (an agent writes these over MCP);
+                                       verdict: bisect or do-not-bisect for a red run
   deps    list | show <id> | score | bar [--lane l]
           | annotate <id> --affected all|none|<file,file…> --confidence 0..1 --reasons "…"
                                        dependency rule (Phase 3) and its oracle in shadow:
@@ -46,10 +52,12 @@ const USAGE = `usage: tracegate <command> [options]
                                        fail-first order score, and train-composition advice
   train   add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json]
           | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--push]
+                [--remote origin] [--no-verdict] [--json] [--quiet]
                                        local merge train: each batch is gated as its exact
                                        merge commit, red batches are bisected, green ones land
                                        by compare-and-swap; pushing is opt-in
-  daemon  tick [--dry-run] [--lane l] | status [--json] | install [--every 20] [--print] | uninstall
+  daemon  tick [--dry-run] [--lane l] [--gate "<cmd>"] [--no-lease] | status [--json]
+          | install [--every 20] [--print] [--no-load] | uninstall [--no-load]
                                        work for an idle machine: the nightly full lane, and
                                        pre-gating PRs queued for the train, each in a
                                        throwaway worktree under a preemptible broker lease
@@ -108,6 +116,12 @@ Broker (one queue for the machine's CI work; see docs/design/broker.md):
   explain <job id>                     why a job waits, and when it is reserved to start
   history [--n 50]                     recent broker events
   broker  serve | stop                 run the broker in the foreground / stop it
+  broker  install [--print] [--no-load] | uninstall [--no-load] | status [--json]
+                                       the broker as a per-user service (launchd on macOS,
+                                       systemd --user on Linux): starts at login, never
+                                       idles out, restarts if it stops. No sudo
+  broker release <job id> --force      end a lease its holder cannot (alive but stuck);
+                                       logged with who asked and the holder's pid
   mcp     [--allow-write]              Model Context Protocol server (stdio) for agents
 
 --lane may be omitted when the config has exactly one lane.`;
@@ -167,6 +181,7 @@ try {
   else if (cmd === 'bus') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = (await import('./bus.mjs')).bus(process.argv[3], { ...o, _id: id }); }
   else if (cmd === 'triage') triage(o);
   else if (cmd === 'full-done') fullDone(o);
+  else if (cmd === 'prune') process.exitCode = (await import('./prune.mjs')).pruneCli(o);
   else if (cmd === 'replay') replay(o);
   else if (cmd === 'red') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; (await import('./red.mjs')).red(process.argv[3], { ...o, _id: id }); }
   else if (cmd === 'deps') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; (await import('./deps.mjs')).deps(process.argv[3], { ...o, _id: id }); }
@@ -191,10 +206,20 @@ try {
   } else if (cmd === 'history') {
     for (const e of (await (await import('./broker/client.mjs')).call({ op: 'history', n: Number(o.n ?? 50) })).events) console.log(JSON.stringify(e));
   } else if (cmd === 'broker' && process.argv[3] === 'serve') await (await import('./broker/server.mjs')).serve();
+  else if (cmd === 'broker' && ['install', 'uninstall', 'status'].includes(process.argv[3])) process.exitCode = await (await import('./broker-service.mjs')).brokerService(process.argv[3], o);
   else if (cmd === 'broker' && process.argv[3] === 'stop') {
     const s = await (await import('./broker/client.mjs')).call({ op: 'status' }, { autostart: false }).catch(() => null);
     if (!s) console.log('tracegate broker: not running');
     else { process.kill(s.pid, 'SIGTERM'); console.log(`tracegate broker: stopped pid ${s.pid}`); }
+  } else if (cmd === 'broker' && process.argv[3] === 'release') {
+    // An operator ends a lease its holder cannot: a holder that is alive but stuck.
+    const id = process.argv[4];
+    if (!id || id.startsWith('--')) throw new Error('broker release: give a job id, e.g. `tracegate broker release j42 --force`');
+    if (o.force !== true) { console.error(`tracegate broker release: this takes ${id} away from a holder that may still be working; pass --force to do it (see \`tracegate queue\`)`); process.exit(2); }
+    const os = await import('node:os');
+    const by = { user: (() => { try { return os.userInfo().username; } catch { return process.env.USER ?? '?'; } })(), pid: process.pid, host: os.hostname().split('.')[0] };
+    const r = await (await import('./broker/client.mjs')).call({ op: 'force-release', id, force: true, by }, { autostart: false });
+    console.log(`tracegate broker: released ${r.id ?? id} (holder pid ${r.holderPid ?? '?'}), asked by ${by.user}`);
   } else if (cmd === 'mcp') await (await import('./mcp.mjs')).mcp(o);
   else { console.error(USAGE); process.exit(cmd === undefined || cmd === 'help' || cmd === '--help' ? 0 : 2); }
 } catch (e) {

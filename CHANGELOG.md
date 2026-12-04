@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+## 0.12.0 (2026-12-03)
+
+Behaviour changes (read before upgrading):
+- **The entry bar counts verified predictions, not runs (#41).** A lane in `auto` now
+  enforces after ≥ `verified` (1000) predictions that ran and reported a result, on ≥
+  `verifiedRuns` (10) distinct commits, over ≥ `days` (14) with no recent untriaged miss.
+  The old run floor (`observations`, 20) is no longer a default; set it to keep it.
+  `shadow-*.tsv` gains a trailing `verified` column; old rows are read through
+  `verifiedOf()` and never rewritten. `status` and `savings --json` report the new counts.
+- **`red verdict` can answer `do-not-bisect:base` (#43).** A gate that knows its train's
+  base (`TRACEGATE_TRAIN_BASE`, which `train run` now sets) re-runs each `real` file alone at
+  that base, within what is left of the `red.recheck` budget. When every failing file is
+  red there on the same test cases, the verdict is `do-not-bisect:base` and the train stops
+  with nothing blamed. During a bisection such a half is held, not rejected; `train run`
+  lists it in `held` and exits 1. With no base evidence the verdict is exactly as before.
+- **Broker restarts keep running leases (#44).** The broker records each lease's holder
+  (pid and start time) and, on restart, keeps a lease while that same process lives;
+  protocol 3 adds `reattach`. Leases nest by process ancestry, the host name is pinned so
+  a rename does not move the socket (an older client's socket is still found), and
+  `events.jsonl` rotates (`broker.log.maxMB` 16, `broker.log.keep` 2, or
+  `TRACEGATE_BROKER_LOG_MAX_MB` / `TRACEGATE_BROKER_LOG_KEEP`). New
+  `tracegate broker release <id> --force` ends a stuck lease, and `ps` failing is no longer
+  read as "holder gone". `MIN_CLIENT_PROTOCOL` stays 1.
+
+Added:
+- `tracegate prune` and automatic pruning of the ledger's `fp/` and `blobs/` cache (#39):
+  past-window footprints, then the oldest in-window ones over `prune.maxMB` (1024), then
+  unreferenced blobs. Never evidence logs, never anything younger than `graceMinutes` (60),
+  one prune per host. `TRACEGATE_PRUNE=off` turns the automatic run off.
+- Subpath exports (`./config`, `./ledger` read-only, `./red`, `./train`,
+  `./broker/client`, `./broker/main`, `./agents/*`, `./skills/*`, `./hooks/*`) and
+  `tracegate broker install|uninstall|status`, the broker as a per-user service
+  (launchd / systemd --user) that never idles out (#42). `TRACEGATE_BROKER_IDLE_MIN`
+  overrides `idleMinutes`.
+
+Fixed:
+- A changed line is classed as non-code only when the parser says it is a comment or
+  layout whitespace (#40). A `*` or `//` line or a blank line inside a template literal, or
+  whitespace inside a string, used to map to `<blank>` and reuse a stale green. A file with
+  parse errors is treated as all code.
+- Docs and the CLI's help agree with the code again, and `test/docs.mjs` keeps command
+  names from drifting (#38).
+- A file is base-red only when its set of failing test cases equals the base's. One
+  shared case hid a PR: a date bomb on the base failing case X while the PR broke case Y
+  in the same file, or a broken base worktree failing every case.
+- `tracegate train run` bounds the hold on a half red only where the base is: after
+  `--max-holds` (default 3) trains in a row for the same base-red files it bisects that
+  half, so a PR is never held forever. Each hold is logged as a `held` queue event.
+
 ## 0.11.1 (2026-12-02)
 
 Fixed:

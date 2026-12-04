@@ -17,9 +17,20 @@
 //                worktree is fast-forwarded there, and only when it is clean.
 //   5. bisect    red: first ask the red packets (red.mjs `gateVerdict`) whether a
 //                culprit can be isolated at all. `do-not-bisect:load` (every failing
-//                file passes alone, under contention) or `do-not-bisect:environment`
-//                (two sibling halves red on the same files) STOPS the train: nothing
-//                more lands or is rejected, the queue is kept. Otherwise split the
+//                file passes alone, under contention), `do-not-bisect:environment`
+//                (two sibling halves red on the same files) or `do-not-bisect:base`
+//                at the first gate (every failing file fails alone on the train's
+//                base too; the gate gets TRACEGATE_TRAIN_BASE) STOPS the train:
+//                nothing more lands or is rejected, the queue is kept.
+//                `do-not-bisect:base` on a HALF means that half fails only where
+//                the base does: no culprit in it, so it is neither bisected nor
+//                rejected nor landed (its PRs stay queued, and a `held` event is
+//                logged per PR with the base-red files as its note). The hold is
+//                BOUNDED: a PR held `--max-holds` (default 3) trains in a row for
+//                the same base-red files falls through to bisection, so a half
+//                wrongly read as base-red cannot sit in the queue forever; at
+//                worst it is rejected alone, with the hold count in the reason.
+//                `--max-holds 0` never falls through. Otherwise split the
 //                batch in halves and gate BOTH (the second on top of whatever the
 //                first landed) before going deeper, so the sibling rule can fire
 //                early. A single red PR is rejected. At most 2n − 1 gates.
@@ -31,7 +42,8 @@
 // verdict can stop a train, never land anything.
 // Pushing is opt-in (`--push`), never the default.
 //
-// The queue is `trainq-<host>.tsv`, append-only: add, drop, landed, rejected.
+// The queue is `trainq-<host>.tsv`, append-only: add, drop, landed, rejected,
+// held (a held PR stays queued).
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -53,11 +65,21 @@ const ID = /^[A-Za-z0-9._#/-]{1,100}$/;
 export function queue(target = null) {
   const last = new Map();
   for (const r of readTsv('trainq-').sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))) {
-    if (r.event === 'add') last.set(r.pr, r); else if (last.has(r.pr)) last.set(r.pr, { ...last.get(r.pr), event: r.event, note: r.note });
+    // `held` is a note, not a state: a held PR stays queued.
+    if (r.event === 'add') last.set(r.pr, r); else if (r.event !== 'held' && last.has(r.pr)) last.set(r.pr, { ...last.get(r.pr), event: r.event, note: r.note });
   }
   return [...last.values()].filter((r) => r.event === 'add' && (!target || r.target === target));
 }
 export function history(n = 20) { return readTsv('trainq-').slice(-n); }
+
+/** How many trains in a row held `pr` for `note` since it was last added. */
+export function holdStreak(pr, note) {
+  const rows = readTsv('trainq-').filter((r) => r.pr === pr).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+  let n = 0;
+  for (let i = rows.length - 1; i >= 0 && rows[i].event === 'held' && rows[i].note === note; i--) n++;
+  return n;
+}
+export const DEFAULT_MAX_HOLDS = 3;
 
 export function add(o) {
   const [id, ref] = String(o.pr ?? '').split('=');
@@ -129,9 +151,10 @@ function remove(dir) {
 }
 
 /** Run the gate in `dir`; true when it exits 0. */
-function gate(dir, o, label, trainId, prs) {
-  // The train id and the PRs let a red packet name its siblings (red.mjs verdict).
-  const env = { ...process.env, TRACEGATE_TRAIN: label, TRACEGATE_TRAIN_ID: trainId, TRACEGATE_TRAIN_PRS: prs.map((p) => p.pr).join(',') };
+function gate(dir, o, label, trainId, prs, base) {
+  // The train id and the PRs let a red packet name its siblings (red.mjs verdict);
+  // the base lets `tracegate run` re-check a red file there (run.mjs recheckAtBase).
+  const env = { ...process.env, TRACEGATE_TRAIN: label, TRACEGATE_TRAIN_ID: trainId, TRACEGATE_TRAIN_PRS: prs.map((p) => p.pr).join(','), TRACEGATE_TRAIN_BASE: base };
   delete env.TRACEGATE_ROOT; // the gate works on the worktree, not the caller's checkout
   const cmd = o.gate && o.gate !== true ? ['sh', '-c', o.gate] : [process.execPath, CLI, 'run', ...(o.lane && o.lane !== true ? ['--lane', o.lane] : [])];
   const leased = o['no-lease'] || process.env.TRACEGATE_LEASE ? cmd
@@ -157,7 +180,7 @@ export function run(o = {}) {
   const target = o.target && o.target !== true ? o.target : 'main';
   const say = o.quiet ? () => {} : (m) => console.log(`tracegate train: ${m}`);
   const unlock = lock();
-  const out = { target, landed: [], rejected: [], gates: 0, invalidated: null, stopped: null, advice: null };
+  const out = { target, landed: [], rejected: [], held: [], gates: 0, invalidated: null, stopped: null, advice: null };
   const trainId = `${ctx().host}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
   let lease = null; let tip = null;
   try {
@@ -180,6 +203,8 @@ export function run(o = {}) {
     const batches = [...q.filter((p) => alone.includes(p.pr)).map((p) => [p]), q.filter((p) => !alone.includes(p.pr))].filter((b) => b.length);
     const reject = (p, why) => { appendTsv('trainq-', TRAINQ_HEADER, [now(), p.pr, p.ref, p.sha, target, 'rejected', why]); out.rejected.push({ pr: p.pr, why }); say(`${p.pr} rejected: ${why}`); };
     const halted = () => out.invalidated || out.stopped;
+    // Heads of halves that were held too often and are bisected anyway (--max-holds).
+    const forced = new Map();
     // Gate `prs` on top of `tip`; land on green. Returns the red gate ({ merged,
     // head }) or null (green, conflicts only, or the train stopped).
     const gateOnce = (prs) => {
@@ -191,7 +216,7 @@ export function run(o = {}) {
         const label = `${target}+${b.merged.map((p) => p.pr).join('+')}`;
         out.gates++;
         say(`gate ${out.gates}: ${b.merged.map((p) => p.pr).join(', ')} on ${tip.slice(0, 9)}`);
-        if (gate(b.dir, o, label, trainId, b.merged)) {
+        if (gate(b.dir, o, label, trainId, b.merged, tip)) {
           const tree = gitIn(b.dir, 'rev-parse', `${b.head}^{tree}`).stdout.trim();
           const why = land(target, tip, b.head);
           if (why) { out.invalidated = why; say(`not landed: ${why}. The train stops; the queue is kept.`); return null; }
@@ -206,17 +231,33 @@ export function run(o = {}) {
     // Before bisecting a red gate (or rejecting a lone PR), ask its red packets
     // whether a culprit can be isolated. A do-not-bisect verdict stops the train;
     // it never lands anything.
-    const mayBisect = (r) => {
+    const mayBisect = (r, depth) => {
       if (o['no-verdict']) return true;
       let v; try { v = gateVerdict({ head: r.head, trainId }); } catch (e) { say(`no verdict (${e.message}); bisecting.`); return true; }
       if (v.verdict === 'bisect') return true;
+      // A half red only where the base is red holds no culprit. It is not landed
+      // (it is red) and not rejected; its PRs stay queued for the next train.
+      if (v.verdict === 'do-not-bisect:base' && depth > 0) {
+        const note = `base-red ${[...(v.baseRed ?? [])].sort().join(',')}`;
+        const maxHolds = o['max-holds'] === undefined || o['max-holds'] === true ? DEFAULT_MAX_HOLDS : Number(o['max-holds']);
+        const streak = Math.min(...r.merged.map((p) => holdStreak(p.pr, note)));
+        if (maxHolds > 0 && streak >= maxHolds) {
+          forced.set(r.head, streak);
+          say(`red only where the base is (${r.merged.map((p) => p.pr).join(', ')}), but held ${streak} trains in a row for the same files (--max-holds ${maxHolds}): bisecting it.`);
+          return true;
+        }
+        for (const p of r.merged) appendTsv('trainq-', TRAINQ_HEADER, [now(), p.pr, p.ref, p.sha, target, 'held', note]);
+        out.held.push({ prs: r.merged.map((p) => p.pr), head: r.head, reason: v.reason, packets: v.packets.map((p) => p.id) });
+        say(`red only where the base is (${r.merged.map((p) => p.pr).join(', ')}): ${v.reason}. Not bisected, not rejected; kept in the queue.`);
+        return false;
+      }
       out.stopped = { verdict: v.verdict, reason: v.reason, head: r.head, prs: r.merged.map((p) => p.pr), packets: v.packets.map((p) => p.id) };
       say(`red, NOT bisected: ${v.verdict} at ${r.head.slice(0, 9)} (${r.merged.map((p) => p.pr).join(', ')}): ${v.reason}. The train stops; nothing is rejected and the queue is kept.`);
       return false;
     };
-    const bisect = (r) => {
-      if (!r || halted() || !mayBisect(r)) return;
-      if (r.merged.length === 1) { reject(r.merged[0], `red gate at ${r.head.slice(0, 12)}`); return; }
+    const bisect = (r, depth = 0) => {
+      if (!r || halted() || !mayBisect(r, depth)) return;
+      if (r.merged.length === 1) { reject(r.merged[0], `red gate at ${r.head.slice(0, 12)}${forced.has(r.head) ? ` (red only where the base is, held ${forced.get(r.head)} trains in a row; --max-holds reached)` : ''}`); return; }
       const half = Math.ceil(r.merged.length / 2);
       say(`red: bisecting ${r.merged.length} PRs`);
       // Both halves are gated before either is bisected further, so two sibling
@@ -224,7 +265,7 @@ export function run(o = {}) {
       // any PR is rejected.
       const a = gateOnce(r.merged.slice(0, half));
       const b = gateOnce(r.merged.slice(half));
-      bisect(a); bisect(b);
+      bisect(a, depth + 1); bisect(b, depth + 1);
     };
     for (const batch of batches) bisect(gateOnce(batch));
     // A stopped train found no culprit, so it says nothing about the advice.
@@ -233,7 +274,7 @@ export function run(o = {}) {
       const r = gitIn(ctx().root, 'push', o.remote && o.remote !== true ? o.remote : 'origin', `${tip}:refs/heads/${target}`);
       out.pushed = r.status === 0; say(r.status === 0 ? `pushed ${target}` : `push failed: ${r.stderr.trim()}`);
     }
-    say(`${out.landed.length} landed, ${out.rejected.length} rejected, ${out.gates} gate(s)${out.invalidated ? `, stopped: ${out.invalidated}` : ''}${out.stopped ? `, stopped: ${out.stopped.verdict}` : ''}.`);
+    say(`${out.landed.length} landed, ${out.rejected.length} rejected, ${out.gates} gate(s)${out.held.length ? `, ${out.held.flatMap((h) => h.prs).length} held (red only where the base is)` : ''}${out.invalidated ? `, stopped: ${out.invalidated}` : ''}${out.stopped ? `, stopped: ${out.stopped.verdict}` : ''}.`);
     return out;
   } finally {
     if (lease) {
@@ -253,6 +294,6 @@ export function train(sub, o) {
   if (sub === 'add') { const r = add(o); console.log(`tracegate train: ${r.pr} queued for ${r.target} at ${r.sha.slice(0, 12)}`); return 0; }
   if (sub === 'drop') { drop(o); console.log(`tracegate train: ${o.pr} dropped`); return 0; }
   if (sub === 'status') { const s = status(o); console.log(o.json ? JSON.stringify(s, null, 2) : [`queued (${s.queued.length}):`, ...s.queued.map((p) => `  ${p.pr.padEnd(16)} ${p.sha} → ${p.target}  (${p.ref})`), 'recent:', ...s.recent.map((r) => `  ${r.at}  ${r.pr.padEnd(16)} ${r.event}${r.note ? `  ${r.note}` : ''}`)].join('\n')); return 0; }
-  if (sub === 'run') { const r = run(o); if (o.json) console.log(JSON.stringify(r, null, 2)); return r.invalidated || r.stopped || r.rejected.length ? 1 : 0; }
-  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--push] [--json]');
+  if (sub === 'run') { const r = run(o); if (o.json) console.log(JSON.stringify(r, null, 2)); return r.invalidated || r.stopped || r.rejected.length || r.held.length ? 1 : 0; }
+  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--max-holds n] [--push] [--json]');
 }

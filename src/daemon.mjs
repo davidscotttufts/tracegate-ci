@@ -38,6 +38,7 @@ import { fileURLToPath } from 'node:url';
 import { ctx, git } from './config.mjs';
 import { appendTsv, ledgerDir, readTsv } from './ledger.mjs';
 import { lastFullHours, lockHash, lockHashAt } from './predictor.mjs';
+import { autoPrune } from './prune.mjs';
 import { queue } from './train.mjs';
 
 export const DAEMON_HEADER = ['at', 'kind', 'lane', 'ref', 'sha', 'result', 'seconds', 'note'];
@@ -225,7 +226,12 @@ ${Object.keys(env).length ? `  <key>EnvironmentVariables</key>\n  <dict>${Object
 }
 
 export function daemon(sub, o = {}) {
-  if (sub === 'tick') { const r = tick(o); return r.busy ? 0 : r.ran.some((x) => x.result === 'failed') ? 1 : 0; }
+  if (sub === 'tick') {
+    const r = tick(o);
+    // An idle tick is the best place to keep the ledger's cache bounded (src/prune.mjs).
+    if (!r.busy && !o['dry-run'] && !r.ran.some((x) => x.result === 'yielded')) autoPrune({ budgetSeconds: 60, quiet: !!o.quiet });
+    return r.busy ? 0 : r.ran.some((x) => x.result === 'failed') ? 1 : 0;
+  }
   if (sub === 'status' || sub === undefined) {
     const p = plan({ ...o, anyTime: false });
     let u = null; try { u = unitFiles(o); } catch { /* unsupported platform */ }

@@ -13,7 +13,8 @@ import { ctx } from '../config.mjs';
 import { TIMED_OUT } from './vitest.mjs';
 import { parseResults as vitestParse } from './vitest.mjs';
 
-const laneAbs = (ln) => path.join(ctx().root, ln.dir);
+// `root` lets a solo re-check run the lane in another checkout (the train base's worktree).
+const laneAbs = (ln, root = ctx().root) => path.join(root, ln.dir);
 
 export const name = 'jest';
 export const setupHint = "set testEnvironment: 'tracegate-ci/jest-environment' in the lane's Jest config (see README)";
@@ -30,8 +31,8 @@ export function list(ln) {
   return JSON.parse(out.slice(out.indexOf('[')));
 }
 
-export function spawn(ln, args, env, { timeoutMs } = {}) {
-  const r = spawnSync(process.execPath, [bin(laneAbs(ln)), ...args], { cwd: laneAbs(ln), stdio: 'inherit', env: { ...process.env, ...env }, ...(timeoutMs ? { timeout: timeoutMs, killSignal: 'SIGKILL' } : {}) });
+export function spawn(ln, args, env, { timeoutMs, root } = {}) {
+  const r = spawnSync(process.execPath, [bin(laneAbs(ln, root)), ...args], { cwd: laneAbs(ln, root), stdio: 'inherit', env: { ...process.env, ...env }, ...(timeoutMs ? { timeout: timeoutMs, killSignal: 'SIGKILL' } : {}) });
   if (r.error?.code === 'ETIMEDOUT') return TIMED_OUT;
   return r.status ?? 1;
 }

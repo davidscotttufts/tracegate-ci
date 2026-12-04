@@ -24,7 +24,7 @@ description: Set up Tracegate CI in a Vitest + TypeScript repository, or check t
    maps to source. Every line should be ✓.
 5. **First run:** `npx tracegate run`. Lanes start in **shadow**: everything runs, and
    Tracegate logs what it would have skipped. Skipping starts only when the lane meets
-   its entry bar (by default 20 observations over 14 days with no miss).
+   its entry bar (by default 1,000 verified predictions on 10 commits over 14 days, with no miss).
    `npx tracegate status` shows the countdown.
 6. **Commit** `tracegate.config.json`, the Vitest config change and `.mcp.json`. The
    ledger lives in `.git/tracegate/` and is never committed.

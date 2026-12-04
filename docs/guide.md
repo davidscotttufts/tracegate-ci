@@ -17,6 +17,7 @@ The [README](../README.md) gets you running. This is the reference.
 - [Dependency changes](#dependency-changes)
 - [Jest](#jest)
 - [Attestation](#attestation)
+- [Per-PR bar and roles](#per-pr-bar-and-roles)
 - [Testing and releasing](#testing-and-releasing)
 
 ## Running a lane
@@ -31,7 +32,8 @@ npx tracegate run --lane api -- --maxWorkers=2    # arguments after -- go to the
 2. Selects the files to run.
 3. Runs the tests with the recorder on.
 4. Reports misses.
-5. Re-runs each miss alone, and triages it `flake` if it passes.
+5. Re-runs each failing file alone (each miss always, others within `red.recheck`), and
+   triages a miss `flake` if it passes alone.
 6. Ingests the new footprints, unless HEAD moved during the run.
 7. Records a full run if the whole lane ran green.
 
@@ -102,7 +104,7 @@ With no config file there is one lane, `default`, at the root with `src/`.
 | `runner` | `vitest` | `vitest` or `jest`. |
 | `globals` | — | Extra paths (relative to `dir`) whose change runs the whole lane. `*` matches within a path segment; a trailing `/` matches a directory. Add your setup-file directory here. |
 | `rootGlobals` | — | The same, relative to the root. |
-| `entryBar` | — | Override the bar for this lane. A shorter `days` lets it in early; `earlyAudit` is its audit rate until the default `days` would have passed. |
+| `entryBar` | — | Override the bar for this lane (any of `days`, `verified`, `verifiedRuns`, `observations`). A shorter `days` lets it in early; `earlyAudit` is its audit rate until the default `days` would have passed. |
 | `lockfile` | auto | The lockfile hashed into each footprint. Default: the first npm, pnpm or yarn lockfile in `dir`, then at the root. |
 | `preSelect` | — | A command that may add files to an enforce selection. See below. |
 | `keyedExtract` | — | A command that reads a table written as code. See [keyed inputs](#keyed-inputs). |
@@ -117,7 +119,7 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 
 | Key | Default | Meaning |
 |---|---|---|
-| `entryBar` | `{ "days": 14, "observations": 20 }` | Enforce after this many runs over this many days, with no untriaged miss. |
+| `entryBar` | `{ "days": 14, "verified": 1000, "verifiedRuns": 10 }` | Enforce once this many predictions have been verified, on this many distinct commits, over this many days, with no untriaged miss. `observations` (runs, verified or not) is an optional extra floor. See [the entry bar](#the-entry-bar). |
 | `audit` | `0.05` | Share of reusable verdicts re-run anyway, at random. |
 | `missSuspendDays` | `14` | How long a miss suspends enforcement. |
 | `maxAgeHours` | `72` | Footprints older than this are never reused. |
@@ -128,10 +130,47 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 | `sync` | — | Default remote for `tracegate sync`. |
 | `bus` | — | The [release bus](#release-bus) store. |
 | `daemon` | — | [Daemon](#daemon) settings. |
+| `pr` | — | The [per-PR bar](../README.md#per-pr-bar-tracegate-pr): `base`, `alwaysRun`, `commands`, `mustRun`. |
+| `roles` | — | The [role](../README.md#roles) store and per-role settings. |
+| `prune` | `{ "auto": true, "maxMB": 1024, "graceMinutes": 60, "everyHours": 6 }` | [Pruning](#pruning-the-cache) the ledger's cache. `keepHours` defaults to `maxAgeHours`. |
 | `broker`, `red`, `conductor`, `silence`, `deps` | — | See each section. |
 
 Environment overrides: `TRACEGATE_LEDGER`, `TRACEGATE_MAX_AGE_HOURS`,
-`TRACEGATE_INGEST_BUDGET_S`, `TRACEGATE_CONFIG` (another config file).
+`TRACEGATE_INGEST_BUDGET_S`, `TRACEGATE_CONFIG` (another config file), `TRACEGATE_ROOT`
+(the repository to work on), `TRACEGATE_HOST` (the host name in log file names),
+`TRACEGATE_PRUNE=off` (no automatic pruning).
+
+### The entry bar
+
+A lane in `auto` enforces once all of these hold, re-checked on every run:
+
+- **Verified predictions ≥ `verified` (1000).** A verified prediction is a file the
+  predictor said could reuse its verdict that then ran and reported passed or failed, so
+  the prediction was checked against a real result. In shadow that is every reusable file
+  that ran; under enforce, the audit sample. A run that predicted nothing reusable, or
+  whose predicted files never reported (a crash, a file filter passed to the runner),
+  verifies nothing however many runs there are. Don't read 0 misses in 1000 as a
+  0.3% bound on the miss rate: predictions made on one commit share its footprints and
+  its change, so they are correlated, not 1000 independent trials.
+- **On ≥ `verifiedRuns` (10) distinct commits.** This floor is the real evidence. Many
+  predictions from one change are one sample of the footprints; re-running the same
+  commit adds none.
+- **Over ≥ `days` (14) days**, from the lane's first observation.
+- **No untriaged miss** in the last `missSuspendDays`.
+- **≥ `observations` runs**, only if you set it. It was the whole bar up to v0.11.1
+  (20 runs); it is no longer a default.
+
+Runs on a degraded seam are not counted. `tracegate status` and `tracegate savings
+--json` show the verified count and the commits next to the run count.
+
+**Logs from v0.11.1 and earlier.** Their `shadow-*.tsv` rows have no `verified` column.
+They are read as they are, never rewritten: a missing value is taken as `reusable` for a
+shadow row and `audited` for an enforce row (the count `report-card` already used). Such
+a row can't say whether its files reported, so it may over-count a crashed run; rows
+written since then record the true count. A lane that already ran under enforce (an
+enforce row after its last counted miss) keeps the old bar, 20 runs over `days`, as long
+as it has at least one verified prediction. A miss ends that, and it then needs the
+verified bar like any other lane. `status` says "on the run-count bar it entered on".
 
 ### The pre-select hook
 
@@ -221,6 +260,7 @@ with `fs` can't be told apart.
 The ledger is `$(git rev-parse --git-common-dir)/tracegate/`, shared by every worktree.
 
 - `fp/` and `blobs/` are a cache. Deleting them is safe; it only costs predictions.
+  `tracegate prune` keeps them bounded (below).
 - The `*.tsv` logs are the evidence, one file per machine. Don't delete them: the entry bar
   reads them.
 
@@ -229,15 +269,20 @@ npx tracegate status                       # mode, entry bar and ledger per lane
 npx tracegate savings [--json]             # what reuse would have saved, from the first run
 npx tracegate report-card [--json] [--redact] [--out file]
 npx tracegate mode --lane api              # off | shadow | enforce
-npx tracegate triage --lane api --file <test> --verdict flake|hole [--head <sha>]
+npx tracegate triage --lane api --file <test> --verdict flake|hole [--head <sha12>]
 npx tracegate replay --lane api --head <commit> --at <time> [--drop <regex>]
 npx tracegate full-done --lane api
 npx tracegate sync --remote user@host:/abs/path/.git/tracegate
+npx tracegate prune [--dry-run] [--json]  # bound the cache; never the logs
 ```
 
 - **triage.** `hole` means the footprint missed an input: a recorder bug. `flake` means the
-  test fails on its own. Only `flake` lifts a suspension. A test that passes when re-run
+  test fails on its own. `--head` takes the first 12 characters of the commit, as the miss
+  log records it; without it, every logged miss of that file is triaged. Only `flake` lifts a suspension. A test that passes when re-run
   alone isn't proven a flake: read the failure first.
+  **Caution:** a blanket `flake` verdict (no `--head`) also marks every OLDER miss of that
+  file a flake, so it lifts a real hole recorded earlier too. Pass `--head` unless you have
+  read each logged miss of that file.
 - **savings** works from the shadow log, so it has numbers from the first run. A miss is
   never counted as a saving.
 - **report-card** publishes the miss rate per checked verdict and per run, with 95% Wilson
@@ -250,6 +295,46 @@ npx tracegate sync --remote user@host:/abs/path/.git/tracegate
   prefix. Footprints and packets are merged, and each machine sends its own logs. The
   train queue and the daemon log stay on their machine.
 
+### Pruning the cache
+
+Without pruning, `fp/` and `blobs/` only grow: every ingest adds blobs, and a blob stays
+after the last footprint naming it is gone. `tracegate prune` removes:
+
+- footprints older than the reuse window (`maxAgeHours`, 72 h; the predictor never reuses
+  one older), and footprints of another footprint version (never reused either);
+- if the cache is still over `prune.maxMB` (default 1024), the oldest footprints inside the
+  window until it fits. That costs predictions, never correctness. `"maxMB": 0` turns the
+  cap off;
+- blobs that no remaining footprint names, and temp files a dead writer left.
+
+It never lists anything else: not the `*.tsv` and `*.jsonl` logs, not the `red/` and
+`deps/` packets, not config, locks, the broker directory or `daemon.log`.
+
+```sh
+npx tracegate prune --dry-run            # what would go, and how many bytes
+npx tracegate prune                      # do it
+npx tracegate prune --keep-hours 24 --max-mb 500 --json
+```
+
+It is safe while gates in other worktrees ingest. Nothing younger than `graceMinutes`
+(default 60, longer than an ingest's whole time budget) is removed, and an ingest that
+names an existing blob again refreshes its mtime first. Each file is checked again just
+before it goes, and directories are never removed. If a race still slips through, it can
+only remove cache: a footprint whose blob is missing makes its test run. One prune runs per
+machine at a time.
+
+It also runs by itself, at most once every `prune.everyHours` (6) per machine: after
+ingest in `tracegate run`, within a 5-second budget, and at the end of each idle
+[daemon](#daemon) tick, within 60 seconds. A pass that runs out of time removes only the
+old footprints it has already seen, and leaves blobs and the cap for the next pass.
+`"prune": { "auto": false }` or `TRACEGATE_PRUNE=off` turns that off. If you call
+`select`, `report` and `ingest` yourself instead of `tracegate run`, call
+`tracegate prune --auto` after ingest to get the same throttled pass.
+
+`sync` merges the cache as a union, so a remote that hasn't pruned sends pruned files
+back. They keep their old mtimes, and the next prune removes them again. `replay` of a run
+older than the window finds fewer footprints once they are pruned.
+
 ## Broker
 
 One process hands out the machine's capacity to everything that wants it: gates, trains,
@@ -261,11 +346,14 @@ tracegate lease --class measure --exclusive -- ./bench.sh       # waits for the 
 tracegate lease --class daemon --tokens 2 --requeue -- tracegate run --lane api
 tracegate queue            # who holds what, and who waits
 tracegate explain j42      # why j42 waits, and when it starts
+tracegate history --n 50   # recent broker events
+tracegate broker stop      # stop the broker (`broker serve` runs one in the foreground)
 ```
 
 - There is one broker per machine (and user), shared by every repo on it. A daemon in one
   repo yields to a gate in another. `tracegate queue` shows which repo each job is from.
-- The first `lease` starts the broker. It stops after 30 idle minutes.
+- The first `lease` starts the broker. It stops after 30 idle minutes, unless it is
+  [installed as a service](#as-a-service).
 - The command gets `TRACEGATE_TOKENS` and `VITEST_MAX_WORKERS` set to its grant, and
   `TRACEGATE_CONTENDED=1` if it started on a busy machine.
 - A lease taken inside another lease runs at once, within the parent's tokens.
@@ -275,17 +363,39 @@ tracegate explain j42      # why j42 waits, and when it starts
 |---|---|---|
 | `deploy` | 70 | no |
 | `gate`, `train`, `measure` | 50 | no |
+| `pr` | 40 | no |
 | `adhoc` | 30 | no |
 | `daemon` | 10 | yes |
 
 ```json
-{ "broker": { "capacity": 8, "idleMinutes": 30, "classes": { "adhoc": { "priority": 35 } } } }
+{ "broker": { "capacity": 8, "idleMinutes": 30, "classes": { "adhoc": { "priority": 35 } }, "log": { "maxMB": 16, "keep": 2 } } }
 ```
+
+A broker restart keeps the leases of holders that are still running, and `tracegate lease`
+reattaches to them.
+
+A holder that is alive but stuck keeps its lease. End it yourself:
+`tracegate broker release <job id> --force` (ids from `tracegate queue`). The broker logs
+who asked and the holder's pid.
+
+A lease asked for from inside another lease's process tree runs inside it, even when
+`TRACEGATE_LEASE` was lost on the way.
+
+`log` bounds the broker's event log: past `maxMB` it is rotated to `events.jsonl.1`,
+keeping `keep` old files, and the new file starts with a checkpoint of everything learned
+so far (`TRACEGATE_BROKER_LOG_MAX_MB`, `TRACEGATE_BROKER_LOG_KEEP`). `broker.log` keeps one
+rotated copy at the same size; the broker rotates it itself while it runs.
 
 ### One broker for the machine
 
 - The broker's state is `$HOME/.tracegate/broker/<host>/`, and its socket is in the temp
-  directory, named by your user id and the host.
+  directory, named by your user id and the host. `<host>` is the name the machine had when
+  the broker first ran there, pinned by the machine's id, so a host rename (macOS does this
+  on a network name clash) does not start a second broker. Set `TRACEGATE_MACHINE_ID` where
+  the platform has no id, or where cloned machines share one. An explicit `TRACEGATE_HOST`
+  wins over the pinned name. To re-pin after a rename: `tracegate broker stop`, delete
+  `~/.tracegate/broker/.machines/` (rename `~/.tracegate/broker/<old>/` to the new name to
+  keep what it learned), and the next broker pins the current name.
 - Each job carries its repo's ledger. Durations and memory are learned per repo, so two
   repos' `gate main` don't share an estimate.
 - **One capacity per host.** The first broker to start uses its repo's config (capacity,
@@ -300,6 +410,38 @@ tracegate explain j42      # why j42 waits, and when it starts
   runs on an older broker, with a warning. `--on-demand` on an older broker exits 76
   without running the command. No client ever starts a second broker beside a live one.
   A repo still on 0.10.x keeps its own per-ledger broker until it upgrades.
+
+### As a service
+
+```sh
+tracegate broker install             # launchd agent (macOS) or systemd --user service (Linux)
+tracegate broker install --print     # show the file instead of writing it
+tracegate broker status [--json]     # installed?, loaded?, and the broker on the socket
+tracegate broker uninstall
+```
+
+Installed, the broker starts at login, never stops when idle
+(`TRACEGATE_BROKER_IDLE_MIN=0`), and is restarted within a minute if it stops. So
+`tracegate broker stop` restarts it with the installed code, and `uninstall` is how to stop
+it for good. Everything is per user: `~/Library/LaunchAgents/` or `~/.config/systemd/user/`,
+no sudo. Other platforms get a clear "unsupported"; run `tracegate broker serve` from your
+own service manager there.
+
+- **Which broker.** The default machine broker is `dev.tracegate.broker`. A ledger-scoped
+  broker, or one at an explicit `TRACEGATE_BROKER_DIR` or `TRACEGATE_BROKER_SOCKET`, gets
+  its own unit, named by its socket.
+- **Which config.** The service runs in the repo you install it from, so that repo's
+  `broker` block is the one in force.
+- **What it carries.** Like `daemon install`, it writes `TRACEGATE_CONFIG`,
+  `TRACEGATE_LEDGER`, the broker's directory, socket and scope, `TMPDIR`, `TRACEGATE_HOST`
+  and `PATH`, as set when you run it, into the unit. A broker started under another host
+  name or temp dir listens where your clients never look.
+- **Idempotent.** Installing again with nothing changed does nothing. A changed unit (a new
+  Node path, say) is rewritten and reloaded. Re-run `install` after moving Node or the
+  package.
+- **Where it runs from.** Install it from a copy that stays put, in the project's
+  `node_modules` or a global install, not an `npx` cache, which npm may clear.
+  `--no-load` writes the unit without loading it.
 
 ### On demand
 
@@ -394,6 +536,7 @@ queue with everything else. It also blocks agents from running `triage` and
   the target branch's tip. The daily full run then doesn't land on someone's gate.
 - **For the merge train**, it runs each queued PR once at its pinned commit. When the train
   gates the merge later, only what the merge changed has to run.
+- **When it's idle**, it [prunes the ledger's cache](#pruning-the-cache).
 
 Each piece runs in a throwaway worktree under a preemptible `daemon` lease. If a gate needs
 the machine, the piece stops, is logged `yielded`, and runs on a later tick. A piece that
@@ -447,7 +590,7 @@ can read:
 - `tracegate sync --remote gs://my-bucket/ledger` shares the ledger the same way.
 
 GCS goes through the `gcloud` CLI and its login. A directory path works too, for a shared
-disk or for testing.
+disk or for testing. `TRACEGATE_BUS=<store>|off` overrides the config.
 
 ## Merge train
 
@@ -520,25 +663,59 @@ triaged as before); other files up to `maxFiles` (10), each killed after `timeou
 and which files it skipped. `red.recheck.mode: "off"` or `TRACEGATE_RED_RECHECK=off`
 re-runs misses only.
 
+**The train's base.** When the gate's environment names the commit the train was
+built on (`TRACEGATE_TRAIN_BASE`; `tracegate train run` sets it), each file classed
+`real` is also re-run alone at that base, in a throwaway detached worktree that
+borrows the checkout's `node_modules`. It runs under the same caps, and only within
+what is left of `budgetS` after the re-checks at the gate's own tree. Each failing
+file then carries `base: { result, ms, cases }`, and the packet carries
+`baseRecheck: { ref, cap, skipped }`. A file is **base-red** when it fails alone at
+the base with exactly the same set of failing test cases as at the gate's tree.
+One shared case is not enough: a date bomb on the base can fail case X while a PR
+breaks case Y in the same file, and a broken base worktree fails every case. A pass,
+a timeout, a different set of cases (more or fewer), or a suite that failed with no
+case names is not evidence.
+The base re-check is skipped, and `skipped` says why, when the base is not an
+ancestor of the gate's tree, has the same tree, or has a different lockfile (the
+borrowed `node_modules` would then not be the base's), or when the budget is spent.
+
 ```sh
 tracegate red verdict <packet-id> [--json]
 tracegate red verdict --head <ref> [--train <id>] [--lane l] [--json]
 ```
 
-prints `bisect`, `do-not-bisect:load` or `do-not-bisect:environment`, with a reason:
+prints `bisect`, `do-not-bisect:load`, `do-not-bisect:environment` or
+`do-not-bisect:base`, with a reason. `--json` adds `baseRed`, the failing files that
+are base-red (empty when none or when there is no base evidence):
 
+- `do-not-bisect:base`: every failing file is base-red. The train's base is already
+  red on them (a date bomb that went off on main, say), so no PR in the train is
+  the culprit. This rule comes before the sibling rule.
 - `do-not-bisect:environment`: a sibling gate of the same train (`TRACEGATE_TRAIN_ID`,
   no PR in common, from `TRACEGATE_TRAIN_PRS`) failed on exactly the same files. The
   cause is on the base branch or in the environment.
-- `do-not-bisect:load`: every failing file is `load`.
-- `bisect` otherwise: a file is `real` or `unchecked`, nothing failed by name, or a
-  file is `unexplained-pass-alone` (then `escalate: true`).
+- `do-not-bisect:load`: every failing file that is not base-red is `load`.
+- `bisect` otherwise: a file that is not base-red is `real` or `unchecked`, nothing
+  failed by name, or a file is `unexplained-pass-alone` (then `escalate: true`).
+  When some files are base-red, the reason names them; the train bisects for the
+  others.
 
+Without base evidence (no `TRACEGATE_TRAIN_BASE`, an older packet, or a skipped base
+re-check) the verdict is exactly what it was before.
 The verdict never turns a red green: `red` is always `true`. `tracegate train run`
 consults it before bisecting or rejecting, gates both halves before going deeper so
 that siblings are seen early, and stops on `do-not-bisect` with nothing landed or
-rejected and the queue kept. `--no-verdict` bisects regardless. Another train script
-sets the two environment variables on its gate and runs `red verdict --head`.
+rejected and the queue kept. The one exception is `do-not-bisect:base` on a HALF
+during a bisection: that half fails only where the base does, so it holds no culprit.
+It is not bisected further, not rejected and not landed; its PRs stay queued and are
+listed in the result's `held` (and logged as a `held` event per PR). The hold is
+bounded: a PR held `--max-holds` trains in a row (default 3) for the same base-red
+files falls through to bisection, and alone it is rejected, the reason saying how
+many times it was held. `--max-holds 0` holds forever. `--no-verdict` bisects regardless. Another train
+script sets the three environment variables (`TRACEGATE_TRAIN_ID`,
+`TRACEGATE_TRAIN_PRS`, `TRACEGATE_TRAIN_BASE`) on its gate and runs `red verdict
+--head`; to act on `do-not-bisect:base` it should stop at the first gate and, on a
+half, stop descending into that half without rejecting it.
 
 ## Conductor
 
@@ -546,7 +723,8 @@ sets the two environment variables on its gate and runs `red verdict --head`.
 whose test file changed, whose executed code changed, whose inputs changed, and lane-wide
 reasons, with quicker files first among equals. On a red run the first failure's rank is
 logged against what a random order would give. The set of files never changes.
-`"conductor": { "mode": "order" }` passes the order to Vitest through the sequencer:
+`"conductor": { "mode": "order" }` (or `TRACEGATE_CONDUCTOR=off|shadow|order`) passes the
+order to Vitest through the sequencer:
 
 ```ts
 import TracegateSequencer from 'tracegate-ci/sequencer';
@@ -582,6 +760,8 @@ never reported.
 - `enforce`: the run fails until a person approves each finding with
   `tracegate silence allow --file <f> --by <name>`, for that version of the file.
 - `off`: does nothing.
+
+`TRACEGATE_SILENCE=off|shadow|enforce` overrides the mode.
 
 No agent tool can lift it. [recipes/edit-guards.md](recipes/edit-guards.md) pairs it with
 edit-level guards.
@@ -636,6 +816,14 @@ Every lane needs a green run at that exact tree, or nothing is attested. It sign
 your git signing key (`gpg.format` ssh or openpgp). Without one it's stored unsigned, and
 `verify` rejects it unless given `--allow-unsigned`. `attest --status` also sets a GitHub
 commit status through your `gh` login.
+
+## Per-PR bar and roles
+
+`tracegate pr` (the per-PR bar) and `tracegate role` (which machine deploys) are
+described in the README: [Per-PR bar](../README.md#per-pr-bar-tracegate-pr) and
+[Roles](../README.md#roles), with the design in [design/roles.md](design/roles.md).
+`tracegate version` (or `--version`) prints the installed version, and `tracegate --help`
+lists every command and flag.
 
 ## Testing and releasing
 

@@ -13,7 +13,7 @@
 //   green-<host>.tsv    one row per green `tracegate run`: what `attest` signs
 //
 // It is a CACHE plus a LOG. Deleting `fp/` and `blobs/` is always safe and only
-// costs predictions. The .tsv logs are the evidence; never delete them. Logs are
+// costs predictions (`tracegate prune`, src/prune.mjs, keeps them bounded). The .tsv logs are the evidence; never delete them. Logs are
 // per host, so ledgers synced between machines never write the same file.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -38,6 +38,9 @@ export function putBlob(list) {
   const h = crypto.createHash('sha256').update(JSON.stringify(list)).digest('hex').slice(0, 32);
   const p = blobPath(h);
   if (!fs.existsSync(p)) writeAtomic(p, gz(list));
+  // An existing blob is about to be named again: refresh its mtime, so `tracegate prune`
+  // (src/prune.mjs) sees it as fresh before the footprint naming it is written.
+  else { try { const t = new Date(); fs.utimesSync(p, t, t); } catch { /* pruned meanwhile: the footprint reads "blob missing" and runs */ } }
   return h;
 }
 const _blobs = new Map();
@@ -93,7 +96,18 @@ export function appendTsv(prefix, header, values) {
   else upgradeHeader(f, header);
   fs.appendFileSync(f, values.map((v) => String(v).replace(/[\t\n]/g, ' ')).join('\t') + '\n');
 }
-export const SHADOW_HEADER = ['at', 'lane', 'mode', 'head', 'files', 'must_run', 'reusable', 'audited', 'run_time_pct', 'misses', 'total_s', 'reusable_s'];
+// `verified` (added after v0.11.1): reuse predictions checked against a real result, i.e.
+// files predicted reusable that then ran and reported passed or failed. In shadow
+// that is every reusable file that ran; in enforce, the audit sample.
+export const SHADOW_HEADER = ['at', 'lane', 'mode', 'head', 'files', 'must_run', 'reusable', 'audited', 'run_time_pct', 'misses', 'total_s', 'reusable_s', 'verified'];
+/** Verified predictions in one shadow-log row. A row written before `verified`
+ *  existed is DERIVED the way the report card counts checked verdicts: every
+ *  reusable file in shadow (which runs everything), the audit sample in enforce.
+ *  Such a row cannot say whether a result was actually read; see docs/guide.md. */
+export function verifiedOf(r) {
+  if (r.verified !== undefined && r.verified !== '') return Number(r.verified) || 0;
+  return Number(r.mode === 'enforce' ? r.audited : r.reusable) || 0;
+}
 export const MISSES_HEADER = ['at', 'lane', 'head', 'file', 'reason'];
 export const TRIAGE_HEADER = ['at', 'lane', 'file', 'head', 'verdict'];
 export const REASONS_HEADER = ['at', 'lane', 'mode', 'head', 'files', 'must_run', 'top'];
