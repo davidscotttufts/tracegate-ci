@@ -2,7 +2,7 @@
 // Tracegate CLI. See docs/guide.md.
 import fs from 'node:fs';
 import path from 'node:path';
-import { TOOL_DIR, lane } from './config.mjs';
+import { TOOL_DIR, ctx, lane, resolveHost } from './config.mjs';
 import { effectiveMode, fullDone, ingest, modeDecision, printSavings, report, select, status, triage } from './predictor.mjs';
 import { replay } from './replay.mjs';
 import { runLane } from './run.mjs';
@@ -31,7 +31,9 @@ const USAGE = `usage: tracegate <command> [options]
                                        record footprints of green files
   triage  --lane <l> --file <path> --verdict flake|hole [--head <sha12>]
   replay  --lane <l> --head <commit> --at <iso> [--drop <regex>] [--ignore-lock] [--node <v>] [--out <json>]
-  full-done --lane <l>                 record a complete, green whole-lane run
+  full-done --lane <l> [--packet <id>] record a complete whole-lane run: green, or (with the
+                                       run's red packet) red only on files that passed alone
+                                       on a quiet machine; otherwise logged red, exit 1
   prune   [--dry-run] [--json] [--keep-hours h] [--max-mb n] [--grace-min m] [--budget-s s] [--auto]
                                        remove footprints past the reuse window (and, over the
                                        size cap, the oldest) and blobs no footprint names;
@@ -217,7 +219,7 @@ try {
     if (!id || id.startsWith('--')) throw new Error('broker release: give a job id, e.g. `tracegate broker release j42 --force`');
     if (o.force !== true) { console.error(`tracegate broker release: this takes ${id} away from a holder that may still be working; pass --force to do it (see \`tracegate queue\`)`); process.exit(2); }
     const os = await import('node:os');
-    const by = { user: (() => { try { return os.userInfo().username; } catch { return process.env.USER ?? '?'; } })(), pid: process.pid, host: os.hostname().split('.')[0] };
+    const by = { user: (() => { try { return os.userInfo().username; } catch { return process.env.USER ?? '?'; } })(), pid: process.pid, host: (() => { try { return ctx().host; } catch { return resolveHost(process.env).host; } })() };
     const r = await (await import('./broker/client.mjs')).call({ op: 'force-release', id, force: true, by }, { autostart: false });
     console.log(`tracegate broker: released ${r.id ?? id} (holder pid ${r.holderPid ?? '?'}), asked by ${by.user}`);
   } else if (cmd === 'mcp') await (await import('./mcp.mjs')).mcp(o);

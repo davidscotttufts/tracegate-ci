@@ -64,7 +64,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node test/selftest.mjs && node test/broker.mjs && node test/adaptive.mjs && node test/red.mjs && node test/recheck.mjs && node test/deps.mjs && node test/conductor.mjs && node test/jobserver.mjs && node test/onboarding.mjs && node test/evidence.mjs && node test/train.mjs && node test/bus.mjs && node test/daemon.mjs && node test/silence.mjs && node test/attest.mjs && node test/jest.mjs && node test/role.mjs && node test/pr.mjs && node test/docs.mjs && node test/prune.mjs && node test/exports.mjs && node test/broker-service.mjs",
+    "test": "node test/selftest.mjs && node test/broker.mjs && node test/adaptive.mjs && node test/red.mjs && node test/recheck.mjs && node test/fullrun.mjs && node test/host.mjs && node test/deps.mjs && node test/conductor.mjs && node test/jobserver.mjs && node test/onboarding.mjs && node test/evidence.mjs && node test/train.mjs && node test/bus.mjs && node test/daemon.mjs && node test/silence.mjs && node test/attest.mjs && node test/jest.mjs && node test/role.mjs && node test/pr.mjs && node test/docs.mjs && node test/prune.mjs && node test/exports.mjs && node test/broker-service.mjs",
     "test:sabotage": "node test/sabotage.mjs",
     "test:e2e": "bash examples/e2e.sh",
     "test:e2e-jest": "SAMPLE=sample-repo-jest STRICT_SEAM=1 bash examples/e2e.sh",
@@ -72,6 +72,8 @@
     "test:adaptive": "node test/adaptive.mjs",
     "test:red": "node test/red.mjs",
     "test:recheck": "node test/recheck.mjs",
+    "test:fullrun": "node test/fullrun.mjs",
+    "test:host": "node test/host.mjs",
     "test:deps": "node test/deps.mjs",
     "test:conductor": "node test/conductor.mjs",
     "test:jobserver": "node test/jobserver.mjs",

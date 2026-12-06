@@ -8,7 +8,7 @@
 //   TRACEGATE_ROOT          the repository to work on (default: git toplevel of cwd)
 //   TRACEGATE_CONFIG        config file (default: <root>/tracegate.config.json)
 //   TRACEGATE_LEDGER        ledger directory (default: <git common dir>/tracegate)
-//   TRACEGATE_HOST          host name used in log file names (default: hostname)
+//   TRACEGATE_HOST          host name used in log file names (see resolveHost below)
 //   TRACEGATE_ROLES_STORE   the role store URL, over "roles.store" (src/role/)
 //   TRACEGATE               mode for every lane: off|shadow|enforce|auto (default auto)
 //   TRACEGATE_<LANE>        mode for one lane (upper-cased, non-alphanumerics → _)
@@ -120,6 +120,25 @@ export function patternSource(pat) {
 export const osHostname = () => process.env.TRACEGATE_TEST_HOSTNAME || os.hostname();
 /** A host name as used in file names: first label, [A-Za-z0-9_-] only. Pure. */
 export const hostNameOf = (h) => (String(h ?? '').split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_');
+/**
+ * The name this machine's per-host ledger files (`full-<host>.tsv`, `misses-<host>.tsv`,
+ * …) are written under, and where it came from. In order:
+ *   1. TRACEGATE_HOST, an explicit choice;
+ *   2. the first set variable among the config's `hostEnv` (a name or a list of
+ *      names), so an adopter can reuse a host name it already pins elsewhere, e.g.
+ *      `"hostEnv": "OPENWOP_RELEASE_BUS_HOST"`;
+ *   3. os.hostname() without its domain suffix.
+ * Every value goes through hostNameOf. The OS name alone is not stable: a network
+ * can rename a Mac ("MacBook-Pro-48" one day, "Mac" the next; MEASURED 2026-12-06),
+ * which splits one machine's history across two file names. Pure over its inputs.
+ */
+export function resolveHost(env = process.env, cfg = {}) {
+  if (env.TRACEGATE_HOST) return { host: hostNameOf(env.TRACEGATE_HOST), from: 'TRACEGATE_HOST' };
+  for (const k of [cfg?.hostEnv ?? []].flat()) {
+    if (typeof k === 'string' && k && env[k]) return { host: hostNameOf(env[k]), from: k };
+  }
+  return { host: hostNameOf(env.TRACEGATE_TEST_HOSTNAME || os.hostname()), from: 'os.hostname()' };
+}
 export const isTestFile = (p) => /\.(test|spec)\.tsx?$/.test(p);
 export const isTsFile = (p) => /\.tsx?$/.test(p);
 
@@ -181,7 +200,7 @@ export function ctx() {
     fullRunMaxHours: cfg.fullRunMaxHours ?? DEFAULTS.fullRunMaxHours,
     keepPerTest: cfg.keepPerTest ?? DEFAULTS.keepPerTest,
     ingestBudgetSeconds: num('TRACEGATE_INGEST_BUDGET_S', 'ingestBudgetSeconds'),
-    host: hostNameOf(process.env.TRACEGATE_HOST || osHostname()),
+    ...(() => { const h = resolveHost(process.env, cfg); return { host: h.host, hostFrom: h.from }; })(),
     sync: cfg.sync ?? null,
     bus: cfg.bus ?? null, // the release bus reads it (src/bus.mjs)
     roles: cfg.roles ?? null, // cross-machine roles read it (src/role/)
