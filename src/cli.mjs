@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TOOL_DIR, ctx, lane, resolveHost } from './config.mjs';
-import { effectiveMode, fullDone, ingest, modeDecision, printSavings, report, select, status, triage } from './predictor.mjs';
+import { effectiveMode, fullDone, fullRed, head, ingest, modeDecision, printSavings, report, select, status, triage } from './predictor.mjs';
 import { replay } from './replay.mjs';
 import { runLane } from './run.mjs';
 import { sync } from './sync.mjs';
@@ -182,7 +182,19 @@ try {
   else if (cmd === 'sync') sync(o);
   else if (cmd === 'bus') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = (await import('./bus.mjs')).bus(process.argv[3], { ...o, _id: id }); }
   else if (cmd === 'triage') triage(o);
-  else if (cmd === 'full-done') fullDone(o);
+  else if (cmd === 'full-done') {
+    // With --packet: a gate that ran the lane itself records a red full run only when
+    // its red packet shows every failure passed alone on a quiet machine (red.mjs).
+    if (o.packet && o.packet !== true) {
+      const { fullRunCounts, readPacket } = await import('./red.mjs');
+      const ln = lane(o.lane); const p = readPacket(o.packet); const H = head();
+      const v = p.lane !== ln.name ? { ok: false, why: `packet ${p.id} is for lane ${p.lane}`, files: [] }
+        : !(p.head === H || H.startsWith(p.head)) ? { ok: false, why: `packet ${p.id} is at ${String(p.head).slice(0, 12)}, HEAD is ${H.slice(0, 12)}`, files: [] }
+          : fullRunCounts(p);
+      if (v.ok) fullDone({ lane: ln.name, flaky: v.files });
+      else { fullRed({ lane: ln.name, failing: v.files, why: v.why }); process.exitCode = 1; }
+    } else fullDone(o);
+  }
   else if (cmd === 'prune') process.exitCode = (await import('./prune.mjs')).pruneCli(o);
   else if (cmd === 'replay') replay(o);
   else if (cmd === 'red') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; (await import('./red.mjs')).red(process.argv[3], { ...o, _id: id }); }

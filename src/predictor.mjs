@@ -29,7 +29,6 @@ import path from 'node:path';
 import { ctx, git, lane, lockfileOf, isTestFile, isTsFile, vitestTested, vitestVersion, FP_VERSION } from './config.mjs';
 import { depsBar, depsOnlyPackageJson, lockDiff, repoKey } from './deps.mjs';
 import { model } from './model.mjs';
-import { fullRunCounts, readPacket } from './red.mjs';
 import { ModuleMap } from './recorder.mjs';
 import { runnerOf } from './runners/index.mjs';
 import {
@@ -604,7 +603,7 @@ export function entryBar(laneName) {
 //
 // What counts as complete: a whole-lane run at exactly HEAD's tree in which every
 // file passed, OR in which every file that failed passed when re-run ALONE at the
-// same tree, on a machine shown to be quiet (class `unexplained-pass-alone`, red.mjs
+// same tree, on a machine shown to be quiet (class `unexplained-pass-alone`, the Red Reader's
 // fullRunCounts). Such a run still swept every reusable verdict: the files that
 // passed were checked, and the files that failed had their footprints dropped, so
 // they run in every later gate until they are green. Without that, one flaky file
@@ -652,23 +651,13 @@ export function modeDecision(laneName) {
 export function effectiveMode(laneName) { return modeDecision(laneName).mode; }
 /**
  * Record a COMPLETE whole-lane run. Call it only after one: green, or red only on
- * files that each passed alone on a quiet machine (`flaky`, which run.mjs checks).
- * With `packet` (`full-done --lane l --packet <id>`, for a gate that runs the lane
- * itself), the red packet must show that (red.mjs fullRunCounts); otherwise the run
- * is logged as a red full run, nothing counts, and the exit code is 1.
+ * files that each passed alone on a quiet machine (`flaky`; run.mjs checks that, and
+ * `full-done --packet` in cli.mjs checks a red packet the same way (the Red Reader's
+ * fullRunCounts). The predictor never reads the Red Reader itself.
  */
 export function fullDone(o) {
   const ln = lane(o.lane);
-  let flaky = [o.flaky ?? []].flat().filter(Boolean);
-  if (o.packet && o.packet !== true) {
-    const p = readPacket(o.packet);
-    const H = head();
-    const v = p.lane !== ln.name ? { ok: false, why: `packet ${p.id} is for lane ${p.lane}`, files: [] }
-      : !(p.head === H || H.startsWith(p.head)) ? { ok: false, why: `packet ${p.id} is at ${String(p.head).slice(0, 12)}, HEAD is ${H.slice(0, 12)}`, files: [] }
-        : fullRunCounts(p);
-    if (!v.ok) { fullRed({ lane: ln.name, failing: v.files, why: v.why }); process.exitCode = 1; return false; }
-    flaky = v.files;
-  }
+  const flaky = [o.flaky ?? []].flat().filter(Boolean);
   appendTsv('full-', FULL_HEADER, [new Date().toISOString(), ln.name, head().slice(0, 12), flaky.join(',')]);
   console.log(`tracegate (${ln.name}): full run recorded${flaky.length ? ` (red only on ${flaky.length} file(s) that passed alone on a quiet machine: ${flaky.join(', ')}; still red, still to fix)` : ''} — later runs may enforce for ${ctx().fullRunMaxHours}h.`);
   return true;
