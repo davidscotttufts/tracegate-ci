@@ -62,7 +62,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ctx, hostNameOf, osHostname } from '../config.mjs';
+import { ctx, resolveHost } from '../config.mjs';
 import { resolvePolicy } from './adapt.mjs';
 import { DEFAULT_CLASSES } from './core.mjs';
 import { parseCgroupCpu } from './sampler.mjs';
@@ -93,7 +93,7 @@ export function packageVersion() {
   try { return JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version ?? null; } catch { return null; }
 }
 
-const hostName = () => { try { return ctx().host; } catch { return hostNameOf(process.env.TRACEGATE_HOST || osHostname()); } };
+const hostName = () => { try { return ctx().host; } catch { return resolveHost(process.env).host; } };
 
 export const SCOPES = Object.freeze(['machine', 'ledger']);
 
@@ -141,17 +141,20 @@ const NAME_RE = /^[A-Za-z0-9_-]{1,128}$/;
 export function pinnedHostName(base) {
   const now = hostName();
   // An explicit TRACEGATE_HOST is a choice, not a guess: it wins over the pin.
+  // A config `hostEnv` name does NOT: a process started without that variable (a
+  // launchd job, say) would name the broker differently and start a second one.
   if (process.env.TRACEGATE_HOST) return now;
+  const osName = resolveHost({ TRACEGATE_TEST_HOSTNAME: process.env.TRACEGATE_TEST_HOSTNAME }).host;
   const id = machineId();
-  if (!id) return now;
+  if (!id) return osName;
   const pin = path.join(base, '.machines', machineKeyOf(id));
   try { const v = fs.readFileSync(pin, 'utf8').trim(); if (NAME_RE.test(v)) return v; } catch { /* not pinned yet */ }
   try {
     fs.mkdirSync(path.dirname(pin), { recursive: true });
-    fs.writeFileSync(pin, now + '\n', { flag: 'wx' }); // first writer wins
+    fs.writeFileSync(pin, osName + '\n', { flag: 'wx' }); // first writer wins
   } catch { /* a racing writer pinned it, or the base is read-only */ }
   try { const v = fs.readFileSync(pin, 'utf8').trim(); if (NAME_RE.test(v)) return v; } catch { /* fall through */ }
-  return now;
+  return osName;
 }
 
 const scopeBase = () => (brokerScope() === 'ledger' ? path.join(ctx().ledger, 'broker') : path.join(os.homedir(), '.tracegate', 'broker'));

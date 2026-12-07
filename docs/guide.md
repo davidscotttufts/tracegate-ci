@@ -35,7 +35,9 @@ npx tracegate run --lane api -- --maxWorkers=2    # arguments after -- go to the
 5. Re-runs each failing file alone (each miss always, others within `red.recheck`), and
    triages a miss `flake` if it passes alone.
 6. Ingests the new footprints, unless HEAD moved during the run.
-7. Records a full run if the whole lane ran green.
+7. Records a full run if the whole lane ran green, or red only on files that each passed
+   alone on a quiet machine (see [Full runs](#full-runs)). Any other red whole-lane run is
+   logged as red.
 
 The exit code is the runner's. If selection fails, the whole lane runs and nothing is
 recorded.
@@ -123,7 +125,8 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 | `audit` | `0.05` | Share of reusable verdicts re-run anyway, at random. |
 | `missSuspendDays` | `14` | How long a miss suspends enforcement. |
 | `maxAgeHours` | `72` | Footprints older than this are never reused. |
-| `fullRunMaxHours` | `24` | A lane whose last full green run is older runs whole. `0` turns this off. |
+| `fullRunMaxHours` | `24` | A lane whose last complete [full run](#full-runs) is older runs whole. `0` turns this off. |
+| `hostEnv` | — | An environment variable (or a list) to take this machine's [host name](#host-names) from, after `TRACEGATE_HOST`. |
 | `keepPerTest` | `6` | Footprints kept per test file. |
 | `ingestBudgetSeconds` | `300` | Ingest stops after this long. |
 | `ledger` | `<git common dir>/tracegate` | Where the ledger lives. |
@@ -137,8 +140,57 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 
 Environment overrides: `TRACEGATE_LEDGER`, `TRACEGATE_MAX_AGE_HOURS`,
 `TRACEGATE_INGEST_BUDGET_S`, `TRACEGATE_CONFIG` (another config file), `TRACEGATE_ROOT`
-(the repository to work on), `TRACEGATE_HOST` (the host name in log file names),
+(the repository to work on), `TRACEGATE_HOST` (the [host name](#host-names) in log file names),
 `TRACEGATE_PRUNE=off` (no automatic pruning).
+
+### Full runs
+
+A lane in `auto` runs whole (`shadow`) when its last complete full run is more than
+`fullRunMaxHours` old, so the miss sweep over every reusable verdict happens at least that
+often. A whole-lane run at exactly HEAD's tree counts as complete when:
+
+- every file passed; or
+- every file that failed was re-run alone at the same tree by the run's own re-check, and
+  **passed**, on a machine shown to be quiet: every failing file's class is
+  `unexplained-pass-alone` (see [Solo re-checks](#solo-re-checks-and-the-bisect-verdict)).
+
+Such a red run still swept every reusable verdict: the files that passed were checked, and
+the files that failed lose their footprints, so they run in every later gate until they
+pass. The run stays red, nothing is triaged a flake, and `full-<host>.tsv` lists the files
+in its `flaky` column. Without this rule one flaky file that failed every full run kept the
+lane out of `enforce` for good (measured in one adopter: 67 hours with no full run counted,
+each gate about 2 hours instead of 9–25 minutes).
+
+A red run never counts when any failing file is `real` (fails alone too) or `unchecked` (the
+re-check cap, budget or a timeout), when the machine was contended (`load`), when no
+failing file was recorded (a crash), when the silence guard made it red, or when a file
+reported no result. Each of those is logged in `fullred-<host>.tsv`. After two in a row,
+`tracegate status` and the gate's "running the FULL lane" line say so:
+`N consecutive full runs red since <date>; enforce held off; failing: <files>`.
+
+A gate that runs the lane itself, rather than through `tracegate run`, records a red full
+run with `tracegate full-done --lane <l> --packet <id>`, passing the run's red packet. It
+applies the same rule; a packet that fails it is logged red, and the command exits 1.
+
+### Host names
+
+The per-host logs (`full-<host>.tsv`, `misses-<host>.tsv`, `shadow-<host>.tsv`, …) are
+named by this machine's host name, taken from, in order:
+
+1. `TRACEGATE_HOST`;
+2. the first set variable that the config's `hostEnv` names, for a host name the adopter
+   already pins elsewhere (for example `"hostEnv": "OPENWOP_RELEASE_BUS_HOST"`);
+3. `os.hostname()` without its domain suffix.
+
+The OS name alone is not stable: macOS renames a machine on a network name clash
+("MacBook-Pro-48" one day, "Mac" the next), which splits one machine's history across two
+names. `tracegate status` prints the name and its source, and warns
+`ledger has history under other host names: …` when the current name has no history but
+another has, or when another name is this machine's own: one it wrote under before
+(`machines/` in the ledger), or any other name when the config sets no `sync`. The broker
+keeps its own pinned name ([below](#one-broker-for-the-machine)); only `TRACEGATE_HOST`
+overrides that, because a process started without a `hostEnv` variable would otherwise
+start a second broker.
 
 ### The entry bar
 
@@ -271,7 +323,7 @@ npx tracegate report-card [--json] [--redact] [--out file]
 npx tracegate mode --lane api              # off | shadow | enforce
 npx tracegate triage --lane api --file <test> --verdict flake|hole [--head <sha12>]
 npx tracegate replay --lane api --head <commit> --at <time> [--drop <regex>]
-npx tracegate full-done --lane api
+npx tracegate full-done --lane api [--packet <red packet id>]
 npx tracegate sync --remote user@host:/abs/path/.git/tracegate
 npx tracegate prune [--dry-run] [--json]  # bound the cache; never the logs
 ```

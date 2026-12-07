@@ -12,7 +12,9 @@
 //               is re-run alone at the base too, within what is left of the budget
 //               (recheckAtBase below), so the verdict can see a red base
 //   6. ingest   footprints of green files, only if HEAD did not move during the run
-//   7. full     a green whole-lane run is recorded as a complete full run
+//   7. full     a whole-lane run is recorded as a complete full run when it is green,
+//               or red only on files that each passed alone on a quiet machine
+//               (red.mjs fullRunCounts); any other red one is logged in fullred-
 // After report, the silence guard (silence.mjs) checks the change for skipped,
 // focused or deleted tests; under silence.mode `enforce` an unallowed one makes
 // the run red. Beside those: the Conductor's fail-first order is written (and handed to
@@ -26,10 +28,10 @@ import path from 'node:path';
 import { rank, recentFailures, scoreOrder } from './conductor.mjs';
 import { ctx, git, lane, lockfileOf } from './config.mjs';
 import { lockDiff, writeDepsPacket } from './deps.mjs';
-import { effectiveMode, fullDone, head, ingest, loadResults, report, savings, savingsLine, select, triage } from './predictor.mjs';
+import { effectiveMode, fullDone, fullRed, head, ingest, loadResults, report, savings, savingsLine, select, triage } from './predictor.mjs';
 import { autoPrune } from './prune.mjs';
 import { snapshotSync } from './broker/sampler.mjs';
-import { failuresOf, recheckAlone, verdict, writePacket } from './red.mjs';
+import { failuresOf, fullRunCounts, recheckAlone, verdict, writePacket } from './red.mjs';
 import { runnerOf } from './runners/index.mjs';
 import * as vitestAdapter from './runners/vitest.mjs';
 import { TIMED_OUT } from './runners/vitest.mjs';
@@ -218,9 +220,10 @@ export function runLane(o, userArgs) {
   // Red Reader (Phase 1): a red run leaves a packet for an agent to read. It
   // only records; the one thing an opinion can do is escalate a MISS (Phase 1b).
   // TRACEGATE_RED=off skips it.
+  let packet = null;
   if (rc !== 0 && process.env.TRACEGATE_RED !== 'off') {
     try {
-      const p = writePacket({ lane: ln.name, run, base: o.base, rechecks, solo, baseRun, machine, silenced: silenced?.findings?.length ? silenced.findings : null });
+      const p = packet = writePacket({ lane: ln.name, run, base: o.base, rechecks, solo, baseRun, machine, silenced: silenced?.findings?.length ? silenced.findings : null });
       console.log(`tracegate (${ln.name}): red packet ${p.id} — an agent can read it with \`tracegate red show ${p.id}\` or the MCP tool read_red.`);
       const v = verdict(p, []);
       console.log(`tracegate (${ln.name}): ${Object.entries(v.classes).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ') || 'no failing file'}${p.contention.contended ? ` (contended: ${p.contention.why.join('; ')})` : ''}${v.baseRed.length ? `; ${v.baseRed.length} also red at the train's base` : ''}. Bisect verdict: \`tracegate red verdict ${p.id}\`.`);
@@ -233,12 +236,27 @@ export function runLane(o, userArgs) {
   // Only a run of exactly HEAD's tree is evidence about HEAD: clean when it
   // started and when it ended (ingest's own check), and HEAD unmoved.
   const exact = !dirtyAtStart && !ing?.refused && head() === headAtStart;
-  // A complete full run: the whole lane ran (shadow) and every listed file passed.
-  if (rc === 0 && mode === 'shadow' && sel.files > 0) {
+  // A complete full run: the whole lane ran (shadow), every listed file reported,
+  // and every one passed, or each one that failed passed alone on a quiet machine
+  // (its footprints were dropped above, so it runs in every later gate). Any other
+  // red whole-lane run is logged as red, so a lane stuck in full runs says why.
+  if (mode === 'shadow' && sel.files > 0) {
     const pred = JSON.parse(fs.readFileSync(path.join(run, 'predict.json'), 'utf8'));
-    const all = Object.keys(pred.decisions).every((f) => results.get(f)?.status === 'passed');
-    if (all && exact) fullDone({ lane: ln.name });
-    else if (all) console.log(`tracegate (${ln.name}): not recorded as a full run — the tree was not exactly HEAD's (uncommitted changes, or HEAD moved).`);
+    const listed = Object.keys(pred.decisions);
+    const failed = listed.filter((f) => results.get(f)?.status === 'failed');
+    const all = listed.every((f) => results.get(f)?.status === 'passed');
+    const reported = listed.every((f) => ['passed', 'failed'].includes(results.get(f)?.status));
+    if (rc === 0 && all && exact) fullDone({ lane: ln.name });
+    else if (rc === 0 && all) console.log(`tracegate (${ln.name}): not recorded as a full run — the tree was not exactly HEAD's (uncommitted changes, or HEAD moved).`);
+    else if (rc !== 0 && exact) {
+      const v = silenced?.red ? { ok: false, why: 'the silence guard made it red', files: failed }
+        : !reported ? { ok: false, why: `${listed.filter((f) => !['passed', 'failed'].includes(results.get(f)?.status)).length} file(s) reported no result`, files: failed }
+          : !packet ? { ok: false, why: 'no red packet (TRACEGATE_RED=off or it could not be written), so no file was shown to pass alone', files: failed }
+            : fullRunCounts(packet);
+      const same = v.ok && v.files.length === failed.length && v.files.every((f) => failed.includes(f));
+      if (same) fullDone({ lane: ln.name, flaky: v.files });
+      else fullRed({ lane: ln.name, failing: failed, why: v.ok ? 'the red packet and the results name different failing files' : v.why });
+    }
   }
   // Day-one value: what reuse would have saved so far, while still in shadow.
   if (mode === 'shadow') { try { console.log(savingsLine(savings({ lane: ln.name })[0])); } catch { /* evidence only */ } }

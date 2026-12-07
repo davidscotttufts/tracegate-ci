@@ -32,8 +32,8 @@ import { model } from './model.mjs';
 import { ModuleMap } from './recorder.mjs';
 import { runnerOf } from './runners/index.mjs';
 import {
-  appendTsv, dropFps, getBlob, ledgerDir, putBlob, readFps, readTsv, verifiedOf, writeFp,
-  DEPS_HEADER, FULL_HEADER, MISSES_HEADER, REASONS_HEADER, SEAM_HEADER, SHADOW_HEADER, TRIAGE_HEADER,
+  appendTsv, dropFps, getBlob, ledgerDir, otherHostNames, putBlob, readFps, readTsv, verifiedOf, writeFp,
+  DEPS_HEADER, FULL_HEADER, FULLRED_HEADER, MISSES_HEADER, REASONS_HEADER, SEAM_HEADER, SHADOW_HEADER, TRIAGE_HEADER,
 } from './ledger.mjs';
 
 // ── replay state ─────────────────────────────────────────────────────────────
@@ -600,9 +600,38 @@ export function entryBar(laneName) {
 // that lives outside the gate (a nightly job, say) can silently never complete
 // on a busy machine, so the backstop lives in the run itself: a lane whose last
 // COMPLETE full run (`full-<host>.tsv`) is older than fullRunMaxHours runs whole.
+//
+// What counts as complete: a whole-lane run at exactly HEAD's tree in which every
+// file passed, OR in which every file that failed passed when re-run ALONE at the
+// same tree, on a machine shown to be quiet (class `unexplained-pass-alone`, the Red Reader's
+// fullRunCounts). Such a run still swept every reusable verdict: the files that
+// passed were checked, and the files that failed had their footprints dropped, so
+// they run in every later gate until they are green. Without that, one flaky file
+// that fails every full run deadlocks the lane in full runs (MEASURED in an adopter,
+// 2026-12-06: 67 h with no full run counted, every gate ~2 h instead of 9–25 min).
+// A red run that does not count is logged in `fullred-<host>.tsv`, so the deadlock
+// is visible (fullRedStreak).
 export function lastFullHours(laneName) {
   const at = readTsv('full-').filter((r) => r.lane === laneName).map((r) => Date.parse(r.at)).filter(Number.isFinite);
   return at.length ? (Date.now() - Math.max(...at)) / 3_600_000 : Infinity;
+}
+/**
+ * The red whole-lane runs since the lane's last complete full run: { n, since,
+ * failing } (failing: every file that failed in any of them, sorted). n is 0 when
+ * the newest whole-lane run counted.
+ */
+export function fullRedStreak(laneName) {
+  const t = (r) => Date.parse(r.at);
+  const lastFull = Math.max(-Infinity, ...readTsv('full-').filter((r) => r.lane === laneName).map(t).filter(Number.isFinite));
+  const reds = readTsv('fullred-').filter((r) => r.lane === laneName && t(r) > lastFull).sort((a, b) => t(a) - t(b));
+  const failing = [...new Set(reds.flatMap((r) => String(r.failing ?? '').split(',').filter(Boolean)))].sort();
+  return { n: reds.length, since: reds[0]?.at ?? null, failing };
+}
+/** The deadlock line, or '' under 2 consecutive red full runs. Pure. */
+export function streakLine(s, max = 5) {
+  if (!s || s.n < 2) return '';
+  const files = s.failing.length ? `${s.failing.slice(0, max).join(', ')}${s.failing.length > max ? ` (+${s.failing.length - max} more)` : ''}` : 'no test file recorded';
+  return `${s.n} consecutive full runs red since ${s.since}; enforce held off; failing: ${files}`;
 }
 const modeEnv = (laneName) => process.env[`TRACEGATE_${laneName.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`] || process.env.TRACEGATE || 'auto';
 export function modeDecision(laneName) {
@@ -614,16 +643,33 @@ export function modeDecision(laneName) {
   if (!maxH) return { mode: 'enforce', why: 'entry bar met' };
   const h = lastFullHours(ln.name);
   if (h >= maxH) {
-    return { mode: 'shadow', full: true, why: `last complete full run ${Number.isFinite(h) ? `${Math.round(h)}h ago` : 'never recorded'} (≥ ${maxH}h) — this run executes the whole lane so the miss sweep happens` };
+    const streak = streakLine(fullRedStreak(ln.name));
+    return { mode: 'shadow', full: true, why: `last complete full run ${Number.isFinite(h) ? `${Math.round(h)}h ago` : 'never recorded'} (≥ ${maxH}h)${streak ? `: ${streak}` : ''} — this run executes the whole lane so the miss sweep happens` };
   }
   return { mode: 'enforce', why: `entry bar met; last complete full run ${Math.round(h)}h ago` };
 }
 export function effectiveMode(laneName) { return modeDecision(laneName).mode; }
-/** Record a COMPLETE, green, whole-lane run. Call it only after one. */
+/**
+ * Record a COMPLETE whole-lane run. Call it only after one: green, or red only on
+ * files that each passed alone on a quiet machine (`flaky`; run.mjs checks that, and
+ * `full-done --packet` in cli.mjs checks a red packet the same way (the Red Reader's
+ * fullRunCounts). The predictor never reads the Red Reader itself.
+ */
 export function fullDone(o) {
   const ln = lane(o.lane);
-  appendTsv('full-', FULL_HEADER, [new Date().toISOString(), ln.name, head().slice(0, 12)]);
-  console.log(`tracegate (${ln.name}): full run recorded — later runs may enforce for ${ctx().fullRunMaxHours}h.`);
+  const flaky = [o.flaky ?? []].flat().filter(Boolean);
+  appendTsv('full-', FULL_HEADER, [new Date().toISOString(), ln.name, head().slice(0, 12), flaky.join(',')]);
+  console.log(`tracegate (${ln.name}): full run recorded${flaky.length ? ` (red only on ${flaky.length} file(s) that passed alone on a quiet machine: ${flaky.join(', ')}; still red, still to fix)` : ''} — later runs may enforce for ${ctx().fullRunMaxHours}h.`);
+  return true;
+}
+/** Log a whole-lane run that was red and did NOT count as a full run. */
+export function fullRed(o) {
+  const ln = lane(o.lane);
+  const failing = [o.failing ?? []].flat().filter(Boolean);
+  appendTsv('fullred-', FULLRED_HEADER, [new Date().toISOString(), ln.name, head().slice(0, 12), failing.join(','), o.why ?? '']);
+  console.log(`tracegate (${ln.name}): not recorded as a full run — ${o.why || 'it was red'}.`);
+  const line = streakLine(fullRedStreak(ln.name));
+  if (line) console.log(`\x1b[33mtracegate (${ln.name}): ${line}.\x1b[0m`);
 }
 
 // ── select: the files this run must execute ──────────────────────────────────
@@ -832,7 +878,9 @@ export function triage(o) {
 export function status() {
   const c = ctx();
   const count = (d) => { try { return fs.readdirSync(path.join(ledgerDir(), d), { recursive: true }).filter((f) => String(f).endsWith('.json.gz')).length; } catch { return 0; } };
-  console.log(`root: ${c.root}\nconfig: ${c.configFound ? c.configPath : '(none — one lane "default" at the root, src/)'}\nledger: ${ledgerDir()}\nfootprints: ${count('fp')}  blobs: ${count('blobs')}`);
+  const others = otherHostNames();
+  if (others.length) console.log(`\x1b[33mledger has history under other host names: ${others.join(', ')} (this machine writes as ${c.host}, from ${c.hostFrom}). If they are this machine, renamed, set TRACEGATE_HOST or the config's "hostEnv" so it writes under one name.\x1b[0m`);
+  console.log(`root: ${c.root}\nconfig: ${c.configFound ? c.configPath : '(none — one lane "default" at the root, src/)'}\nledger: ${ledgerDir()} (host ${c.host}, from ${c.hostFrom})\nfootprints: ${count('fp')}  blobs: ${count('blobs')}`);
   for (const ln of Object.keys(c.lanes)) {
     const b = entryBar(ln);
     const d = modeDecision(ln);
@@ -841,6 +889,8 @@ export function status() {
       ? `\x1b[33mseam: DEGRADED (${sm.unmappedPct}% unmapped at ${sm.head.slice(0, 9)}${sm.vitest ? `, vitest ${sm.vitest}` : ''}; safe but coarse, \`tracegate doctor\`)\x1b[0m`
       : `seam: ok (${sm.unmappedPct}% unmapped)`;
     const runs = `${b.observations}${b.bar.observations !== undefined ? `/${b.bar.observations}` : ''} observations`;
+    const streak = streakLine(fullRedStreak(ln));
+    if (streak && !d.why.includes(streak)) console.log(`\x1b[33m${ln}: ${streak}\x1b[0m`);
     console.log(`${ln}: mode ${d.mode} (${d.why}) · entry bar ${b.ok ? `MET${b.grandfathered ? ' (on the run-count bar it entered on)' : ''}` : 'not met'} (${b.verified}/${b.bar.verified} verified predictions on ${b.verifiedRuns}/${b.bar.verifiedRuns} trees, ${runs}${b.degradedExcluded ? `, ${b.degradedExcluded} degraded not counted` : ''}, ${b.spanDays}/${b.bar.days} days, misses: ${b.missesTotal}${b.recentMiss ? ', a recent one' : ''}; audit ${Math.round(b.auditRate * 100)}% once enforcing) · ${seam}`);
   }
   const rows = readTsv('shadow-').slice(-8);

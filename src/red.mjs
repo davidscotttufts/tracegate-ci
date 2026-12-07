@@ -324,6 +324,31 @@ const failingSet = (p) => [...(p.failed ?? []).map((f) => f.file), ...(p.moreFai
 const classesOf = (p) => [...(p.failed ?? []).map((f) => f.class ?? 'unchecked'), ...(p.moreFailed ?? []).map((f) => p.moreClasses?.[f] ?? 'unchecked')];
 
 /**
+ * May a RED whole-lane run still count as a complete full run (predictor.mjs
+ * fullDone)? Only when every failing file was re-run alone at the same tree and
+ * PASSED, on a machine shown to be quiet: every class is `unexplained-pass-alone`.
+ * A `real` file (fails alone too), an `unchecked` one (cap, budget or timeout), a
+ * contended machine (`load`: the run itself is not trusted evidence), a red with no
+ * failing file recorded (a crash) and a change the silence guard flagged never
+ * count. Counting does not call anything a flake and does not turn the run green:
+ * it says only that the miss sweep over every reusable verdict happened. The files
+ * that failed lose their footprints, so they run in every later gate until green.
+ * Pure. Returns { ok, why, files }.
+ */
+export function fullRunCounts(packet) {
+  const files = failingSet(packet);
+  const classes = classesOf(packet);
+  const no = (why) => ({ ok: false, why, files });
+  if (!files.length) return no('red with no failing test file recorded (a crash, or a gate with no report), so nothing shows the rest of the lane ran');
+  if (packet.silenced?.length) return no('the silence guard flagged skipped, focused or deleted tests in this change');
+  if (packet.contention?.contended) return no(`the machine was contended (${(packet.contention.why ?? []).join('; ')}), so this run is not evidence`);
+  const byFile = [...(packet.failed ?? []).map((f) => [f.file, f.class ?? 'unchecked']), ...(packet.moreFailed ?? []).map((f) => [f, packet.moreClasses?.[f] ?? 'unchecked'])];
+  const bad = byFile.filter(([, k]) => k !== 'unexplained-pass-alone');
+  if (bad.length || classes.length !== files.length) return no(`${bad.length} failing file(s) did not pass alone on a quiet machine: ${bad.slice(0, 5).map(([f, k]) => `${f} (${k})`).join(', ')}`);
+  return { ok: true, why: `every failing file (${files.length}) passed alone at the same tree on a quiet machine`, files };
+}
+
+/**
  * Should a train bisect this red? Pure over the packet and the other packets of
  * its train. Returns { id, red: true, verdict, reason, escalate, classes, siblings,
  * baseRed }. `baseRed` lists the failing files that are red on the train's base too
