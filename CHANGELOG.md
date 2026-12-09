@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.0 (2026-12-08)
+
 Behaviour changes (read before upgrading):
 - **A verdict is reused only on the platform it was proven on.** Footprints record
   `process.platform` and `process.arch` (the Node version was already a key), and the
