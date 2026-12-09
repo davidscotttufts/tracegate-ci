@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Docs:
+- Guide: "When a lane reuses little" (a shared composition root, and the early audit
+  rate as a floor), and what memory does to the width on a small machine.
+- Recipe: a first lane that runs the likeliest reds before a long gate.
+- `tracegate-gate` skill: quote the `why N file(s) must run` line when a run is slow.
+
 ## 0.13.0 (2026-12-08)
 
 Behaviour changes (read before upgrading):

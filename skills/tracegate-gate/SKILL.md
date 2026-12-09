@@ -26,6 +26,10 @@ test runs on this machine so they do not starve each other.
 - `npx tracegate status` shows each lane's mode:
   - `shadow`: everything runs and Tracegate only logs what it could have skipped;
   - `enforce`: it skips proven-unaffected files and re-runs a random audit share of them.
+- Each run prints `why N file(s) must run` with its top reasons. When a run is slow,
+  quote that line in your report. If one reason covers most of the lane, the change
+  touched something most tests load. That is a correct decision, not a fault to work
+  around.
 - A **MISS** is a file Tracegate predicted safe to skip that then failed. Report it. Don't
   dismiss it.
 - A red run leaves a packet: `npx tracegate red list` and `red show <id>`, or the
