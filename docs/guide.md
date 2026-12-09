@@ -255,6 +255,33 @@ An edit to that file then re-runs only the tests that read a key whose value cha
 Report only the reads your helpers make for the test. A test that reads the whole file
 with `fs` can't be told apart.
 
+### When a lane reuses little
+
+Every `select` and `run` prints why files must run, top reasons first, and appends the
+same counts to `reasons-<host>.tsv` in the ledger. Read that line before deciding that
+reuse doesn't work for a lane. Two causes were measured on one large backend lane (about
+3,650 test files, December 2026):
+
+- **Many tests load one composition root.** A test that boots the whole application
+  loads every module the application imports. A changed value import or top-level
+  statement in any of them is then a change to something each of those tests loaded, so
+  all of them run.
+  - About 2,000 of that lane's tests boot the app. Trains that touched a feature module
+    reused about 3% of the lane. One train with a narrow change needed 70 files.
+  - An edit inside a function body stays narrow: only the tests that executed it run.
+  - `tracegate replay --drop <regex>` re-decides a past run without the causes you name.
+    Use it to measure what a cause costs before you restructure tests around it.
+  - What narrows it is fewer tests loading everything: a boot helper that takes the
+    features a test needs, or registration read from data instead of static imports.
+- **The early audit rate is a floor.** With `entryBar.earlyAudit: 0.2`, a fifth of the
+  reusable files run on every enforce run until the default `days` have passed. On that
+  lane it was about 750 audited files beside 70 needed ones, and the audits were most of
+  a 25-minute run. After `days` the rate is `audit` (0.05).
+
+Neither is a wrong decision by the predictor. On a machine with little memory, a low
+reuse share means most runs are close to a full run; see the
+[first-lane recipe](recipes/first-lane.md) for getting a red early there.
+
 ## The ledger and its commands
 
 The ledger is `$(git rev-parse --git-common-dir)/tracegate/`, shared by every worktree.
@@ -487,6 +514,12 @@ tracegate machine          # hardware, the latest reading, and the current budge
 { "broker": { "capacity": "75%", "adaptive": { "mode": "on", "upHoldS": 30, "starvationS": 300 },
               "hosts": { "ci-runner-1": { "capacity": 32 } } } }
 ```
+
+**Memory decides the width on a small machine.** An 8 GB laptop whose test workers peak
+near 1.2 GB each ran a lane at 2 workers of the 7 its cores allow, and the full lane took
+97 to 108 minutes. A browser and idle agent sessions held about 2.8 GB there, which is
+more than a third worker needs. `tracegate machine` shows the memory budget; close what
+holds memory before a long gate, because selection can't shorten a run that must be full.
 
 The design and the per-platform signals are in [design/broker.md](design/broker.md).
 

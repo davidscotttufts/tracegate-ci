@@ -8,3 +8,4 @@ Tracegate decides which tests a change needs, queues the machine's test runs, an
 | [Edit-level guards](edit-guards.md) (protect-tests, TDD Guard, Probity) | Stops an agent from *editing* tests in bad ways | A check on the *verdict*: a skipped, focused or deleted test cannot pass as green |
 | [Parallel agents in worktrees](worktrees.md) (Conductor, claude-squad, container-use) | Isolates agent sessions | One queue and one ledger shared by every worktree |
 | [A `bin/ci` for TypeScript](bin-ci.md) | Rails 8.1's local CI script, as a pattern | The same one-command local CI, with evidence behind each skip |
+| [A first lane](first-lane.md) | Your gate script, unchanged | A short run of the likeliest reds before it, so a red costs minutes instead of the whole gate |
