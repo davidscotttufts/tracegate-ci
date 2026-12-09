@@ -209,21 +209,66 @@ ${Object.keys(env).length ? `  <key>EnvironmentVariables</key>\n  <dict>${Object
 `;
     return { name, files: [{ path: plist, text }], load: [['launchctl', 'load', '-w', plist]], unload: [['launchctl', 'unload', '-w', plist]] };
   }
+  if (platform === 'linux' && (o.init ?? 'systemd') === 'cron') {
+    // No systemd --user manager (a container, or WSL2 with systemd off and cron started
+    // by hand): one crontab line, marked with the unit name so reinstall and uninstall
+    // find it. cron reads an unescaped % as a newline.
+    const sq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+    const when = every < 60 ? `*/${every} * * * *` : `0 */${Math.max(1, Math.round(every / 60))} * * *`;
+    const envs = Object.entries(env).map(([k, v]) => `${k}=${sq(v)}`).join(' ');
+    const line = `${when} cd ${sq(ctx().root)} && ${envs ? `${envs} ` : ''}nice -n 10 ${args.map(sq).join(' ')} >> ${sq(logFile)} 2>&1 # ${name}`.replace(/%/g, '\\%');
+    return { name, files: [], cron: { line, marker: `# ${name}` }, load: [], unload: [] };
+  }
   if (platform === 'linux') {
     const dir = path.join(home, '.config', 'systemd', 'user');
-    const q = (s) => `"${String(s).replace(/(["\\$`])/g, '\\$1')}"`;
+    // systemd unit quoting: \ and " escaped inside "…"; % is a specifier and $ a variable
+    // in ExecStart, so both are doubled (a backslash does not escape either).
+    const pct = (v) => String(v).replace(/%/g, '%%');
+    const q = unitQuote;
     return {
       name,
       files: [
-        { path: path.join(dir, `${name}.service`), text: `[Unit]\nDescription=Tracegate daemon tick for ${ctx().root}\n\n[Service]\nType=oneshot\nWorkingDirectory=${ctx().root}\n${Object.entries(env).map(([k, v]) => `Environment=${q(`${k}=${v}`)}\n`).join('')}ExecStart=${args.map(q).join(' ')}\nNice=10\nIOSchedulingClass=idle\nStandardOutput=append:${logFile}\nStandardError=append:${logFile}\n` },
+        { path: path.join(dir, `${name}.service`), text: `[Unit]\nDescription=Tracegate daemon tick for ${pct(ctx().root)}\n\n[Service]\nType=oneshot\nWorkingDirectory=${pct(ctx().root)}\n${Object.entries(env).map(([k, v]) => `Environment=${q(`${k}=${v}`, false)}\n`).join('')}ExecStart=${args.map((a) => q(a)).join(' ')}\nNice=10\nIOSchedulingClass=idle\nStandardOutput=append:${pct(logFile)}\nStandardError=append:${pct(logFile)}\n` },
         { path: path.join(dir, `${name}.timer`), text: `[Unit]\nDescription=Tracegate daemon tick every ${every} min\n\n[Timer]\nOnBootSec=5min\nOnUnitActiveSec=${every}min\n\n[Install]\nWantedBy=timers.target\n` },
       ],
-      load: [['systemctl', '--user', 'daemon-reload'], ['systemctl', '--user', 'enable', '--now', `${name}.timer`]],
-      unload: [['systemctl', '--user', 'disable', '--now', `${name}.timer`]],
+      load: [[systemctlBin(), '--user', 'daemon-reload'], [systemctlBin(), '--user', 'enable', '--now', `${name}.timer`]],
+      unload: [[systemctlBin(), '--user', 'disable', '--now', `${name}.timer`]],
     };
   }
   throw new Error(`daemon install: unsupported platform ${platform} (run \`tracegate daemon tick\` from your own scheduler)`);
 }
+
+/** Which Linux scheduler can run the tick here: { init: 'systemd' | 'cron' } or { none }.
+ *  TRACEGATE_TEST_PID1 / TRACEGATE_TEST_USER_MANAGER (0|1) stand in for the machine. */
+export function linuxInit(o = {}) {
+  const pid1 = o.pid1 ?? process.env.TRACEGATE_TEST_PID1 ?? (() => { try { return fs.readFileSync('/proc/1/comm', 'utf8').trim(); } catch { return 'unknown'; } })();
+  if (pid1 !== 'systemd') return { none: `systemd is not PID 1 here (PID 1 is '${pid1}')` };
+  const um = process.env.TRACEGATE_TEST_USER_MANAGER;
+  const userManager = um !== undefined ? um === '1' : spawnSync(systemctlBin(), ['--user', 'show-environment'], { stdio: 'ignore' }).status === 0;
+  if (userManager) return { init: 'systemd' };
+  return spawnSync(crontabBin(), ['-l'], { stdio: 'ignore' }).error ? { none: 'systemd is PID 1 but this user has no systemd --user manager, and there is no crontab' } : { init: 'cron' };
+}
+const crontabBin = () => process.env.TRACEGATE_CRONTAB || 'crontab';
+const systemctlBin = () => process.env.TRACEGATE_SYSTEMCTL || 'systemctl';
+/** A value in a systemd unit: "…" with \\ and " escaped; % (a specifier) doubled, and $
+ *  doubled too where systemd expands variables (ExecStart; dollar = false for Environment). */
+export function unitQuote(v, dollar = true) {
+  const s = String(v).replace(/(["\\])/g, '\\$1').replace(/%/g, '%%');
+  return `"${dollar ? s.replace(/\$/g, '$$$$') : s}"`;
+}
+const NO_INIT_HINT = (why) => `tracegate daemon: ${why}, so nothing would run the tick. Nothing was installed.
+  On WSL2, turn systemd on: add to /etc/wsl.conf
+      [boot]
+      systemd=true
+  then run \`wsl.exe --shutdown\` from Windows, reopen the shell and install again.
+  If cron runs here instead: tracegate daemon install --init cron`;
+/** The crontab text with exactly one line for this unit, every other line kept. */
+export function mergeCrontab(text, cron) {
+  const kept = String(text ?? '').split('\n').filter((l) => l && !l.endsWith(cron.marker));
+  return [...kept, ...(cron.line ? [cron.line] : [])].join('\n') + '\n';
+}
+function readCrontab() { const r = spawnSync(crontabBin(), ['-l'], { encoding: 'utf8' }); return r.status === 0 ? r.stdout : ''; }
+function writeCrontab(text) { return spawnSync(crontabBin(), ['-'], { input: text, encoding: 'utf8' }).status === 0; }
 
 export function daemon(sub, o = {}) {
   if (sub === 'tick') {
@@ -235,7 +280,9 @@ export function daemon(sub, o = {}) {
   if (sub === 'status' || sub === undefined) {
     const p = plan({ ...o, anyTime: false });
     let u = null; try { u = unitFiles(o); } catch { /* unsupported platform */ }
-    const installed = u ? u.files.every((f) => fs.existsSync(f.path)) : false;
+    const marker = u ? `# ${u.name}` : null;
+    const inCron = !!marker && (o.platform ?? process.platform) === 'linux' && readCrontab().split('\n').some((l) => l.endsWith(marker));
+    const installed = (u ? u.files.every((f) => fs.existsSync(f.path)) : false) || inCron;
     const recent = readTsv('daemon-').slice(-(Number(o.n) || 10));
     if (o.json) { console.log(JSON.stringify({ installed, unit: u?.name ?? null, window: p.window, inWindow: p.inWindow, next: p.todo, skipped: p.skipped, recent }, null, 2)); return 0; }
     console.log(`daemon: ${installed ? `installed (${u.name})` : 'not installed (tracegate daemon install)'}; window ${p.window} (${p.inWindow ? 'open now' : 'closed now'})`);
@@ -245,19 +292,40 @@ export function daemon(sub, o = {}) {
     return 0;
   }
   if (sub === 'install' || sub === 'uninstall') {
-    const u = unitFiles(o);
+    const onLinux = (o.platform ?? process.platform) === 'linux';
+    let init = o.init && o.init !== true ? String(o.init) : null;
+    if (init && !['systemd', 'cron'].includes(init)) throw new Error('daemon install: --init systemd|cron');
+    if (sub === 'install' && onLinux && !init && !o.print) {
+      const d = linuxInit(o);
+      if (d.none) { console.error(NO_INIT_HINT(d.none)); return 2; }
+      init = d.init;
+    }
+    const u = unitFiles({ ...o, init: init ?? 'systemd' });
     if (sub === 'install') {
-      if (o.print) { for (const f of u.files) console.log(`# ${f.path}\n${f.text}`); console.log(`# then: ${u.load.map((c) => c.join(' ')).join(' && ')}`); return 0; }
+      if (o.print) { for (const f of u.files) console.log(`# ${f.path}\n${f.text}`); if (u.cron) console.log(`# crontab line:\n${u.cron.line}`); else console.log(`# then: ${u.load.map((c) => c.join(' ')).join(' && ')}`); return 0; }
+      if (u.cron) {
+        if (!writeCrontab(mergeCrontab(readCrontab(), u.cron))) { console.error('tracegate daemon: crontab could not be written'); return 1; }
+        console.log(`tracegate daemon: ${u.name} is a crontab line, a tick every ${Number(o.every) || config().every} min (cron must be running); log ${path.join(ledgerDir(), 'daemon.log')}`);
+        return 0;
+      }
       for (const f of u.files) { fs.mkdirSync(path.dirname(f.path), { recursive: true }); fs.writeFileSync(f.path, f.text); console.log(`tracegate daemon: wrote ${f.path}`); }
     } else {
       if (!o['no-load']) for (const c of u.unload) spawnSync(c[0], c.slice(1), { stdio: 'inherit' });
       for (const f of u.files) if (fs.existsSync(f.path)) { fs.rmSync(f.path); console.log(`tracegate daemon: removed ${f.path}`); }
+      // Either scheduler may hold it on Linux: remove a crontab line too.
+      if (onLinux) { const t = readCrontab(); const marker = `# ${u.name}`; if (t.split('\n').some((l) => l.endsWith(marker)) && writeCrontab(mergeCrontab(t, { marker }))) console.log(`tracegate daemon: removed its crontab line`); }
       return 0;
     }
     if (o['no-load']) { console.log(`tracegate daemon: not loaded (--no-load); load with: ${u.load.map((c) => c.join(' ')).join(' && ')}`); return 0; }
     for (const c of u.load) { const r = spawnSync(c[0], c.slice(1), { stdio: 'inherit' }); if (r.status !== 0) { console.error(`tracegate daemon: ${c.join(' ')} failed`); return 1; } }
     console.log(`tracegate daemon: ${u.name} runs a tick every ${Number(o.every) || config().every} min; log ${path.join(ledgerDir(), 'daemon.log')}`);
+    // A systemd --user timer stops when the user's last session ends unless lingering is on.
+    if (onLinux) {
+      const user = os.userInfo().username;
+      const r = spawnSync(process.env.TRACEGATE_LOGINCTL || 'loginctl', ['show-user', user, '-p', 'Linger', '--value'], { encoding: 'utf8' });
+      if ((r.stdout ?? '').trim() !== 'yes') console.log(`tracegate daemon: lingering is off for ${user}, so the timer runs only while you are logged in. To keep it running: sudo loginctl enable-linger ${user}`);
+    }
     return 0;
   }
-  throw new Error('daemon: tick [--dry-run] [--lane l] [--gate "<cmd>"] [--no-lease] | status [--json] | install [--every 20] [--print] [--no-load] | uninstall');
+  throw new Error('daemon: tick [--dry-run] [--lane l] [--gate "<cmd>"] [--no-lease] | status [--json] | install [--every 20] [--init systemd|cron] [--print] [--no-load] | uninstall');
 }

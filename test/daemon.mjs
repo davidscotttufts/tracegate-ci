@@ -2,7 +2,7 @@
 // Daemon tests (src/daemon.mjs): the nightly full lane and pre-gating queued PRs, each
 // in a throwaway worktree. The gate is a script (no broker, no vitest) that logs where
 // it ran and what it saw, and exits with whatever the test asks for.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -153,6 +153,58 @@ check('window: a malformed window is never open', !D.inWindow('nights', 3));
     check('install --no-load writes the files and loads nothing', unit.files.every((f) => fs.existsSync(f.path)));
     execFileSync(process.execPath, [cli, 'daemon', 'uninstall', '--no-load', '--home', home], { env, stdio: 'ignore' });
     check('uninstall removes them', unit.files.every((f) => !fs.existsSync(f.path)));
+
+  // Linux and WSL2 (ported from openwop-app's tracegate-daemon.sh, ADR 1237).
+  // systemd quoting: % is a specifier everywhere and $ a variable in ExecStart.
+  check('install (Linux): unit values double % (and $ in ExecStart); quotes and backslashes are escaped',
+    D.unitQuote('/a b/$x%y"z\\w') === '"/a b/$$x%%y\\"z\\\\w"' && D.unitQuote('K=/a$b%c', false) === '"K=/a$b%%c"');
+  const linP = D.unitFiles({ home, platform: 'linux', env: { TRACEGATE_LEDGER: '/l/a%b$c' } });
+  check('install (Linux): an Environment value keeps $ and doubles %', linP.files[0].text.includes('Environment="TRACEGATE_LEDGER=/l/a%%b$c"'), linP.files[0].text);
+  const cronU = D.unitFiles({ home, platform: 'linux', init: 'cron', every: 15, env: { TRACEGATE_LEDGER: '/l/a%b' } });
+  check('install (Linux, cron): one marked crontab line every 15 min, no unit files, % escaped for cron',
+    cronU.files.length === 0 && /^\*\/15 \* \* \* \* cd .* nice -n 10 .*'daemon' 'tick'.* # dev\.tracegate\.[0-9a-f]+$/.test(cronU.cron.line) && cronU.cron.line.includes("TRACEGATE_LEDGER='/l/a\\%b'") && !/[^\\]%/.test(cronU.cron.line), cronU.cron?.line);
+  const merged = D.mergeCrontab(`0 3 * * * other job\n${cronU.cron.line}\n`, cronU.cron);
+  check('crontab: reinstall keeps ONE line for the unit and every other job', merged.split('\n').filter((l) => l.endsWith(cronU.cron.marker)).length === 1 && merged.includes('other job'), merged);
+  check('crontab: removal drops only its line', D.mergeCrontab(merged, { marker: cronU.cron.marker }) === '0 3 * * * other job\n');
+  // Which scheduler: systemd PID 1 with a user manager → the timer; without one → cron;
+  // no systemd as PID 1 (WSL2 by default) → refuse with the wsl.conf hint.
+  const bin = path.join(tmp, 'fakebin'); fs.mkdirSync(bin, { recursive: true });
+  const state = path.join(tmp, 'fakestate'); fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'crontab'), `#!/bin/sh\nif [ "$1" = -l ]; then cat ${JSON.stringify(path.join(state, 'crontab'))} 2>/dev/null || exit 1; else cat > ${JSON.stringify(path.join(state, 'crontab.new'))} && mv ${JSON.stringify(path.join(state, 'crontab.new'))} ${JSON.stringify(path.join(state, 'crontab'))}; fi\n`);
+  fs.writeFileSync(path.join(bin, 'systemctl'), `#!/bin/sh\necho "$*" >> ${JSON.stringify(path.join(state, 'systemctl'))}\n`);
+  fs.writeFileSync(path.join(bin, 'loginctl'), `#!/bin/sh\necho "\${FAKE_LINGER:-no}"\n`);
+  for (const f of ['crontab', 'systemctl', 'loginctl']) fs.chmodSync(path.join(bin, f), 0o755);
+  const withEnv = (env, fn) => { const old = {}; for (const [k, v] of Object.entries(env)) { old[k] = process.env[k]; process.env[k] = v; } try { return fn(); } finally { for (const [k, v] of Object.entries(old)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } } };
+  const fakes = { TRACEGATE_CRONTAB: path.join(bin, 'crontab'), TRACEGATE_SYSTEMCTL: path.join(bin, 'systemctl'), TRACEGATE_LOGINCTL: path.join(bin, 'loginctl') };
+  const quiet = (fn) => { const l = console.log, e = console.error; const out = []; console.log = (...a) => out.push(a.join(' ')); console.error = (...a) => out.push(a.join(' ')); try { return { r: fn(), out: out.join('\n') }; } finally { console.log = l; console.error = e; } };
+  check('linuxInit: no systemd as PID 1 → none', !!withEnv({ TRACEGATE_TEST_PID1: 'init' }, () => D.linuxInit()).none);
+  check('linuxInit: systemd with a user manager → systemd', withEnv({ TRACEGATE_TEST_PID1: 'systemd', TRACEGATE_TEST_USER_MANAGER: '1' }, () => D.linuxInit()).init === 'systemd');
+  check('linuxInit: systemd without a user manager, crontab present → cron', withEnv({ ...fakes, TRACEGATE_TEST_PID1: 'systemd', TRACEGATE_TEST_USER_MANAGER: '0' }, () => D.linuxInit()).init === 'cron');
+  const home2 = path.join(tmp, 'home2');
+  const refused = withEnv({ ...fakes, TRACEGATE_TEST_PID1: 'init' }, () => quiet(() => D.daemon('install', { home: home2, platform: 'linux' })));
+  check('install (Linux): no systemd as PID 1 → exit 2, the /etc/wsl.conf systemd=true hint, nothing installed',
+    refused.r === 2 && /wsl\.conf/.test(refused.out) && /systemd=true/.test(refused.out) && !fs.existsSync(path.join(home2, '.config')) && !fs.existsSync(path.join(state, 'crontab')), refused.out);
+  const viaCron = withEnv({ ...fakes, TRACEGATE_TEST_PID1: 'systemd', TRACEGATE_TEST_USER_MANAGER: '0' }, () => quiet(() => D.daemon('install', { home: home2, platform: 'linux' })));
+  const ct = () => (fs.existsSync(path.join(state, 'crontab')) ? fs.readFileSync(path.join(state, 'crontab'), 'utf8') : '');
+  check('install (Linux): no user manager → a crontab line, no unit files', viaCron.r === 0 && /# dev\.tracegate\./.test(ct()) && !fs.existsSync(path.join(home2, '.config')), viaCron.out + ct());
+  const st = withEnv(fakes, () => quiet(() => D.daemon('status', { home: home2, platform: 'linux' })));
+  check('status (Linux): a crontab install reads as installed', /daemon: installed/.test(st.out), st.out);
+  withEnv(fakes, () => quiet(() => D.daemon('uninstall', { home: home2, platform: 'linux', 'no-load': true })));
+  check('uninstall (Linux): removes its crontab line', !/# dev\.tracegate\./.test(ct()), ct());
+  const viaTimer = withEnv({ ...fakes, TRACEGATE_TEST_PID1: 'systemd', TRACEGATE_TEST_USER_MANAGER: '1' }, () => quiet(() => D.daemon('install', { home: home2, platform: 'linux' })));
+  const sc = fs.existsSync(path.join(state, 'systemctl')) ? fs.readFileSync(path.join(state, 'systemctl'), 'utf8') : '';
+  check('install (Linux): a user manager → the timer is written and enabled (--user, --now)', viaTimer.r === 0 && /--user enable --now dev\.tracegate\.[0-9a-f]+\.timer/.test(sc), viaTimer.out + sc);
+  check('install (Linux): lingering off → the note says how to keep it running', /enable-linger/.test(viaTimer.out), viaTimer.out);
+  const lingerOn = withEnv({ ...fakes, FAKE_LINGER: 'yes', TRACEGATE_TEST_PID1: 'systemd', TRACEGATE_TEST_USER_MANAGER: '1' }, () => quiet(() => D.daemon('install', { home: home2, platform: 'linux' })));
+  check('install (Linux): lingering on → no note', lingerOn.r === 0 && !/enable-linger/.test(lingerOn.out), lingerOn.out);
+  const unitDir = path.join(home2, '.config', 'systemd', 'user');
+  if (spawnSync('systemd-analyze', ['--version'], { stdio: 'ignore' }).status === 0) {
+    const names = fs.readdirSync(unitDir).map((f) => path.join(unitDir, f));
+    const v = spawnSync('systemd-analyze', ['--user', 'verify', ...names], { encoding: 'utf8' });
+    check('install (Linux): systemd-analyze --user verify passes on the generated units', v.status === 0, v.stderr);
+  } else console.log('  - systemd-analyze verify: SKIPPED (not on this machine)');
+  withEnv(fakes, () => quiet(() => D.daemon('uninstall', { home: home2, platform: 'linux' })));
+  check('uninstall (Linux): disables the timer and removes the units', !fs.readdirSync(unitDir).length && /--user disable --now/.test(fs.readFileSync(path.join(state, 'systemctl'), 'utf8')));
   }
 }
 

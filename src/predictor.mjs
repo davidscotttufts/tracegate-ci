@@ -183,6 +183,8 @@ export function ingest(o) {
     }
     writeFp(ln.name, {
       v: FP_VERSION, lane: ln.name, testFile: raw.testFile, commit: H, node: raw.node, lock,
+      // Where it ran (platformMismatch): ingest runs on the machine the recorder ran on.
+      platform: raw.platform ?? process.platform, arch: raw.arch ?? process.arch,
       loaded: putBlob(raw.loaded), reads: putBlob([...reads].sort()), unmapped: raw.unmapped,
       ...(Array.isArray(raw.pkgs) && runnerBlob ? { pkgs: putBlob(raw.pkgs), runnerPkgs: runnerBlob } : {}),
       ...(keyed.length ? { keyReads: putBlob(Object.fromEntries(keyed)) } : {}),
@@ -388,9 +390,23 @@ export function depsVerdict(ln, fp, H) {
 }
 
 /** Is one footprint still valid on H? Returns null if valid, else the reason. `info.deps` is set when the dependency rule alone made it valid. */
+/**
+ * A verdict holds only on the os and cpu it was proven on: native bindings in
+ * node_modules (esbuild, rollup, sharp, …) differ per platform, and no footprint
+ * records them, so a ledger synced from a Linux machine must not let a macOS run reuse
+ * its greens. A footprint with no platform (recorded by 0.12.0 or earlier) counts as this
+ * machine's only when this host wrote it; a synced one without it never does.
+ */
+export function platformMismatch(fp, host = ctx().host, platform = process.platform, arch = process.arch) {
+  const mine = !fp.host || fp.host === host;
+  const p = fp.platform ?? (mine ? platform : null), a = fp.arch ?? (mine ? arch : null);
+  return p === platform && a === arch ? null : `platform ${p ?? '?'}-${a ?? '?'} → ${platform}-${arch}${mine ? '' : ` (from ${fp.host})`}`;
+}
+
 export function invalidates(ln, testFile, fp, H, nodeVersion, lock, info = {}) {
   if (fp.v !== FP_VERSION) return 'footprint format changed';
   if (fp.node !== nodeVersion) return `node ${fp.node} → ${nodeVersion}`;
+  { const pm = platformMismatch(fp); if (pm) return pm; }
   let covered = null; let inert = false;
   if (fp.lock !== lock && !REPLAY.ignoreLock) {
     const dv = depsVerdict(ln, fp, H);
