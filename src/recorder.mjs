@@ -252,7 +252,7 @@ export async function takeFootprint(st, testPath) {
       exec[file] = { code: mm.sha, offs };
     }
     const testFile = testPath.startsWith(st.repoRoot + '/') ? testPath.slice(st.repoRoot.length + 1) : testPath;
-    const out = { v: 2, testFile, node: process.version, loaded: [...new Set(loaded)].sort(), exec, unmapped, reads: [...st.reads].sort(), pkgs: pkgsKnown ? [...pkgs].sort() : null };
+    const out = { v: 2, testFile, node: process.version, platform: process.platform, arch: process.arch, loaded: [...new Set(loaded)].sort(), exec, unmapped, reads: [...st.reads].sort(), pkgs: pkgsKnown ? [...pkgs].sort() : null };
     if (st.git?.used) out.git = true;
     // Always written: a footprint without it (an older recorder) is treated as opaque.
     out.subprocess = !!st.git?.subprocess;

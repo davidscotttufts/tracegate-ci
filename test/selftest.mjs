@@ -259,6 +259,28 @@ const same = decideApi(C1);
 check('SKIP unchanged commit', !same.run, `got run (${same.reason})`);
 // A different Node is a different runtime: never reuse across it.
 check('RUN  different node version', decideApi(C1, 'v0.0.0').run);
+// A different os or cpu is a different set of native bindings (esbuild, rollup, …),
+// which no footprint records: never reuse across them, above all from a synced ledger.
+{
+  const fpFiles = () => fs.readdirSync(path.join(ledger, 'fp'), { recursive: true }).map(String).filter((f) => f.endsWith('.json.gz')).map((f) => path.join(ledger, 'fp', f));
+  const rewrite = (fn) => { const saved = fpFiles().map((f) => [f, fs.readFileSync(f)]); for (const [f, b] of saved) fs.writeFileSync(f, zlib.gzipSync(JSON.stringify(fn(JSON.parse(zlib.gunzipSync(b).toString()))))); return () => { for (const [f, b] of saved) fs.writeFileSync(f, b); }; };
+  const mine = fpFiles().map((f) => JSON.parse(zlib.gunzipSync(fs.readFileSync(f)).toString()));
+  check('platform: ingest records platform and arch', mine.length > 0 && mine.every((x) => x.platform === process.platform && x.arch === process.arch), JSON.stringify(mine.map((x) => [x.platform, x.arch])));
+  const other = process.platform === 'linux' ? 'darwin' : 'linux';
+  let undo = rewrite((x) => ({ ...x, platform: other }));
+  const dOs = decideApi(C1); undo();
+  check('RUN  a footprint recorded on another os', dOs.run && /platform/.test(dOs.reason), JSON.stringify(dOs));
+  undo = rewrite((x) => ({ ...x, arch: x.arch === 'arm64' ? 'x64' : 'arm64' }));
+  const dArch = decideApi(C1); undo();
+  check('RUN  a footprint recorded on another cpu arch', dArch.run && /platform/.test(dArch.reason), JSON.stringify(dArch));
+  undo = rewrite((x) => { const { platform, arch, ...rest } = x; return rest; });
+  const dOld = decideApi(C1); undo();
+  check('SKIP a footprint this host recorded before platform was kept', !dOld.run, JSON.stringify(dOld));
+  undo = rewrite((x) => { const { platform, arch, ...rest } = x; return { ...rest, host: 'another-machine' }; });
+  const dSynced = decideApi(C1); undo();
+  check('RUN  a synced footprint that names no platform (never assumed to be this machine)', dSynced.run && /another-machine/.test(dSynced.reason), JSON.stringify(dSynced));
+  check('SKIP unchanged commit, after the platform rows', !decideApi(C1).run);
+}
 // A footprint of another format version is never reused.
 {
   const dir = path.join(ledger, 'fp', 'api', fs.readdirSync(path.join(ledger, 'fp', 'api'))[0]);

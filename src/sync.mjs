@@ -23,17 +23,47 @@ export const LOCAL_LOGS = ['trainq-', 'daemon-'];
 const SHARED_DIRS = ['fp', 'blobs', 'red', 'deps'];
 const EXT = ['.tsv', '.jsonl'];
 
+// Each transfer is bounded (TRACEGATE_SYNC_TIMEOUT_S, default 1800): a hung rsync or
+// gcloud must not hold a daemon tick, or the lock below, forever.
+const timeoutMs = () => 1000 * (Number(process.env.TRACEGATE_SYNC_TIMEOUT_S) || 1800);
+
+/** One sync of a ledger at a time on this host (a daemon tick and a hand-run `sync`
+ *  would otherwise download into the same directories at once). A lock whose owner is
+ *  gone is taken over. Returns false when a live sync holds it. */
+function withSyncLock(L, host, fn) {
+  const lock = path.join(L, `sync-${host}.lock`);
+  let fd; try { fd = fs.openSync(lock, 'wx'); } catch {
+    let pid = 0; try { pid = Number(fs.readFileSync(lock, 'utf8')); } catch { /* vanished */ }
+    let alive = false; if (pid > 0) { try { process.kill(pid, 0); alive = true; } catch { /* dead */ } }
+    if (alive) { console.log(`tracegate sync: another sync of this ledger is running (pid ${pid}) — skipped.`); return false; }
+    fs.rmSync(lock, { force: true });
+    try { fd = fs.openSync(lock, 'wx'); } catch { return false; }
+  }
+  fs.writeSync(fd, String(process.pid)); fs.closeSync(fd);
+  try { return fn(); } finally { fs.rmSync(lock, { force: true }); }
+}
+
+// Footprints from another platform travel too (there is no per-machine manifest to
+// filter on); predictor.mjs platformMismatch() refuses to reuse them, and one with no
+// platform recorded is never taken for this machine's.
 export function sync(o) {
   const remote = (o.remote && o.remote !== true ? o.remote : null) || ctx().sync;
   if (!remote) { console.log('tracegate sync: no --remote and no "sync" in tracegate.config.json — nothing to do.'); return false; }
   const L = ledgerDir();
   const host = ctx().host;
+  fs.mkdirSync(L, { recursive: true });
+  return withSyncLock(L, host, () => syncLocked(remote, L, host));
+}
+
+function syncLocked(remote, L, host) {
   for (const d of SHARED_DIRS) fs.mkdirSync(path.join(L, d), { recursive: true });
   if (remote.startsWith('gs://')) return gcsSync(remote, L, host);
   // A value starting with '-' would reach rsync as an option, not a path.
   if (remote.startsWith('-')) throw new Error(`tracegate sync: refusing remote ${JSON.stringify(remote)} (starts with '-')`);
   const r = remote.replace(/\/+$/, '');
-  const rs = (...a) => { try { execFileSync('rsync', ['-a', ...a], { stdio: ['ignore', 'inherit', 'inherit'] }); return true; } catch { return false; } };
+  // rsync writes each file under a temporary name and renames it into place, so a
+  // reader never sees half a footprint (never pass --inplace here).
+  const rs = (...a) => { try { execFileSync(process.env.TRACEGATE_RSYNC || 'rsync', ['-a', ...a], { stdio: ['ignore', 'inherit', 'inherit'], timeout: timeoutMs() }); return true; } catch { return false; } };
   let ok = true;
   for (const d of SHARED_DIRS) {
     // Ours first: rsync creates their directory if this is a brand-new ledger.
@@ -59,7 +89,7 @@ function gcsSync(remote, L, host) {
   const r = remote.replace(/\/+$/, '');
   const empty = (e) => /matched no objects|No URLs matched|not ?found|404/i.test(e);
   const gc = (...a) => {
-    const p = spawnSync(bin, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30 * 60_000 });
+    const p = spawnSync(bin, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs() });
     if (p.error) { console.error(`tracegate sync: ${p.error.code === 'ENOENT' ? `${bin} not found` : p.error.message}`); return null; }
     if (p.status !== 0 && !empty(p.stderr || '')) { console.error(`tracegate sync: ${(p.stderr || '').trim().split('\n').pop()}`); return null; }
     return p.stdout ?? '';

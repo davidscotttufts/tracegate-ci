@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+Behaviour changes (read before upgrading):
+- **A verdict is reused only on the platform it was proven on.** Footprints record
+  `process.platform` and `process.arch` (the Node version was already a key), and the
+  predictor runs a file whose footprint came from another OS or CPU. Native bindings in
+  `node_modules` (esbuild, rollup, sharp, …) differ per platform and are in no
+  footprint, so before this a ledger synced from a Linux machine let a macOS run reuse
+  its greens.
+  - A footprint with no platform counts as this machine's only when this host recorded
+    it, so local reuse is unaffected.
+  - Synced footprints without one never do. Expect those to run once after upgrading.
+
+Added:
+- `tracegate daemon install` on Linux without a `systemd --user` manager writes one
+  marked crontab line instead of the timer.
+  - On a machine where systemd is not PID 1 (WSL2 by default), it refuses with the
+    `/etc/wsl.conf` `systemd=true` hint instead of writing a timer that never fires.
+  - `--init systemd|cron` overrides the choice.
+  - With the timer, it says when lingering is off.
+  - `status` and `uninstall` cover the crontab line.
+
+Fixed:
+- systemd units now double `%` in every value and `$` in `ExecStart`. A backslash
+  escapes neither, so a path holding `%` or `$` was read as a specifier or a variable.
+- `tracegate sync` runs one at a time per ledger (`sync-<host>.lock`, taken over when its
+  owner is gone).
+- Each rsync and gcloud transfer is bounded by `TRACEGATE_SYNC_TIMEOUT_S` (default 1800 s).
+  rsync previously had no bound.
+
 ## 0.12.0 (2026-12-03)
 
 Behaviour changes (read before upgrading):

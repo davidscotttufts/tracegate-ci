@@ -294,6 +294,14 @@ npx tracegate prune [--dry-run] [--json]  # bound the cache; never the logs
 - **sync** exchanges the ledger with another machine, over rsync or through a `gs://`
   prefix. Footprints and packets are merged, and each machine sends its own logs. The
   train queue and the daemon log stay on their machine.
+  - **A verdict is reused only on the platform it was proven on.** A footprint records
+    its `process.platform` and `process.arch` beside the Node version. A footprint from
+    another OS or CPU is never reused, because native bindings in `node_modules`
+    (esbuild, rollup, sharp, …) differ and no footprint records them. A synced footprint
+    that names no platform never counts as this machine's. One this host recorded
+    by 0.12.0 or earlier still does.
+  - **One sync of a ledger runs at a time** (`sync-<host>.lock`).
+  - **Each transfer is bounded** by `TRACEGATE_SYNC_TIMEOUT_S` (default 1800).
 
 ### Pruning the cache
 
@@ -548,6 +556,7 @@ installed packages is skipped, because the worktree borrows your `node_modules`.
 npx tracegate daemon status            # installed?, the next tick's plan, recent pieces
 npx tracegate daemon tick --dry-run
 npx tracegate daemon install           # launchd agent (macOS) or systemd user timer (Linux)
+npx tracegate daemon install --init cron   # Linux: a crontab line instead of the timer
 npx tracegate daemon install --print   # show the files instead of writing them
 npx tracegate daemon uninstall
 ```
@@ -556,6 +565,18 @@ Settings: `"daemon": { "window": "1-6", "target": "main", "pregate": true, "toke
 "every": 20, "timeoutMin": 120 }`. `window` is local hours. `target` is a local branch or,
 when there is none by that name, a remote-tracking one: use `"origin/main"` in a checkout
 whose local `main` isn't kept current.
+
+On Linux, `install` picks the scheduler it can use:
+- **systemd is PID 1 and the user has a `systemd --user` manager:** the timer. When
+  lingering is off, `install` says so, since the timer then runs only while you are
+  logged in (`sudo loginctl enable-linger <user>`).
+- **systemd is PID 1 but there is no user manager:** one marked crontab line.
+- **systemd is not PID 1** (WSL2 by default): `install` refuses, installs nothing, and
+  shows how to turn systemd on in `/etc/wsl.conf`.
+- **`--init systemd|cron`** overrides the choice.
+
+Unit values are quoted for systemd: `%` is doubled everywhere, and `$` is doubled in
+`ExecStart`.
 
 A `TRACEGATE_CONFIG` inside the repository is read from the worktree, at the piece's commit.
 `install` writes `TRACEGATE_CONFIG`, `TRACEGATE_LEDGER`, `TRACEGATE_BROKER_DIR`,

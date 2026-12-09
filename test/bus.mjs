@@ -196,6 +196,23 @@ if (a[1] === 'rsync') {
   check('sync gs://: the other machine\'s blobs and shared logs arrive; ours go up', ok && fs.existsSync(path.join(ledger, 'shadow-there.tsv')) && fs.existsSync(path.join(ledger, 'escalations-there.tsv')) && fs.existsSync(path.join(far, 'shadow-here.tsv')) && fs.existsSync(path.join(far, 'fp', 'app', 'f.json')));
   check('sync gs://: the other machine\'s train queue stays there', !fs.existsSync(path.join(ledger, 'trainq-there.tsv')));
   check('sync gs://: an existing blob is never overwritten (content-addressed)', fs.readFileSync(path.join(ledger, 'blobs', 'cafe.json.gz'), 'utf8') === 'ours, same content address' && fs.readFileSync(path.join(far, 'blobs', 'cafe.json.gz'), 'utf8') === 'x');
+  // One sync of a ledger at a time; a dead owner's lock is taken over; a hung transfer
+  // is cut off (TRACEGATE_SYNC_TIMEOUT_S) instead of holding the tick and the lock.
+  const host = (await import('../src/config.mjs')).ctx().host;
+  const lockF = path.join(ledger, `sync-${host}.lock`);
+  const calls = path.join(tmp, 'gcloud-calls');
+  const spy = path.join(tmp, 'fake-gcloud-spy');
+  fs.writeFileSync(spy, `#!/bin/sh\necho "$*" >> ${JSON.stringify(calls)}\n[ -n "$FAKE_GCLOUD_SLEEP" ] && sleep "$FAKE_GCLOUD_SLEEP"\nexec ${JSON.stringify(fake)} "$@"\n`); fs.chmodSync(spy, 0o755);
+  const runSync = (env = {}) => { Object.assign(process.env, { TRACEGATE_GCLOUD: spy }, env); const l = console.log, e = console.error; console.log = () => {}; console.error = () => {}; try { return sync({ remote: 'gs://tg-test/ledger' }); } finally { console.log = l; console.error = e; process.exitCode = 0; delete process.env.TRACEGATE_GCLOUD; for (const k of Object.keys(env)) delete process.env[k]; } };
+  fs.writeFileSync(lockF, String(process.pid)); fs.rmSync(calls, { force: true });
+  const held = runSync();
+  check('sync: a live sync of the same ledger is not joined (no transfer starts)', held === false && !fs.existsSync(calls) && fs.existsSync(lockF));
+  fs.writeFileSync(lockF, '999999999');
+  const took = runSync();
+  check('sync: a dead owner\'s lock is taken over, and released after', took === true && fs.existsSync(calls) && !fs.existsSync(lockF));
+  const t0 = Date.now();
+  const hung = runSync({ TRACEGATE_SYNC_TIMEOUT_S: '1', FAKE_GCLOUD_SLEEP: '5' });
+  check('sync: a hung gcloud is cut off by TRACEGATE_SYNC_TIMEOUT_S (a partial exchange, not a stall)', hung === false && Date.now() - t0 < 25_000 && !fs.existsSync(lockF), `${Date.now() - t0} ms`);
 }
 
 // ── notes ───────────────────────────────────────────────────────────────────
