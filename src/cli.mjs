@@ -14,7 +14,7 @@ const USAGE = `usage: tracegate <command> [options]
                                        writes tracegate.config.json and wires the recorder
   doctor  [--lane <l>] [--canary]      check Node, Vitest, the recorder and the ledger;
                                        --canary records one test file to check the seam
-  run     --lane <l> [--mode m] [--run <dir>] [--audit r] [--base <ref>] -- <vitest args>
+  run     --lane <l> [--mode m] [--run <dir>] [--audit r] [--base <ref>] [--boot-digest d] -- <vitest args>
                                        select → vitest (recorded) → report → ingest
   pr      [--base <ref>] [--head <ref>] [--post-status] [--repo <owner/name>] [--sha <sha>]
           [--dry-run] [--json] [--fail-fast] [--tokens n] [--no-lease]
@@ -24,8 +24,10 @@ const USAGE = `usage: tracegate <command> [options]
                                        HEAD (clean tree only). Exit 0 green, 1 red, 3 refused,
                                        4 green but not posted
   mode    --lane <l> [--why]           print the effective mode (off|shadow|enforce)
-  select  --lane <l> --run <dir> [--mode m] [--audit r]
-                                       write <dir>/selected.txt and <dir>/predict.json
+  select  --lane <l> --run <dir> [--mode m] [--audit r] [--boot-digest d]
+                                       write <dir>/selected.txt and <dir>/predict.json;
+                                       --boot-digest: the boot outcome at this tree, for
+                                       the start-up split (a lane's "startup" block)
   report  --lane <l> --run <dir>       prediction vs <dir>/results.json; log misses
   ingest  --lane <l> --run <dir> [--expect-head <sha>] [--budget-s n]
                                        record footprints of green files
