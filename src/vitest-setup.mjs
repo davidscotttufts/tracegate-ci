@@ -6,11 +6,16 @@
 //
 // The lane is `TRACEGATE_LANE` when set (`tracegate run` sets it), else the lane
 // whose directory is vitest's working directory, else the only lane.
-import { afterAll, expect } from 'vitest';
+//
+// The start-up split (a lane's `startup` block, or TRACEGATE_PHASES=1) needs
+// `beforeAll` for its end-of-import mark; it is passed always and used only then. An
+// app that marks its own boot or computes a boot digest calls installRecorder itself
+// (see src/recorder.mjs) instead of listing this file.
+import { afterAll, beforeAll, expect } from 'vitest';
 import { laneTarget } from './config.mjs';
 import { installRecorder } from './recorder.mjs';
 
 if (process.env.TRACEGATE_RECORD) {
   const t = (globalThis.__tracegateTarget ??= laneTarget());
-  await installRecorder({ afterAll, expect, ...t });
+  await installRecorder({ afterAll, beforeAll, expect, ...t });
 }

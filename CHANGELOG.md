@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## 0.14.0 (2026-12-16)
+
+Added:
+- **The start-up split**, a second selection rule for lanes whose tests start the app
+  (guide: "The start-up split"). Off unless a lane has a `startup` block, and in `shadow`
+  by default: it is computed beside today's rule, logged, and selects nothing.
+  - The recorder can split each footprint into windows: module import (closed by an
+    end-of-import `beforeAll` mark, which `vitest-setup` now passes), the app's boot
+    (`globalThis.__tracegateBoot('start' | 'end', app)`) and the test. It records the
+    functions, reads and entries (`globalThis.__tracegateEntry(source, key)`) of each, and
+    a boot digest. `startup.record` or `TRACEGATE_PHASES=1` turns it on; it costs
+    call-count coverage.
+  - `decideStartup` absorbs a change the test saw only through start-up, but reuses the
+    verdict only when the boot digest at the tree under test equals the recorded one
+    (`select`/`run --boot-digest`, or `TRACEGATE_BOOT_DIGEST`). `startup.keyed` paths
+    outside `src` are judged per function; `startup.entries` data files by the entries a
+    test read after start-up; `startup.kit` tests keep today's rule.
+  - It earns selection on its own bar (`startupBar`: 10 observations over 7 days, at
+    least half the files judged on a split footprint, no miss of its own), with
+    `startup.rule` `off | shadow | auto | enforce` (`TRACEGATE_STARTUP`). While it
+    selects, its reuses are audited at no less than 20% early and 10% after.
+  - New logs `startup-shadow-<host>.tsv` and `startup-misses-<host>.tsv` (synced). `tracegate
+    run` re-runs each would-be miss of the split alone and triages it `flake` or `hole`;
+    `triage` accepts them too. `status` shows the split's mode and bar.
+- **Warm workers.** `TRACEGATE_WARM=1` (or `warm: true`) records correct footprints in a
+  worker that runs many files without isolation: each file also carries what earlier
+  files of the worker loaded, ran and read. A lost recording makes every later file of
+  that worker record no footprint, so it runs next time.
+- A file whose coverage takes do not settle within `TRACEGATE_TAKE_BUDGET_MS` (default
+  20 000) records "no footprint" instead of holding its `afterAll`; ingest drops its older
+  footprints, so it runs next time.
+
+Fixed:
+- A copy (`cp`, `copyFile` and their sync and promise forms) is a read of its source, and
+  a `glob` reads the directory its pattern starts in. A glob that can descend into a
+  `node_modules` leaves the file's package list unknown, so the dependency rule does not
+  apply to it.
+
 Docs:
 - Guide: "When a lane reuses little" (a shared composition root, and the early audit
   rate as a floor), and what memory does to the width on a small machine.

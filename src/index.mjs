@@ -3,8 +3,10 @@ export { ctx, resetContext, lane, FP_VERSION, DEFAULTS } from './config.mjs';
 export { model } from './model.mjs';
 export {
   decide, invalidates, ingest, select, report, triage, entryBar, modeDecision, effectiveMode,
+  decideStartup, startupBar, startupDecision, isKitTest,
   fullDone, lastFullHours, reasonKey, head, treeUnderTest, lockHash, lockHashAt, loadResults, status, seamOf, SEAM_DEGRADED_PCT,
 } from './predictor.mjs';
+export { jsonEntryDiff, entryChanges } from './startup.mjs';
 export { replay } from './replay.mjs';
 export { sync } from './sync.mjs';
 export { runLane } from './run.mjs';

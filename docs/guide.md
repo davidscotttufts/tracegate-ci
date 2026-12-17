@@ -109,6 +109,7 @@ With no config file there is one lane, `default`, at the root with `src/`.
 | `preSelect` | — | A command that may add files to an enforce selection. See below. |
 | `keyedExtract` | — | A command that reads a table written as code. See [keyed inputs](#keyed-inputs). |
 | `replayExclude` | `[]` | Test-file patterns `replay` must not list. |
+| `startup` | — | The [start-up split](#the-start-up-split): `record`, `rule`, `keyed`, `kit`, `entries`, `bar`. |
 
 Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 `vitest.workspace.*`, `vitest.setup.*`, `vite.config.*` and `tsconfig*.json`; at the root
@@ -281,6 +282,107 @@ reuse doesn't work for a lane. Two causes were measured on one large backend lan
 Neither is a wrong decision by the predictor. On a machine with little memory, a low
 reuse share means most runs are close to a full run; see the
 [first-lane recipe](recipes/first-lane.md) for getting a red early there.
+
+### The start-up split
+
+For the composition-root case above there is a second selection rule, off unless a lane
+has a `startup` block. It judges a test by what it depended on AFTER start-up, so a
+change that only start-up code saw can keep the test's verdict. It runs beside today's
+rule and logs what it would have done; it selects only once it has earned that on its
+own bar.
+
+```json
+"api": {
+  "dir": "packages/api",
+  "startup": {
+    "record": true,
+    "keyed": ["contracts/*.ts"],
+    "kit": "listRoutes\\(|registry\\.all\\(",
+    "entries": { "data/manifest.json": { "section": "packs", "files": "packs/" } }
+  }
+}
+```
+
+**Recording.** With `record` (or `TRACEGATE_PHASES=1`) each footprint also says which
+functions, reads and entries happened only during start-up. The recorder then uses call
+counts, which cost more (about 12% on one large lane). Start-up is:
+
+- module import, up to the end of the test file's import (`vitest-setup` passes
+  `beforeAll` for that mark). App source evaluated then counts as start-up; test files and
+  helpers do not;
+- your app's boot function, if it calls `globalThis.__tracegateBoot?.('start')` on entry and
+  `globalThis.__tracegateBoot?.('end', app)` on return. Both are no-ops without the
+  recorder.
+
+To compare boots, install the recorder yourself with a `bootDigest(app)` that returns a
+string standing for what the boot built (registered routes, stores, features), and
+`bootDigestFile`, the module that computes it:
+
+```js
+import { afterAll, beforeAll, expect } from 'vitest';
+import { laneTarget } from 'tracegate-ci/config';
+import { installRecorder } from 'tracegate-ci/recorder';
+import { bootDigest } from './bootDigest';
+await installRecorder({ afterAll, beforeAll, expect, ...laneTarget(), bootDigest, bootDigestFile: 'test/setup/bootDigest.ts' });
+```
+
+**Entries.** Where app code consults one entry of something start-up built, it can say so:
+`globalThis.__tracegateEntry?.(source, key)`. `source` is a repo path for a data file
+start-up parsed, or any name for another registry; `key` is the entry, and `*` means it
+read them all. Only entries read after start-up count.
+
+**The rule** (`decideStartup`). It is today's rule, except:
+
+- A change the test saw only through start-up is absorbed. The verdict is reused only
+  when the boot digest at the tree under test equals the recorded one: pass it as
+  `select --boot-digest <d>` or `run --boot-digest <d>` (or `TRACEGATE_BOOT_DIGEST`).
+  Without one, or with another one, the test runs.
+- `keyed` paths outside `src` (root-relative globs) are judged per function, like `src`.
+  Plain tests outside `src` stay whole files.
+- A file in `entries` read only during start-up is judged by the entries the test read
+  after start-up. A change outside the entry's `section` touches every entry. With
+  `files`, a change to `packs/<name>/…` touches entry `<name>`.
+- A test that read any other entry source after start-up runs on any absorbed change.
+- Tests whose source matches `kit` (whole-app tests that list a registry) keep today's
+  rule: no per-entry accessor shows which entries they read.
+
+**Its own bar.** `select` stores the split's decisions beside today's in `predict.json`,
+and `report` appends a row to `startup-shadow-<host>.tsv`. A file the split skipped, or
+would have, that then failed is its would-be miss: it goes to `startup-misses-<host>.tsv`,
+`tracegate run` re-runs it alone, and triages it `flake` (passed alone) or `hole` (failed
+again). `rule` decides when the split selects:
+
+| `rule` | Selects |
+|---|---|
+| `off` | never; nothing is computed |
+| `shadow` (default) | never; computed and logged beside today's rule |
+| `auto` | when the lane enforces and the split's own bar is met |
+| `enforce` | whenever the lane enforces |
+
+`TRACEGATE_STARTUP` overrides `rule`. The split's bar (`bar`, or the repository-wide
+`startupBar`) is stricter than a lane's: 10 runs (`observations`) over 7 days in which at
+least half the files (`phasedMin`) were judged on a split footprint, and no miss of its
+own in the last `missSuspendDays`, whatever the lane's miss policy. Only a `flake` triage
+lifts one. While it selects, its reuses are audited at the stricter of the lane's rate
+and its own: `earlyAudit` (0.2) until the lane's default `days` would have passed, never
+below `auditFloor` (0.1). Today's decisions stay in `predict.json` as `today`.
+
+Known gaps, which is why `shadow` is the default. The split cannot see:
+
+- a constant read through an accessor that start-up wrapped;
+- environment variables read after start-up;
+- a whole-app test that `kit` does not match.
+
+Read your would-be misses before turning on `auto`.
+
+**Warm workers.** With `isolate: false` a worker evaluates each module once for all its
+files, so a later file's starting state includes what earlier files loaded and ran. Set
+`TRACEGATE_WARM=1` (or pass `warm: true`) in such a worker. Each footprint then also
+carries everything earlier files of the worker recorded, a superset. Under the split,
+that inherited state counts as test phase, never start-up. If one file's recording is
+lost (its coverage did not settle within `TRACEGATE_TAKE_BUDGET_MS`, default 20 000, or
+its `afterAll` never ran), every later file of that worker records no footprint and runs
+next time.
 
 ## The ledger and its commands
 

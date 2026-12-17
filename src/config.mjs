@@ -147,6 +147,38 @@ function buildLane(name, raw, cfg) {
     preSelect: typeof raw.preSelect === 'string' && raw.preSelect.trim() ? raw.preSelect : null,
     keyedExtract: typeof raw.keyedExtract === 'string' && raw.keyedExtract.trim() ? raw.keyedExtract : null,
     replayExclude: (raw.replayExclude ?? []).map((g) => new RegExp('^' + (dir ? `${dir}/` : '') + patternSource(g))),
+    startup: startupOf(raw.startup, cfg),
+  };
+}
+
+// The start-up split (src/predictor.mjs decideStartup): a second selection rule beside
+// today's, which judges a test by what it depended on AFTER start-up. Off unless a lane
+// has a `startup` block. Its own entry bar is stricter than any lane's.
+export const STARTUP_BAR = Object.freeze({ observations: 10, days: 7, earlyAudit: 0.2, auditFloor: 0.1, phasedMin: 0.5 });
+export const STARTUP_RULES = ['off', 'shadow', 'auto', 'enforce'];
+function startupOf(raw, cfg) {
+  if (!raw || typeof raw !== 'object') return null;
+  const re = (src, what) => {
+    if (src === undefined || src === null || src === '') return null;
+    try { return new RegExp(src); } catch (e) { throw new Error(`startup.${what}: not a regular expression (${e.message})`); }
+  };
+  const entries = {};
+  for (const [file, e] of Object.entries(raw.entries ?? {})) {
+    if (!e || typeof e.section !== 'string' || !e.section) throw new Error(`startup.entries["${file}"]: needs a "section"`);
+    entries[rel(file)] = { section: e.section, files: typeof e.files === 'string' && e.files ? rel(e.files) + '/' : null };
+  }
+  const rule = String(process.env.TRACEGATE_STARTUP || raw.rule || 'shadow').toLowerCase();
+  if (!STARTUP_RULES.includes(rule)) throw new Error(`startup.rule: ${rule} is not one of ${STARTUP_RULES.join('|')}`);
+  return {
+    rule,
+    // Record the phases by default in this lane (TRACEGATE_PHASES=1|0 overrides).
+    record: raw.record === true,
+    // Repo paths OUTSIDE the lane's src whose functions are keyed like src (root-relative globs).
+    keyed: Array.isArray(raw.keyed) && raw.keyed.length ? new RegExp(`^(${raw.keyed.map(patternSource).join('|')})`) : null,
+    // Whole-app tests, matched on their SOURCE text: they keep today's rule.
+    kit: re(raw.kit, 'kit'),
+    entries,
+    bar: { ...STARTUP_BAR, ...(cfg.startupBar ?? {}), ...(raw.bar ?? {}) },
   };
 }
 
@@ -241,7 +273,7 @@ export function lockfileOf(ln, exists = (p) => fs.existsSync(path.join(ctx().roo
 /**
  * The lane a runner's worker records for: `TRACEGATE_LANE` when set (`tracegate
  * run` sets it), else the lane whose directory is the working directory, else
- * the only lane. Returns what the recorder needs: { repoRoot, srcPrefix }.
+ * the only lane. Returns what the recorder needs: { repoRoot, srcPrefix, keyed?, phases }.
  */
 export function laneTarget() {
   const c = ctx();
@@ -254,5 +286,9 @@ export function laneTarget() {
     ln = lanes.find((l) => l.dir === here) ?? (lanes.length === 1 ? lanes[0] : null);
   }
   if (!ln) throw new Error(`tracegate: cannot tell which lane ${process.cwd()} is; set TRACEGATE_LANE`);
-  return { repoRoot: c.root, srcPrefix: ln.srcPrefix };
+  // The start-up split, when the lane has one: keyed paths outside src, and whether the
+  // phases are recorded by default (TRACEGATE_PHASES=1|0 overrides either way).
+  const env = process.env.TRACEGATE_PHASES;
+  const phases = env === '1' ? true : env === '0' ? false : !!ln.startup?.record;
+  return { repoRoot: c.root, srcPrefix: ln.srcPrefix, ...(ln.startup?.keyed ? { keyed: ln.startup.keyed } : {}), phases };
 }

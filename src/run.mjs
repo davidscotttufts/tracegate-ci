@@ -108,7 +108,7 @@ export function runLane(o, userArgs) {
   const run = o.run && o.run !== true ? path.resolve(o.run) : fs.mkdtempSync(path.join(os.tmpdir(), `tracegate-${ln.name}-`));
   let sel;
   try {
-    sel = select({ lane: ln.name, run, mode, ...(o.audit !== undefined ? { audit: o.audit } : {}) });
+    sel = select({ lane: ln.name, run, mode, ...(o.audit !== undefined ? { audit: o.audit } : {}), ...(typeof o['boot-digest'] === 'string' ? { 'boot-digest': o['boot-digest'] } : {}) });
   } catch (e) {
     console.log(`\x1b[33mtracegate: selection failed (${e.message}) — running the whole ${ln.name} lane, recording nothing.\x1b[0m`);
     return vitest(ln, userArgs, { TRACEGATE_RECORD: '' });
@@ -149,14 +149,17 @@ export function runLane(o, userArgs) {
   // way: the file did fail here.
   const failing = [...results].filter(([, r]) => r.status === 'failed').map(([f]) => f);
   const missList = rep?.misses ?? [];
+  // The start-up split's would-be misses get the same solo re-run, and are triaged by
+  // it, so a load flake does not count against the split until a person says so.
+  const startupOnly = (rep?.startupMisses ?? []).filter((f) => !missList.includes(f));
   const rcfg = c.red.recheck;
   const H12 = (rep?.head ?? headAtStart).slice(0, 12);
   const soloT0 = Date.now();
   const solo = recheckAlone({
-    files: [...new Set([...missList, ...(rcfg.mode === 'off' ? [] : failing)])], misses: missList,
+    files: [...new Set([...missList, ...startupOnly, ...(rcfg.mode === 'off' ? [] : failing)])], misses: [...missList, ...startupOnly],
     maxFiles: rcfg.maxFiles, timeoutS: rcfg.timeoutS, budgetS: rcfg.budgetS,
     exec: (f, timeoutMs) => {
-      console.log(`tracegate (${ln.name}): re-running ${missList.includes(f) ? 'the MISS ' : ''}${f} alone at ${H12} …`);
+      console.log(`tracegate (${ln.name}): re-running ${missList.includes(f) ? 'the MISS ' : startupOnly.includes(f) ? "the start-up split's would-be MISS " : ''}${f} alone at ${H12} …`);
       const t0 = Date.now();
       const again = vitest(ln, runnerOf(ln).filesArgs([path.join(c.root, f)]), { TRACEGATE_RECORD: '' }, { timeoutMs });
       return { rc: again, ms: Date.now() - t0, timedOut: again === TIMED_OUT };
@@ -185,6 +188,12 @@ export function runLane(o, userArgs) {
     } else {
       console.log(`\x1b[31mtracegate (${ln.name}): ${m} FAILS alone at this tree too — a real MISS (a footprint hole). The lane stays suspended.\x1b[0m`);
     }
+  }
+  for (const m of startupOnly) {
+    const r = solo.results[m]?.result ?? 'failed';
+    if (r === 'passed') triage({ lane: ln.name, file: m, head: rep.head.slice(0, 12), verdict: 'flake' });
+    else if (r === 'failed') triage({ lane: ln.name, file: m, head: rep.head.slice(0, 12), verdict: 'hole' });
+    console.log(`tracegate (${ln.name}): the start-up split's would-be miss ${m} ${r === 'passed' ? 'PASSED alone: a flake, it does not count against the split' : r === 'timeout' ? 'timed out alone: not triaged, so it suspends the split' : 'FAILS alone: a hole in the split, which is suspended'}.`);
   }
   if (rc !== 0 && order) {
     const failed = new Set([...results].filter(([, r]) => r.status === 'failed').map(([f]) => f));
