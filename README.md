@@ -121,6 +121,8 @@ those. The full rules are in [How a decision is made](docs/guide.md#how-a-decisi
 | `tracegate bus` | See what another machine is gating or deploying. |
 | `tracegate attest` / `verify` | Sign, and check, what was tested on a commit. |
 | `tracegate mcp` | The MCP server for agents. |
+| `tracegate fleet` | Every project on this machine that uses Tracegate, in one view: versions, lanes, misses, red runs, trains, alarms. |
+| `tracegate floor` | The fleet as a 3D floor in the browser (needs hyvefloor, a separate program). |
 
 `tracegate --help` lists every command and flag.
 
@@ -203,6 +205,7 @@ It records nothing: a PR bar is not a lane run and never counts toward the entry
 | [Release bus](docs/guide.md#release-bus) | Lets two machines see each other's trains and deploys. |
 | [Roles](#roles) | Which machine deploys, as a cross-machine lease with fencing. Any machine can take over at any time. |
 | [Attestation](docs/guide.md#attestation) | A signed record of what ran on a commit's exact tree. |
+| [Fleet](docs/guide.md#fleet) | One snapshot across all your projects: which are behind or carry a vendored copy, which lanes a miss holds, what is red or queued. JSON for dashboards and agents. |
 
 ## Roles
 
