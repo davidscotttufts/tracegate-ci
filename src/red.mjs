@@ -315,8 +315,8 @@ export function score() {
   return out;
 }
 
-/** Every packet in the ledger (all hosts), parsed; unreadable ones are skipped. */
-function allPackets() {
+/** Every packet in the ledger (all hosts), parsed; unreadable ones are skipped. `tracegate land-all` reads its gate's classes here. */
+export function allPackets() {
   let names = []; try { names = fs.readdirSync(redDir()).filter((n) => n.endsWith('.json')); } catch { return []; }
   return names.map((n) => { try { return JSON.parse(fs.readFileSync(path.join(redDir(), n), 'utf8')); } catch { return null; } }).filter(Boolean);
 }

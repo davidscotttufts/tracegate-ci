@@ -221,6 +221,7 @@ export function ctx() {
     daemon: cfg.daemon ?? null, // `tracegate daemon` reads it (src/daemon.mjs)
     prune: cfg.prune ?? null, // `tracegate prune` reads it (src/prune.mjs)
     broker: cfg.broker ?? null, // the broker reads it (src/broker/paths.mjs)
+    landAll: cfg.landAll ?? null, // `tracegate land-all` reads it (src/landall.mjs)
     red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}),
       recheck: { ...DEFAULTS.red.recheck, ...(cfg.red?.recheck ?? {}), ...(process.env.TRACEGATE_RED_RECHECK ? { mode: process.env.TRACEGATE_RED_RECHECK } : {}) },
       contention: { ...DEFAULTS.red.contention, ...(cfg.red?.contention ?? {}) } },
