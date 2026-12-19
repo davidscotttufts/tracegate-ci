@@ -67,9 +67,15 @@ and is never merged by hand.
   are left alone and expire.
 - No secrets on the bus, in either program: notes and failure packets keep their credential scan.
 
-## Open questions for the person who owns both
+## Decisions (2026-12-19, by the person who owns both)
 
-- Is a superset `queue.json` (Step B) acceptable in openwop-app's bucket, or should tracegate's leases
-  live under a prefix of the same bucket and only be *read* together (Step A only)?
-- Should tracegate learn targets from a project's deploy config, or keep targets as whatever the
-  caller passes?
+- **No shared `queue.json`: Step A only, for now.** tracegate keeps its leases in its own record under
+  its own prefix of the same bucket, and the two are only *read* together (hyvefloor already does;
+  Step A gives tracegate the same view). Step B is not taken: tracegate would be writing into the
+  record openwop-app's trains and deploys depend on, and a separate prefix gives the same combined
+  picture and is easy to undo.
+- **Targets stay whatever the caller passes.** tracegate does not learn them from a project's deploy
+  config: that would tie it to every project's deploy tooling, against its zero-dependency, works-
+  anywhere promise to outside adopters. A project that wants matching names passes them.
+- **Step C waits.** Moving openwop-app's own bus onto tracegate's needs its own openwop-app ADR and a
+  train; it is revisited after shared reading (Step A) has run cleanly for a couple of weeks.
