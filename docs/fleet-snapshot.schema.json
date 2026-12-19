@@ -1,0 +1,532 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/davidscotttufts/tracegate-ci/docs/fleet-snapshot.schema.json",
+  "title": "tracegate.fleet/v1",
+  "description": "`tracegate fleet status --json` and the MCP tool fleet_status: every registered project on one machine, its broker and load, and the alarms. Additive changes keep v1; a removed or renamed field is v2.",
+  "type": "object",
+  "required": [
+    "schema",
+    "generatedAt",
+    "host",
+    "tool",
+    "registry",
+    "broker",
+    "machine",
+    "projects",
+    "buses",
+    "alarms"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tracegate.fleet/v1"
+    },
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "host": {
+      "type": "string"
+    },
+    "tool": {
+      "type": "object",
+      "required": [
+        "version"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "registry": {
+      "type": "string",
+      "description": "The registry file read."
+    },
+    "broker": {
+      "description": "This machine's broker, or null when it is not running (it is never started for a snapshot).",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "capacity",
+            "used",
+            "running",
+            "queued"
+          ],
+          "properties": {
+            "running": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/job"
+              },
+              "description": "Leases running now."
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "type": "integer"
+            },
+            "capacity": {
+              "type": "number"
+            },
+            "used": {
+              "type": "number"
+            },
+            "limit": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "queued": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/job"
+              }
+            },
+            "reservation": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "machine": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "hw",
+            "limit"
+          ],
+          "properties": {
+            "hw": {
+              "type": "object"
+            },
+            "sample": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "limit": {
+              "type": "object"
+            },
+            "mode": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "projects": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/project"
+      }
+    },
+    "buses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "leases": {
+            "type": "array"
+          },
+          "events": {
+            "type": "array"
+          }
+        }
+      }
+    },
+    "alarms": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/alarm"
+      }
+    }
+  },
+  "$defs": {
+    "job": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "class": {
+          "type": "string"
+        },
+        "tokens": {
+          "type": "number"
+        },
+        "label": {
+          "type": "string"
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "project": {
+      "type": "object",
+      "required": [
+        "name",
+        "path",
+        "ok"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string",
+          "description": "Only when ok is false; then nothing below is present."
+        },
+        "ledger": {
+          "type": "boolean"
+        },
+        "git": {
+          "type": "object",
+          "properties": {
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "head": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "remote": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "owner/name on GitHub, from origin."
+            }
+          }
+        },
+        "versions": {
+          "type": "object",
+          "required": [
+            "reference"
+          ],
+          "properties": {
+            "declared": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "installed": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "vendored": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "version": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            "legacyScript": {
+              "type": "boolean"
+            },
+            "configured": {
+              "type": "boolean"
+            },
+            "reference": {
+              "type": "string",
+              "description": "The version that wrote the snapshot."
+            },
+            "behind": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lane"
+          }
+        },
+        "red": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "lane": {
+                "type": "string"
+              },
+              "head": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              },
+              "opinion": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "train": {
+          "type": "object",
+          "properties": {
+            "queued": {
+              "type": "array"
+            },
+            "recent": {
+              "type": "array"
+            }
+          }
+        },
+        "bus": {
+          "type": "object",
+          "description": "With --bus: the bus this project uses (its leases are under buses)."
+        }
+      }
+    },
+    "lane": {
+      "type": "object",
+      "required": [
+        "name",
+        "mode",
+        "entryBar",
+        "savings",
+        "misses"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "off",
+            "shadow",
+            "enforce"
+          ]
+        },
+        "why": {
+          "type": "string"
+        },
+        "entryBar": {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "recentMiss": {
+              "type": "boolean"
+            },
+            "daysLeft": {
+              "type": "number"
+            },
+            "verified": {
+              "type": "number"
+            },
+            "verifiedLeft": {
+              "type": "number"
+            },
+            "verifiedRuns": {
+              "type": "number"
+            },
+            "verifiedRunsLeft": {
+              "type": "number"
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "savings": {
+          "type": "object",
+          "properties": {
+            "runs": {
+              "type": "number"
+            },
+            "files": {
+              "type": "number"
+            },
+            "reusableFiles": {
+              "type": "number"
+            },
+            "totalS": {
+              "type": "number"
+            },
+            "reusableS": {
+              "type": "number"
+            },
+            "projectedS": {
+              "type": "number"
+            },
+            "projectedPct": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "auditRate": {
+              "type": "number"
+            }
+          }
+        },
+        "misses": {
+          "type": "object",
+          "properties": {
+            "total": {
+              "type": "number"
+            },
+            "untriaged": {
+              "type": "number"
+            },
+            "hole": {
+              "type": "number"
+            },
+            "flake": {
+              "type": "number"
+            },
+            "rate": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "last": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "lastFullHours": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "seam": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      }
+    },
+    "alarm": {
+      "type": "object",
+      "required": [
+        "severity",
+        "project",
+        "kind",
+        "text"
+      ],
+      "properties": {
+        "severity": {
+          "enum": [
+            "critical",
+            "warn",
+            "info"
+          ]
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "enum": [
+            "probe",
+            "not-installed",
+            "behind",
+            "vendored",
+            "legacy-script",
+            "unconfigured",
+            "suspended",
+            "untriaged",
+            "seam",
+            "full-run",
+            "red-escalated",
+            "broker"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "lane": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "installed": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

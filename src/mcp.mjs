@@ -119,6 +119,13 @@ const READ_TOOLS = [
     annotations: { readOnlyHint: true },
     run: async ({ n }) => (await import('./bus.mjs')).busStatus({ n }),
   },
+  {
+    name: 'fleet_status',
+    description: 'Every project on this machine that uses Tracegate (the fleet registry, `tracegate fleet add`): each one\'s installed tracegate-ci version against this one, its lanes (mode, entry bar, savings, misses and how many are untriaged), recent red runs and merge-train queue, plus this machine\'s broker and load, and the alarms (a lane held by a miss, untriaged misses, a version behind, a vendored copy, an escalated red run). Schema tracegate.fleet/v1. Read it to answer "how are my projects doing" or before work that spans repositories.',
+    inputSchema: { type: 'object', properties: { project: { type: 'string', description: 'Only this project (a registered name or path).' } }, additionalProperties: false },
+    annotations: { readOnlyHint: true },
+    run: async ({ project }) => (await import('./fleet.mjs')).snapshot({ project }),
+  },
 ];
 
 const WRITE_TOOLS = [
