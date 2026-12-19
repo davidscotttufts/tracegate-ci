@@ -381,8 +381,11 @@ const WITNESSES = [
     'if (outBytes > cfg.log.maxBytes) { try {', 'if (false) { try {',
     'broker.log: rotated by size while the broker runs (broker.log.1 exists, broker.log under the cap plus a line)', 'broker.mjs'],
   // An explicit TRACEGATE_HOST wins over the pinned name.
+  // The pin stores the OS name (not a config `hostEnv` one); the mutation drops only the
+  // explicit-name rule, so the pin holds whatever name came first, as before that rule.
   ['explicit-host-wins', 'src/broker/paths.mjs',
-    'if (process.env.TRACEGATE_HOST) return now;', '',
+    ['if (process.env.TRACEGATE_HOST) return now;', 'const osName = resolveHost({ TRACEGATE_TEST_HOSTNAME: process.env.TRACEGATE_TEST_HOSTNAME }).host;'],
+    ['', 'const osName = now;'],
     'rename: an explicit TRACEGATE_HOST wins over the pinned host name', 'broker.mjs'],
   ['protocol-refuses-old-broker', 'src/broker/client.mjs',
     '  if (theirs < need) throw', '  if (false) throw',
