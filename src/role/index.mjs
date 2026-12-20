@@ -36,7 +36,7 @@
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { ctx } from '../config.mjs';
+import { ctx, resolveHost } from '../config.mjs';
 import { openStore } from './stores.mjs';
 
 export const EX = Object.freeze({ OK: 0, USAGE: 2, HELD: 3, FENCED: 4, PREFLIGHT: 5, STORE: 6 });
@@ -59,7 +59,7 @@ function settings() {
   const cfg = c?.roles ?? {};
   const url = process.env.TRACEGATE_ROLES_STORE || cfg.store || null;
   const repo = cfg.repo || (c ? path.basename(path.dirname(c.commonDir ?? path.join(c.root, '.git'))) : null);
-  return { c, cfg, url, repo, host: c?.host ?? (os.hostname().split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_') };
+  return { c, cfg, url, repo, host: c?.host ?? resolveHost(process.env).host };
 }
 
 /** Open the store: `opts.store` (tests) or the configured URL. */

@@ -102,7 +102,8 @@ Uncommitted edits count. Edits inside functions the test never ran don't.
 
 What a recording can't see is the clock, environment variables, the network, and other
 processes. The 72-hour limit, the random audit, and a full run at least once a day cover
-those. The full rules are in [How a decision is made](docs/guide.md#how-a-decision-is-made).
+those. A full run that is red only on files that each pass alone on a quiet machine still
+counts, so one flaky file cannot keep a lane in full runs ([Full runs](docs/guide.md#full-runs)). The full rules are in [How a decision is made](docs/guide.md#how-a-decision-is-made).
 
 ## Commands
 

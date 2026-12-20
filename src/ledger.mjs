@@ -6,7 +6,12 @@
 //   misses-<host>.tsv   one row per MISS
 //   triage-<host>.tsv   one row per triage verdict
 //   reasons-<host>.tsv  one row per select: why files had to run
-//   full-<host>.tsv     one row per complete full run (the backstop reads these)
+//   full-<host>.tsv     one row per complete full run (the backstop reads these); `flaky`
+//                       names the failing files of a red run that still counted (below)
+//   fullred-<host>.tsv  one row per whole-lane run that was red and did NOT count, so
+//                       `status` can say when full runs keep failing (the deadlock)
+//   machines/<key>      the host names this machine has written under (key: a hash of
+//                       its machine id), so `status` can see a renamed machine
 //   escalations-<host>.tsv  one row per Red Reader escalation of a MISS (Phase 1b)
 //   deps-<host>.tsv     one row per lockfile run: what the dependency rule would reuse, and how it went
 //   conductor-<host>.tsv  one row per red run: where fail-first put the first failure
@@ -20,6 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { ctx } from './config.mjs';
+import { machineId, machineKeyOf } from './broker/paths.mjs';
 
 export const ledgerDir = () => ctx().ledger;
 const testDir = (ln, testFile) => path.join(ledgerDir(), 'fp', ln, crypto.createHash('sha256').update(testFile).digest('hex').slice(0, 32));
@@ -88,9 +94,66 @@ function upgradeHeader(f, header) {
   if (old.length >= header.length || old.some((h, i) => h !== header[i])) return;
   writeAtomic(f, header.join('\t') + (nl < 0 ? '\n' : text.slice(nl)));
 }
+// ── host names ───────────────────────────────────────────────────────────────
+// The per-host logs, longest prefix first so `red-opinions-x` is not read as host
+// `opinions-x` of `red-`. An adopter's own per-host logs are not listed: their
+// host names are seen only through machines/.
+export const HOST_LOG_PREFIXES = ['red-opinions-', 'deps-packets-', 'deps-opinions-', 'silence-allow-', 'train-advice-', 'train-outcome-',
+  'shadow-', 'misses-', 'triage-', 'reasons-', 'fullred-', 'full-', 'escalations-', 'red-', 'silenced-', 'green-', 'conductor-', 'deps-', 'seam-'];
+const HOST_LOG_EXT = /\.(tsv|jsonl)$/;
+/** The host name of a per-host log file name, or null. Pure. */
+export function hostOfLog(name) {
+  if (!HOST_LOG_EXT.test(name)) return null;
+  const p = HOST_LOG_PREFIXES.find((x) => name.startsWith(x));
+  return p ? name.slice(p.length).replace(HOST_LOG_EXT, '') || null : null;
+}
+/** Every host name with a per-host log in the ledger: { host: [log prefixes] }. */
+export function ledgerHosts() {
+  const out = {};
+  let names = []; try { names = fs.readdirSync(ledgerDir()); } catch { return out; }
+  for (const n of names) {
+    const h = hostOfLog(n); if (!h) continue;
+    const p = HOST_LOG_PREFIXES.find((x) => n.startsWith(x)).replace(/-$/, '');
+    (out[h] ??= []).includes(p) || out[h].push(p);
+  }
+  return out;
+}
+const machinesDir = () => path.join(ledgerDir(), 'machines');
+let _noted = null;
+/** Note, once per process and ledger, that this machine writes under ctx().host. Never throws. */
+export function noteHost() {
+  const key = `${ledgerDir()}\0${ctx().host}`;
+  if (_noted === key) return; _noted = key;
+  try {
+    const id = machineId(); if (!id) return;
+    const f = path.join(machinesDir(), machineKeyOf(id));
+    let known = []; try { known = fs.readFileSync(f, 'utf8').split('\n').filter(Boolean); } catch { /* first time */ }
+    if (!known.includes(ctx().host)) { fs.mkdirSync(machinesDir(), { recursive: true }); fs.appendFileSync(f, ctx().host + '\n'); }
+  } catch { /* evidence only */ }
+}
+/** The host names this machine has written under (machines/<key>), or []. */
+export function hostAliases() {
+  try { const id = machineId(); if (!id) return []; return fs.readFileSync(path.join(machinesDir(), machineKeyOf(id)), 'utf8').split('\n').filter(Boolean); } catch { return []; }
+}
+/**
+ * Host names in the ledger that are probably THIS machine under another name, with
+ * why: names this machine has written under (machines/), every other name when the
+ * config sets no `sync` (no other machine writes here), and every other name when
+ * the current one has no history at all. [] when there is nothing to say. `hosts`
+ * and `aliases` default to the ledger's; passing them makes it pure.
+ */
+export function otherHostNames({ host = ctx().host, hosts = ledgerHosts(), aliases = hostAliases(), synced = !!ctx().sync } = {}) {
+  const others = Object.keys(hosts).filter((h) => h !== host).sort();
+  if (!others.length) return [];
+  const mine = new Set(aliases);
+  if (!hosts[host]) return others; // no history here, history elsewhere
+  return others.filter((h) => mine.has(h) || !synced);
+}
+
 /** Append one row to this host's `<prefix><host>.tsv`, writing the header first if new. */
 export function appendTsv(prefix, header, values) {
   fs.mkdirSync(ledgerDir(), { recursive: true });
+  noteHost();
   const f = path.join(ledgerDir(), `${prefix}${ctx().host}.tsv`);
   if (!fs.existsSync(f)) fs.writeFileSync(f, header.join('\t') + '\n');
   else upgradeHeader(f, header);
@@ -111,7 +174,12 @@ export function verifiedOf(r) {
 export const MISSES_HEADER = ['at', 'lane', 'head', 'file', 'reason'];
 export const TRIAGE_HEADER = ['at', 'lane', 'file', 'head', 'verdict'];
 export const REASONS_HEADER = ['at', 'lane', 'mode', 'head', 'files', 'must_run', 'top'];
-export const FULL_HEADER = ['at', 'lane', 'head'];
+// `flaky` (added after v0.12.0): the failing files of a red whole-lane run that still
+// counted, because each passed when re-run alone on a quiet machine. Empty: green.
+export const FULL_HEADER = ['at', 'lane', 'head', 'flaky'];
+// A whole-lane run that was red and did not count. Its own prefix, not a column of
+// full-: a reader from before this file would count every full- row as a full run.
+export const FULLRED_HEADER = ['at', 'lane', 'head', 'failing', 'why'];
 // One row per ingest: how much of what the lane loaded the recorder could map.
 export const SEAM_HEADER = ['at', 'lane', 'head', 'unmapped_pct', 'vitest'];
 export const ESCALATIONS_HEADER = ['at', 'lane', 'file', 'head', 'verdict', 'by', 'packet', 'confidence'];
