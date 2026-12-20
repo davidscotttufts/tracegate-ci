@@ -2,8 +2,8 @@
 // Tracegate CLI. See docs/guide.md.
 import fs from 'node:fs';
 import path from 'node:path';
-import { TOOL_DIR, lane } from './config.mjs';
-import { effectiveMode, fullDone, ingest, modeDecision, printSavings, report, select, status, triage } from './predictor.mjs';
+import { TOOL_DIR, ctx, lane, resolveHost } from './config.mjs';
+import { effectiveMode, fullDone, fullRed, head, ingest, modeDecision, printSavings, report, select, status, triage } from './predictor.mjs';
 import { replay } from './replay.mjs';
 import { runLane } from './run.mjs';
 import { sync } from './sync.mjs';
@@ -33,7 +33,9 @@ const USAGE = `usage: tracegate <command> [options]
                                        record footprints of green files
   triage  --lane <l> --file <path> --verdict flake|hole [--head <sha12>]
   replay  --lane <l> --head <commit> --at <iso> [--drop <regex>] [--ignore-lock] [--node <v>] [--out <json>]
-  full-done --lane <l>                 record a complete, green whole-lane run
+  full-done --lane <l> [--packet <id>] record a complete whole-lane run: green, or (with the
+                                       run's red packet) red only on files that passed alone
+                                       on a quiet machine; otherwise logged red, exit 1
   prune   [--dry-run] [--json] [--keep-hours h] [--max-mb n] [--grace-min m] [--budget-s s] [--auto]
                                        remove footprints past the reuse window (and, over the
                                        size cap, the oldest) and blobs no footprint names;
@@ -58,6 +60,15 @@ const USAGE = `usage: tracegate <command> [options]
                                        local merge train: each batch is gated as its exact
                                        merge commit, red batches are bisected, green ones land
                                        by compare-and-swap; pushing is opt-in
+  land-all run [--plan] [--once] [--to <step>] [--exclude n,m] [--no-deploy] [--skip-certify]
+          | resume [--batch b] [--from <step>] [--rerun-full] [--plan] | status [--batch b] [--json]
+          | plan [--batch b] | abandon --batch b
+                                       land EVERY open PR as one batch: one integration branch,
+                                       one gate, one PR (merged by --match-head-commit), one
+                                       deploy, then the next batch. Resumable; stops only for a
+                                       CODE conflict, an unfixable real red or a failed deploy,
+                                       each with \`next:\`. Exit 0 done, 1 stopped, 3 refused
+                                       (docs/land-all.md)
   daemon  tick [--dry-run] [--lane l] [--gate "<cmd>"] [--no-lease] | status [--json]
           | install [--every 20] [--print] [--no-load] | uninstall [--no-load]
                                        work for an idle machine: the nightly full lane, and
@@ -199,7 +210,19 @@ try {
   else if (cmd === 'sync') sync(o);
   else if (cmd === 'bus') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = (await import('./bus.mjs')).bus(process.argv[3], { ...o, _id: id }); }
   else if (cmd === 'triage') triage(o);
-  else if (cmd === 'full-done') fullDone(o);
+  else if (cmd === 'full-done') {
+    // With --packet: a gate that ran the lane itself records a red full run only when
+    // its red packet shows every failure passed alone on a quiet machine (red.mjs).
+    if (o.packet && o.packet !== true) {
+      const { fullRunCounts, readPacket } = await import('./red.mjs');
+      const ln = lane(o.lane); const p = readPacket(o.packet); const H = head();
+      const v = p.lane !== ln.name ? { ok: false, why: `packet ${p.id} is for lane ${p.lane}`, files: [] }
+        : !(p.head === H || H.startsWith(p.head)) ? { ok: false, why: `packet ${p.id} is at ${String(p.head).slice(0, 12)}, HEAD is ${H.slice(0, 12)}`, files: [] }
+          : fullRunCounts(p);
+      if (v.ok) fullDone({ lane: ln.name, flaky: v.files });
+      else { fullRed({ lane: ln.name, failing: v.files, why: v.why }); process.exitCode = 1; }
+    } else fullDone(o);
+  }
   else if (cmd === 'prune') process.exitCode = (await import('./prune.mjs')).pruneCli(o);
   else if (cmd === 'replay') replay(o);
   else if (cmd === 'red') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; (await import('./red.mjs')).red(process.argv[3], { ...o, _id: id }); }
@@ -208,6 +231,7 @@ try {
   else if (cmd === 'attest') process.exitCode = (await import('./attest.mjs')).attestCli(o);
   else if (cmd === 'verify') { const c = process.argv[3] && !process.argv[3].startsWith('--') ? process.argv[3] : undefined; process.exitCode = (await import('./attest.mjs')).verifyCli({ ...o, commit: c }); }
   else if (cmd === 'train') process.exitCode = (await import('./train.mjs')).train(process.argv[3], o);
+  else if (cmd === 'land-all') process.exitCode = (await import('./landall.mjs')).landAll(process.argv[3], o);
   else if (cmd === 'daemon') process.exitCode = (await import('./daemon.mjs')).daemon(process.argv[3], o);
   else if (cmd === 'conductor') (await import('./conductor.mjs')).conductor(process.argv[3], o);
   else if (cmd === 'run') process.exitCode = runLane(o, rest);
@@ -236,7 +260,7 @@ try {
     if (!id || id.startsWith('--')) throw new Error('broker release: give a job id, e.g. `tracegate broker release j42 --force`');
     if (o.force !== true) { console.error(`tracegate broker release: this takes ${id} away from a holder that may still be working; pass --force to do it (see \`tracegate queue\`)`); process.exit(2); }
     const os = await import('node:os');
-    const by = { user: (() => { try { return os.userInfo().username; } catch { return process.env.USER ?? '?'; } })(), pid: process.pid, host: os.hostname().split('.')[0] };
+    const by = { user: (() => { try { return os.userInfo().username; } catch { return process.env.USER ?? '?'; } })(), pid: process.pid, host: (() => { try { return ctx().host; } catch { return resolveHost(process.env).host; } })() };
     const r = await (await import('./broker/client.mjs')).call({ op: 'force-release', id, force: true, by }, { autostart: false });
     console.log(`tracegate broker: released ${r.id ?? id} (holder pid ${r.holderPid ?? '?'}), asked by ${by.user}`);
   } else if (cmd === 'fleet') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = await (await import('./fleet.mjs')).fleet(process.argv[3], o, id); }

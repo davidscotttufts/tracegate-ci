@@ -2,7 +2,62 @@
 
 ## Unreleased
 
+Behaviour changes (read before upgrading):
+- **A red full run can count as complete.** A lane runs whole when its last complete full
+  run is over `fullRunMaxHours` (24) old, and until now only a green one counted. One
+  flaky file that failed every full run, and passed when re-run alone, kept a lane in full
+  runs indefinitely (measured in an adopter on 2026-12-06: no full run counted for 67 h, and
+  every gate was a ~2 h full run instead of 9–25 min under `enforce`). A whole-lane run at
+  HEAD's exact tree now counts when every failing file was re-run alone by the run's own
+  re-check and passed on a quiet machine (class `unexplained-pass-alone`). The run stays
+  red, nothing is triaged, and the failing files' footprints are dropped as before.
+  `real`, `unchecked`, `load` (contended), a crash, the silence guard or a file with no
+  result never count. `full-<host>.tsv` gains a trailing `flaky` column; old rows read as
+  green. A red run that does not count is logged in the new `fullred-<host>.tsv` (synced).
+- **The full-run deadlock is visible.** After two red full runs in a row, `status` and the
+  gate's "running the FULL lane" line say `N consecutive full runs red since <date>;
+  enforce held off; failing: <files>`.
+- **Host names.** Per-host log names come from `TRACEGATE_HOST`, then the first set
+  variable the new config key `hostEnv` names, then `os.hostname()` without its domain
+  (measured: a network renamed a Mac "MacBook-Pro-48" → "Mac", splitting its history).
+  `status` prints the name and its source, and warns `ledger has history under other host
+  names: …` when the current name has none and another has, or when another name is this
+  machine's (`machines/<key>` in the ledger records the names it wrote under; without
+  `sync` in the config every other name is). The broker's pinned name is unchanged.
+
 Added:
+- `tracegate full-done --lane <l> --packet <id>`: records a red whole-lane run from its red
+  packet under the same rule, for gates that run the lane themselves; refused (logged red,
+  exit 1) otherwise.
+- `fullRunCounts(packet)` (red.mjs), `fullRed`, `fullRedStreak`, `streakLine`
+  (predictor.mjs) and `resolveHost` (config.mjs). New tests `test/fullrun.mjs` and
+  `test/host.mjs`, and six sabotage witnesses for them.
+- **`tracegate land-all`** lands every open PR of the host repository as one batch, then
+  starts the next batch (docs/land-all.md). Its subcommands are `run`, `resume`
+  (`--from <step>`), `status`, `plan` (also `run --plan`) and `abandon`. It runs ten
+  resumable steps:
+  - **inventory**: pins each head in `.tracegate/land/<batch>/batch.tsv`, leaving out
+    drafts and held PRs.
+  - **integrate**: merges every PR into a `land/<date>` integration worktree. List-like
+    files are merged by union and JSON by key, and every unioned `.ts`/`.tsx`/`.json` file
+    is parsed. Generated files take "ours", and any other conflict stops with
+    `CODE: <file>`.
+  - **regenerate**: runs the generators and the admission checks.
+  - **gate-quick**: runs the quick gate.
+  - **gate-full**: runs the full gate once. Each red file is handled by its red-packet
+    class: `real` is auto-fixed or stops, `load` is recorded.
+  - **land**: opens one PR, merges it with `--match-head-commit`, and closes the batched
+    PRs whose heads moved only by a merge of main, plus exact duplicates.
+  - **deploy**: deploys and runs the verifier.
+  - **cleanup**: removes only what the batch created.
+  - **report**: prints one block that names every evidence gap.
+  - **loop**: starts the next batch.
+
+  The host's generators, checks, gates, auto-fixers and deploy steps are set in a new
+  `landAll` config block. Hard limits are enforced in code: no force push, no deleting
+  what another session created, no `--delete-branch` on a stacked PR, no draft merged,
+  and no `--set-*` env or secret flags on a deploy. Tests: `test/landall.mjs`.
+- `tracegate-ci/red` exports `allPackets`.
 - **The fleet** (guide: "Fleet"). `tracegate fleet add | remove | list | scan` keeps a
   registry of the projects on a machine that use Tracegate; `tracegate fleet status
   [--json]` reads each one (in its own process, read-only) and adds this machine's broker
