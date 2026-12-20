@@ -32,6 +32,32 @@ Added:
 - `fullRunCounts(packet)` (red.mjs), `fullRed`, `fullRedStreak`, `streakLine`
   (predictor.mjs) and `resolveHost` (config.mjs). New tests `test/fullrun.mjs` and
   `test/host.mjs`, and six sabotage witnesses for them.
+- **`tracegate land-all`** lands every open PR of the host repository as one batch, then
+  starts the next batch (docs/land-all.md). Its subcommands are `run`, `resume`
+  (`--from <step>`), `status`, `plan` (also `run --plan`) and `abandon`. It runs ten
+  resumable steps:
+  - **inventory**: pins each head in `.tracegate/land/<batch>/batch.tsv`, leaving out
+    drafts and held PRs.
+  - **integrate**: merges every PR into a `land/<date>` integration worktree. List-like
+    files are merged by union and JSON by key, and every unioned `.ts`/`.tsx`/`.json` file
+    is parsed. Generated files take "ours", and any other conflict stops with
+    `CODE: <file>`.
+  - **regenerate**: runs the generators and the admission checks.
+  - **gate-quick**: runs the quick gate.
+  - **gate-full**: runs the full gate once. Each red file is handled by its red-packet
+    class: `real` is auto-fixed or stops, `load` is recorded.
+  - **land**: opens one PR, merges it with `--match-head-commit`, and closes the batched
+    PRs whose heads moved only by a merge of main, plus exact duplicates.
+  - **deploy**: deploys and runs the verifier.
+  - **cleanup**: removes only what the batch created.
+  - **report**: prints one block that names every evidence gap.
+  - **loop**: starts the next batch.
+
+  The host's generators, checks, gates, auto-fixers and deploy steps are set in a new
+  `landAll` config block. Hard limits are enforced in code: no force push, no deleting
+  what another session created, no `--delete-branch` on a stacked PR, no draft merged,
+  and no `--set-*` env or secret flags on a deploy. Tests: `test/landall.mjs`.
+- `tracegate-ci/red` exports `allPackets`.
 
 ## 0.14.0 (2026-12-16)
 

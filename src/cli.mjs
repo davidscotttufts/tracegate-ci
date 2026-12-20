@@ -60,6 +60,15 @@ const USAGE = `usage: tracegate <command> [options]
                                        local merge train: each batch is gated as its exact
                                        merge commit, red batches are bisected, green ones land
                                        by compare-and-swap; pushing is opt-in
+  land-all run [--plan] [--once] [--to <step>] [--exclude n,m] [--no-deploy] [--skip-certify]
+          | resume [--batch b] [--from <step>] [--rerun-full] [--plan] | status [--batch b] [--json]
+          | plan [--batch b] | abandon --batch b
+                                       land EVERY open PR as one batch: one integration branch,
+                                       one gate, one PR (merged by --match-head-commit), one
+                                       deploy, then the next batch. Resumable; stops only for a
+                                       CODE conflict, an unfixable real red or a failed deploy,
+                                       each with \`next:\`. Exit 0 done, 1 stopped, 3 refused
+                                       (docs/land-all.md)
   daemon  tick [--dry-run] [--lane l] [--gate "<cmd>"] [--no-lease] | status [--json]
           | install [--every 20] [--print] [--no-load] | uninstall [--no-load]
                                        work for an idle machine: the nightly full lane, and
@@ -205,6 +214,7 @@ try {
   else if (cmd === 'attest') process.exitCode = (await import('./attest.mjs')).attestCli(o);
   else if (cmd === 'verify') { const c = process.argv[3] && !process.argv[3].startsWith('--') ? process.argv[3] : undefined; process.exitCode = (await import('./attest.mjs')).verifyCli({ ...o, commit: c }); }
   else if (cmd === 'train') process.exitCode = (await import('./train.mjs')).train(process.argv[3], o);
+  else if (cmd === 'land-all') process.exitCode = (await import('./landall.mjs')).landAll(process.argv[3], o);
   else if (cmd === 'daemon') process.exitCode = (await import('./daemon.mjs')).daemon(process.argv[3], o);
   else if (cmd === 'conductor') (await import('./conductor.mjs')).conductor(process.argv[3], o);
   else if (cmd === 'run') process.exitCode = runLane(o, rest);

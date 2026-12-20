@@ -117,6 +117,7 @@ counts, so one flaky file cannot keep a lane in full runs ([Full runs](docs/guid
 | `tracegate lease` | Run a command when the machine has room for it. |
 | `tracegate pr` | The per-PR bar: run what a branch can affect, and post `local/pr-bar` on its head. |
 | `tracegate train` | Gate a queue of branches and land the green ones. |
+| `tracegate land-all` | Land every open PR as one batch: one integration branch, one gate, one PR, one deploy, then the next batch. |
 | `tracegate daemon` | Run full lanes at night and pre-test queued branches. |
 | `tracegate prune` | Keep the ledger's cache bounded. `--dry-run` shows what would go. Never touches the logs. |
 | `tracegate bus` | See what another machine is gating or deploying. |
@@ -188,6 +189,40 @@ owner/name` names the repository when the remote doesn't.
 The bar runs under one broker lease of class `pr` (priority 40, below a gate), so it waits
 its turn on a busy machine; `--tokens n` sizes it (default 2) and `--no-lease` skips it.
 It records nothing: a PR bar is not a lane run and never counts toward the entry bar.
+
+## Land every open PR: tracegate land-all
+
+`tracegate land-all run` is for "merge and deploy all the PRs, now". It runs ten steps:
+
+1. Pins the head of every open PR that is not a draft or held.
+2. Merges them all into one `land/<date>` branch. Changelogs, catalogs and test arrays
+   are merged by union and then parsed, and generated files take "ours".
+3. Regenerates derived files and runs the admission checks.
+4. Runs the quick gate.
+5. Runs the full gate once. It uses the red packets' `real`/`load` classes to fix or
+   record each red.
+6. Lands one PR with `--match-head-commit`.
+7. Deploys and runs the verifier.
+8. Cleans up what it created.
+9. Prints one honest report.
+10. Starts the next batch.
+
+```sh
+npx tracegate land-all run --plan   # what each step would do; touches nothing
+npx tracegate land-all run          # do it
+npx tracegate land-all resume       # carry on after a stop
+npx tracegate land-all status
+```
+
+Every step can be resumed. It stops only for a `CODE:` conflict, a `real` red no
+auto-fixer clears, or a failed deploy or verifier, and each stop prints
+`next: <command>`. The host's generators, checks, gates, fixers and deploy steps are set
+in a `landAll` block in `tracegate.config.json`.
+
+Some limits hold in this mode too. It never force-pushes. It never deletes a branch or
+worktree it did not create. It never uses `--delete-branch` on a PR another PR is stacked
+on, and never merges a draft. It refuses deploy commands that set or clear env vars or
+secrets. See [docs/land-all.md](docs/land-all.md).
 
 ## What else is in the box
 
