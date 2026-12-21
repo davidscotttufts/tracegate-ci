@@ -51,6 +51,16 @@ test runs on this machine so they do not starve each other.
   lease from another machine means it is busy: tell the person, and don't start a deploy
   on top of it. A `STALE` lease is not busy.
 
+## Across projects
+
+- `npx tracegate fleet status` (or the `fleet_status` MCP tool) reads every project
+  registered on this machine: its tracegate-ci version against the newest one here, each
+  lane's mode and misses, red runs, the train and the broker. Read it when asked how the
+  projects stand, and before you raise a lane or upgrade tracegate-ci in one. It only
+  reads; it changes nothing.
+- `npx tracegate floor` opens the same picture as a dashboard in the browser, when the
+  person has hyvefloor installed.
+
 ## What you must not do
 
 - Don't turn a red into a green by editing tests. That includes adding `.skip`, `.only` or

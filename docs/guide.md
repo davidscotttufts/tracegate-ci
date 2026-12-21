@@ -708,7 +708,7 @@ grant, preempt, add or remove a job.
 
 - Read tools: `queue_status`, `explain_job`, `history`, `machine_load`, `lane_mode`,
   `red_runs`, `read_red`, `red_verdict`, `deps_runs`, `read_deps`, `savings`, `report_card`,
-  `train_status`, `bus_status`.
+  `train_status`, `bus_status`, `fleet_status`.
 - With `--allow-write`: `cancel_queued` (queued jobs only), `annotate_red` and
   `annotate_deps` (opinions that can only make things stricter), and `train_add`.
 
@@ -1032,6 +1032,50 @@ described in the README: [Per-PR bar](../README.md#per-pr-bar-tracegate-pr) and
 [Roles](../README.md#roles), with the design in [design/roles.md](design/roles.md).
 `tracegate version` (or `--version`) prints the installed version, and `tracegate --help`
 lists every command and flag.
+
+## Fleet
+
+Everything else here works on one repository. The fleet is the view across all of them on
+a machine.
+
+```sh
+tracegate fleet scan ~/dev --add     # register every repo there that uses Tracegate
+tracegate fleet add ../other-repo    # or one at a time (--name to rename)
+tracegate fleet list
+tracegate fleet status               # each project, then the alarms
+tracegate fleet status --json        # schema tracegate.fleet/v1 (docs/fleet-snapshot.schema.json)
+tracegate fleet remove other-repo    # unregister; the project is untouched
+```
+
+`scan` registers main checkouts (not linked worktrees) that have a `tracegate.config.json`,
+a dependency on `tracegate-ci`, or a vendored copy in `scripts/vendor/tracegate-ci`. The
+registry is `~/.config/tracegate/fleet.json` (`$XDG_CONFIG_HOME`, or `TRACEGATE_FLEET` for
+another file).
+
+`status` runs `tracegate fleet probe` in each project, in its own process with a time limit,
+so one broken project is a row with an error and the rest still read. A probe only reads:
+the project's installed, declared and vendored versions, its git branch, head and GitHub
+slug, and for each lane the config names (or that has recorded runs) the mode and why, the
+entry bar, savings, misses and how many are untriaged, the last full run and the seam; then
+its recent red runs and merge-train queue. The machine's broker and load come from the
+broker if it is running (never started for this). Nothing goes over the network; `--bus`
+also reads the release bus of each project that configures one.
+
+Alarms, most severe first:
+
+| Severity | Kind | When |
+|---|---|---|
+| critical | `suspended` | a recent miss holds a lane in shadow (triage it) |
+| warn | `untriaged`, `seam`, `behind`, `red-escalated`, `probe` | misses not triaged, a degraded seam, an installed version older than this one, a red run an agent escalated, a project that could not be read |
+| info | `not-installed`, `vendored`, `legacy-script`, `unconfigured`, `full-run`, `broker` | declared but not installed in this checkout, a vendored copy or the old `scripts/tracegate.mjs` still there, no config, no full run in 48 hours, no broker running |
+
+`status` exits 1 when there is a critical alarm, so a script can check the fleet. Agents
+read the same snapshot with the MCP tool `fleet_status`.
+
+`tracegate floor` serves the fleet as a 3D floor and a dashboard in the browser. The
+dashboard is a separate program, hyvefloor, so Tracegate keeps no dependencies: it is
+found at `--dir <clone>`, `$TRACEGATE_FLOOR_DIR`, or as `hyvefloor` on the PATH, and is
+started with `HYVEFLOOR_TRACEGATE` set to this CLI, which it uses to read the fleet.
 
 ## Testing and releasing
 

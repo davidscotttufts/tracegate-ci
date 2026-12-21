@@ -58,6 +58,14 @@ Added:
   what another session created, no `--delete-branch` on a stacked PR, no draft merged,
   and no `--set-*` env or secret flags on a deploy. Tests: `test/landall.mjs`.
 - `tracegate-ci/red` exports `allPackets`.
+- **The fleet** (guide: "Fleet"). `tracegate fleet add | remove | list | scan` keeps a
+  registry of the projects on a machine that use Tracegate; `tracegate fleet status
+  [--json]` reads each one (in its own process, read-only) and adds this machine's broker
+  and load and the alarms: a lane a miss holds, untriaged misses, a degraded seam, a version
+  behind this one, a vendored copy or the old predictor still in place, an escalated red
+  run. `--json` is a versioned contract, `tracegate.fleet/v1`
+  (docs/fleet-snapshot.schema.json). The MCP tool `fleet_status` returns the same.
+- **`tracegate floor`** starts the hyvefloor dashboard (a separate program) on the fleet.
 
 ## 0.14.0 (2026-12-16)
 

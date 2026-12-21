@@ -137,6 +137,23 @@ Broker (one queue for the machine's CI work; see docs/design/broker.md):
                                        logged with who asked and the holder's pid
   mcp     [--allow-write]              Model Context Protocol server (stdio) for agents
 
+Fleet (every project on this machine that uses Tracegate; see docs/fleet.md):
+  fleet   add [<path>] [--name n] | remove <name|path> | list [--json]
+          | scan [<dir>] [--add] [--json]
+                                       the registry (~/.config/tracegate/fleet.json): scan finds
+                                       repos with a config, a dependency or a vendored copy
+  fleet   status [--json] [--project p] [--bus]
+                                       each project's version, lanes (mode, entry bar, savings,
+                                       misses), red runs and train queue, this machine's broker,
+                                       and the alarms; --json is schema tracegate.fleet/v1.
+                                       Read-only; --bus also reads the release bus. Exit 1 on a
+                                       critical alarm
+  fleet   probe [--bus]                one project's part of the snapshot, as JSON (status runs
+                                       it in each project, in its own process)
+  floor   [--dir <hyvefloor clone>] [--port p]
+                                       the fleet as a 3D floor in the browser (hyvefloor, a
+                                       separate program: --dir, $TRACEGATE_FLOOR_DIR or on PATH)
+
 --lane may be omitted when the config has exactly one lane.`;
 
 function parse(argv) {
@@ -246,7 +263,9 @@ try {
     const by = { user: (() => { try { return os.userInfo().username; } catch { return process.env.USER ?? '?'; } })(), pid: process.pid, host: (() => { try { return ctx().host; } catch { return resolveHost(process.env).host; } })() };
     const r = await (await import('./broker/client.mjs')).call({ op: 'force-release', id, force: true, by }, { autostart: false });
     console.log(`tracegate broker: released ${r.id ?? id} (holder pid ${r.holderPid ?? '?'}), asked by ${by.user}`);
-  } else if (cmd === 'mcp') await (await import('./mcp.mjs')).mcp(o);
+  } else if (cmd === 'fleet') { const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = await (await import('./fleet.mjs')).fleet(process.argv[3], o, id); }
+  else if (cmd === 'floor') process.exitCode = await (await import('./fleet.mjs')).floorCli(o);
+  else if (cmd === 'mcp') await (await import('./mcp.mjs')).mcp(o);
   else { console.error(USAGE); process.exit(cmd === undefined || cmd === 'help' || cmd === '--help' ? 0 : 2); }
 } catch (e) {
   console.error(`tracegate ${cmd}: ${e.message}`);
