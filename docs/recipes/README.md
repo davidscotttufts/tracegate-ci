@@ -9,3 +9,4 @@ Tracegate decides which tests a change needs, queues the machine's test runs, an
 | [Parallel agents in worktrees](worktrees.md) (Conductor, claude-squad, container-use) | Isolates agent sessions | One queue and one ledger shared by every worktree |
 | [A `bin/ci` for TypeScript](bin-ci.md) | Rails 8.1's local CI script, as a pattern | The same one-command local CI, with evidence behind each skip |
 | [A first lane](first-lane.md) | Your gate script, unchanged | A short run of the likeliest reds before it, so a red costs minutes instead of the whole gate |
+| [Landing a backlog that conflicts with itself](backlog-landing.md) | `tracegate land-all`, or plain `git merge` one PR at a time with a resolver per conflict class | The checks on the combined tree: first lane, leases, and a ledger of what passed |
