@@ -1,8 +1,8 @@
 # Tracegate report card
 
-Generated 2026-11-03T00:09:55.767Z on `MacBook-Pro-48` from the ledger's append-only logs.
+Generated 2026-11-03T00:09:55.767Z on `MacBook-Pro-2` from the ledger's append-only logs.
 
-Source: openwop-app, a private repository, lanes `backend` and `frontend`. Test paths and commit prefixes are redacted; every number is as generated. On 2026-11-02 the backend's 52 untriaged misses were triaged by re-running each file alone, three times, at the commit where it missed: 51 passed every time (flake) and 1 failed every time (a hole: a test whose result depends on git history, which the recorder can't see). The frontend's last untriaged miss was re-run the same way and passed every time (flake).
+Source: a private monorepo (the project Tracegate was built in), lanes `backend` and `frontend`. Test paths and commit prefixes are redacted; every number is as generated. On 2026-11-02 the backend's 52 untriaged misses were triaged by re-running each file alone, three times, at the commit where it missed: 51 passed every time (flake) and 1 failed every time (a hole: a test whose result depends on git history, which the recorder can't see). The frontend's last untriaged miss was re-run the same way and passed every time (flake).
 
 ## Lane `backend`
 
