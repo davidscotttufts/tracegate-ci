@@ -59,7 +59,7 @@ test runs on this machine so they do not starve each other.
   projects stand, and before you raise a lane or upgrade tracegate-ci in one. It only
   reads; it changes nothing.
 - `npx tracegate floor` opens the same picture as a dashboard in the browser, when the
-  person has hyvefloor installed.
+  person has Tracegate UI installed.
 
 ## What you must not do
 

@@ -32,9 +32,10 @@ They differ in three ways that matter:
 
 ## What already reads both
 
-hyvefloor reads `queue.json` and falls back to `state.json`, mapping each lease to an `active` entry,
-and maps tracegate's `start`/`end` events to the work they name (hyvefloor `collector/remote.mjs`,
-`queueFromTracegateState`). So a machine on either bus shows on the floor today.
+The dashboard maps each tracegate lease to an `active` entry and tracegate's `start`/`end` events
+to the work they name ([Tracegate UI](https://github.com/davidscotttufts/tracegate-ui)'s
+`collector/bus.mjs`, `queueFromTracegateState`, which reads `tracegate bus status --json`). So a
+machine on the bus shows on the floor.
 
 ## Proposal
 
@@ -70,7 +71,7 @@ and is never merged by hand.
 ## Decisions (2026-12-19, by the person who owns both)
 
 - **No shared `queue.json`: Step A only, for now.** tracegate keeps its leases in its own record under
-  its own prefix of the same bucket, and the two are only *read* together (hyvefloor already does;
+  its own prefix of the same bucket, and the two are only *read* together (the dashboard already does;
   Step A gives tracegate the same view). Step B is not taken: tracegate would be writing into the
   record openwop-app's trains and deploys depend on, and a separate prefix gives the same combined
   picture and is easy to undo.
