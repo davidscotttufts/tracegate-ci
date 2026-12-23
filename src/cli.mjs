@@ -150,8 +150,8 @@ Fleet (every project on this machine that uses Tracegate; see docs/fleet.md):
                                        critical alarm
   fleet   probe [--bus]                one project's part of the snapshot, as JSON (status runs
                                        it in each project, in its own process)
-  floor   [--dir <hyvefloor clone>] [--port p]
-                                       the fleet as a 3D floor in the browser (hyvefloor, a
+  floor   [--dir <tracegate-ui clone>] [--port p]
+                                       the fleet as a 3D floor in the browser (Tracegate UI, a
                                        separate program: --dir, $TRACEGATE_FLOOR_DIR or on PATH)
 
 --lane may be omitted when the config has exactly one lane.`;

@@ -124,7 +124,7 @@ counts, so one flaky file cannot keep a lane in full runs ([Full runs](docs/guid
 | `tracegate attest` / `verify` | Sign, and check, what was tested on a commit. |
 | `tracegate mcp` | The MCP server for agents. |
 | `tracegate fleet` | Every project on this machine that uses Tracegate, in one view: versions, lanes, misses, red runs, trains, alarms. |
-| `tracegate floor` | The fleet as a 3D floor in the browser (needs hyvefloor, a separate program). |
+| `tracegate floor` | The fleet as a 3D floor in the browser (needs [Tracegate UI](https://github.com/davidscotttufts/tracegate-ui), a separate program). |
 
 `tracegate --help` lists every command and flag.
 

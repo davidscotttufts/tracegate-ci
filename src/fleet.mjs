@@ -255,8 +255,9 @@ export function alarms(snap) {
 }
 
 // ── `tracegate floor`: the fleet as a 3D floor ───────────────────────────────
-// The dashboard is a separate program (hyvefloor), so Tracegate keeps no dependencies.
-// It is found at --dir, $TRACEGATE_FLOOR_DIR, or as the `hyvefloor` command on PATH.
+// The dashboard is a separate program, Tracegate UI (github.com/davidscotttufts/tracegate-ui),
+// so Tracegate keeps no dependencies. It is found at --dir, $TRACEGATE_FLOOR_DIR, or as the
+// `tracegate-ui` command on PATH, and is started with TRACEGATE_UI_TRACEGATE set to this CLI.
 export function findFloor(o = {}) {
   const dir = o.dir && o.dir !== true ? o.dir : process.env.TRACEGATE_FLOOR_DIR;
   if (dir) {
@@ -265,7 +266,7 @@ export function findFloor(o = {}) {
     return { cmd: process.execPath, args: [server] };
   }
   for (const d of (process.env.PATH ?? '').split(path.delimiter)) {
-    const bin = path.join(d, 'hyvefloor');
+    const bin = path.join(d, 'tracegate-ui');
     if (d && fs.existsSync(bin)) return { cmd: bin, args: [] };
   }
   return null;
@@ -273,11 +274,11 @@ export function findFloor(o = {}) {
 async function floor(o) {
   const f = findFloor(o);
   if (!f) {
-    console.error('tracegate floor: the dashboard is not installed. It is a separate program, hyvefloor:\n  clone it, `npm link` in it (puts `hyvefloor` on PATH), or point at it: tracegate floor --dir <clone>\nThen `tracegate floor` serves this fleet at http://127.0.0.1:4777/?view=dashboard');
+    console.error('tracegate floor: the dashboard is not installed. It is a separate program, Tracegate UI\n  (https://github.com/davidscotttufts/tracegate-ui): clone it and `npm link` in it (puts `tracegate-ui` on PATH),\n  or point at a clone: tracegate floor --dir <clone>\nThen `tracegate floor` serves this fleet at http://127.0.0.1:4777/?view=dashboard');
     return 3;
   }
   const { spawn } = await import('node:child_process');
-  const env = { ...process.env, HYVEFLOOR_TRACEGATE: CLI, ...(o.port && o.port !== true ? { PORT: String(o.port) } : {}) };
+  const env = { ...process.env, TRACEGATE_UI_TRACEGATE: CLI, ...(o.port && o.port !== true ? { PORT: String(o.port) } : {}) };
   const child = spawn(f.cmd, f.args, { stdio: 'inherit', env });
   return await new Promise((res) => child.on('exit', (code) => res(code ?? 0)));
 }

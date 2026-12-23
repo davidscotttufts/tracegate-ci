@@ -153,7 +153,7 @@ check('floor --dir runs its server.mjs with this node', F.findFloor({ dir: path.
 {
   let code = 0, err = '';
   try { execFileSync(process.execPath, [path.join(PKG, 'src', 'cli.mjs'), 'floor'], { encoding: 'utf8', env: { ...process.env, PATH: '/nonexistent' }, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { code = e.status; err = String(e.stderr); }
-  check('floor with no dashboard installed says how to get one, and exits 3', code === 3 && /hyvefloor/.test(err), `${code} ${err}`);
+  check('floor with no dashboard installed says how to get one, and exits 3', code === 3 && /tracegate-ui/.test(err), `${code} ${err}`);
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

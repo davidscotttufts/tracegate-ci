@@ -65,7 +65,7 @@ Added:
   behind this one, a vendored copy or the old predictor still in place, an escalated red
   run. `--json` is a versioned contract, `tracegate.fleet/v1`
   (docs/fleet-snapshot.schema.json). The MCP tool `fleet_status` returns the same.
-- **`tracegate floor`** starts the hyvefloor dashboard (a separate program) on the fleet.
+- **`tracegate floor`** starts the [Tracegate UI](https://github.com/davidscotttufts/tracegate-ui) dashboard (a separate program) on the fleet.
 
 ## 0.14.0 (2026-12-16)
 
