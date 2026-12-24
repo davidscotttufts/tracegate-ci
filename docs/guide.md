@@ -1074,7 +1074,7 @@ read the same snapshot with the MCP tool `fleet_status`.
 
 `tracegate floor` serves the fleet as a 3D floor and a dashboard in the browser. The
 dashboard is a separate program, [Tracegate UI](https://github.com/davidscotttufts/tracegate-ui),
-so Tracegate keeps no dependencies: it is found at `--dir <clone>`, `$TRACEGATE_FLOOR_DIR`, or
+so Tracegate keeps no dependencies. Install it with `npm i -g tracegate-ui`. It is found at `--dir <clone>`, `$TRACEGATE_FLOOR_DIR`, or
 as `tracegate-ui` on the PATH, and is started with `TRACEGATE_UI_TRACEGATE` set to this CLI,
 which it uses to read the fleet, the bus and attestations.
 
