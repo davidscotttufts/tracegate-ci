@@ -41,7 +41,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Sabotage and the end-to-end take about an hour on Linux and longer on macOS.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
