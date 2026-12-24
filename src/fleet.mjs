@@ -275,7 +275,7 @@ export function findFloor(o = {}) {
 async function floor(o) {
   const f = findFloor(o);
   if (!f) {
-    console.error('tracegate floor: the dashboard is not installed. It is a separate program, Tracegate UI\n  (https://github.com/davidscotttufts/tracegate-ui): clone it and `npm link` in it (puts `tracegate-ui` on PATH),\n  or point at a clone: tracegate floor --dir <clone>\nThen `tracegate floor` serves this fleet at http://127.0.0.1:4777/?view=dashboard');
+    console.error('tracegate floor: the dashboard is not installed. It is a separate program, Tracegate UI:\n  npm i -g tracegate-ui   (or point at a clone: tracegate floor --dir <clone>)\nThen `tracegate floor` serves this fleet at http://127.0.0.1:4777/?view=dashboard');
     return 3;
   }
   const { spawn } = await import('node:child_process');
