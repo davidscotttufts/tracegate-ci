@@ -19,7 +19,7 @@ Behaviour changes (read before upgrading):
   enforce held off; failing: <files>`.
 - **Host names.** Per-host log names come from `TRACEGATE_HOST`, then the first set
   variable the new config key `hostEnv` names, then `os.hostname()` without its domain
-  (measured: a network renamed a Mac "MacBook-Pro-48" → "Mac", splitting its history).
+  (measured: a network renamed a Mac "MacBook-Pro-2" → "Mac", splitting its history).
   `status` prints the name and its source, and warns `ledger has history under other host
   names: …` when the current name has none and another has, or when another name is this
   machine's (`machines/<key>` in the ledger records the names it wrote under; without
@@ -195,7 +195,7 @@ Fixed:
 Fixed:
 - `tracegate doctor --canary` records a test under the lane's `src` first. It took the
   first tracked test-shaped file, so a Playwright `e2e/*.spec.ts` beside Vitest unit tests
-  was chosen and the canary reported "nothing recorded" for a healthy recorder (openwop-app's
+  was chosen and the canary reported "nothing recorded" for a healthy recorder (the adopter's
   frontend lane, 2026-12-02). No test under `src` falls back to the first in the lane.
 
 ## 0.11.0 (2026-12-02)

@@ -126,10 +126,10 @@ export const hostNameOf = (h) => (String(h ?? '').split('.')[0] || 'host').repla
  *   1. TRACEGATE_HOST, an explicit choice;
  *   2. the first set variable among the config's `hostEnv` (a name or a list of
  *      names), so an adopter can reuse a host name it already pins elsewhere, e.g.
- *      `"hostEnv": "OPENWOP_RELEASE_BUS_HOST"`;
+ *      `"hostEnv": "MY_BUS_HOST"`;
  *   3. os.hostname() without its domain suffix.
  * Every value goes through hostNameOf. The OS name alone is not stable: a network
- * can rename a Mac ("MacBook-Pro-48" one day, "Mac" the next; MEASURED 2026-12-06),
+ * can rename a Mac ("MacBook-Pro-2" one day, "Mac" the next; MEASURED 2026-12-06),
  * which splits one machine's history across two file names. Pure over its inputs.
  */
 export function resolveHost(env = process.env, cfg = {}) {
