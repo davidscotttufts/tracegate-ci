@@ -20,14 +20,17 @@ const { hostOfLog, otherHostNames } = await import('../src/ledger.mjs');
 
 // ── resolution order ────────────────────────────────────────────────────────
 const cfg = { hostEnv: ['MY_BUS_HOST', 'OTHER_HOST'] };
-const osName = hostNameOf(os.hostname());
+const osName = resolveHost({}, {}).host;
 check('order: TRACEGATE_HOST wins over everything', resolveHost({ TRACEGATE_HOST: 'pinned', MY_BUS_HOST: 'bus', TRACEGATE_TEST_HOSTNAME: 'os' }, cfg).host === 'pinned' && resolveHost({ TRACEGATE_HOST: 'pinned' }, cfg).from === 'TRACEGATE_HOST');
 check('order: then the first set variable the config\'s hostEnv names', (() => { const r = resolveHost({ MY_BUS_HOST: 'MacBook-Pro-2', OTHER_HOST: 'x', TRACEGATE_TEST_HOSTNAME: 'Mac' }, cfg); return r.host === 'MacBook-Pro-2' && r.from === 'MY_BUS_HOST'; })());
 check('order: ...skipping an unset or empty one', resolveHost({ MY_BUS_HOST: '', OTHER_HOST: 'second' }, cfg).host === 'second');
 check('order: hostEnv may be a single name', resolveHost({ MY_BUS_HOST: 'one' }, { hostEnv: 'MY_BUS_HOST' }).host === 'one');
 check('order: a variable the config does not name is ignored', resolveHost({ MY_BUS_HOST: 'bus' }, {}).host === osName);
 check('order: then os.hostname() without its domain suffix', (() => { const r = resolveHost({ TRACEGATE_TEST_HOSTNAME: 'Mac.lan.example.com' }, {}); return r.host === 'Mac' && r.from === 'os.hostname()'; })());
-check('order: with nothing set, the real os.hostname()', resolveHost({}, {}).host === osName);
+check('order: with nothing set, the OS\'s own answer', resolveHost({}, {}).host === osName);
+check('order: on a Mac, LocalHostName wins over os.hostname() (the network renames, the user does not)', (() => { const r = resolveHost({}, {}, { localHostName: () => 'Studio' }); return r.host === 'Studio' && r.from === 'LocalHostName'; })());
+check('order: no LocalHostName (Linux, Windows, or unset) falls back to os.hostname()', resolveHost({}, {}, { localHostName: () => null }).from === 'os.hostname()');
+check('order: TRACEGATE_TEST_HOSTNAME stands in for both OS answers', resolveHost({ TRACEGATE_TEST_HOSTNAME: 'Fake' }, {}, { localHostName: () => 'Studio' }).host === 'Fake');
 check('every source is sanitised for a file name (first label, [A-Za-z0-9_-])', resolveHost({ TRACEGATE_HOST: 'a b.c' }).host === 'a_b' && resolveHost({ MY_BUS_HOST: 'x/y.z' }, cfg).host === 'x_y');
 
 // ── log names → hosts ───────────────────────────────────────────────────────
