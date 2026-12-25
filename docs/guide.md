@@ -1021,7 +1021,7 @@ For tests that are scripts, each passing when `node <file>` exits 0 (no framewor
 
 `tests` are globs relative to the lane (the default is `test/**/*.test.mjs`; `*` stays within a
 folder, `**/` spans folders). Files run one at a time, each in its own process, and record
-themselves: no setup file. A test that ends with `process.exit()` is recorded too. Two limits: a
+themselves: no setup file. A test that ends with `process.exit()` is recorded too, and a test sees no `TRACEGATE_*` variable. Two limits: a
 test that starts a subprocess always runs (what the subprocess reads isn't seen), and a
 JavaScript source file is judged as a whole module, not per function as TypeScript is.
 
