@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveHost } from './config.mjs';
 
 export const SCHEMA = 'tracegate.fleet/v1';
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.mjs');
@@ -216,7 +217,7 @@ export async function snapshot(o = {}) {
   const snap = {
     schema: SCHEMA,
     generatedAt: new Date().toISOString(),
-    host: os.hostname().split('.')[0],
+    host: resolveHost(process.env).host,
     tool: { version: TOOL_VERSION },
     registry: registryPath(),
     broker: broker && { version: broker.version ?? null, pid: broker.pid, capacity: broker.capacity, used: broker.used, limit: broker.limit ?? null, running: broker.running ?? [], queued: broker.queued ?? [], reservation: broker.reservation ?? null },
