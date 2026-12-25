@@ -20,7 +20,7 @@
 // gets a warning naming the repo that started the broker; it is not refused.
 //
 // THE HOST NAME IS PINNED PER MACHINE. A host name is not stable: macOS renames a
-// machine `MacBook-Pro-4` when another on the network claims its name. Both the
+// machine `MacBook-Pro-2` when another on the network claims its name. Both the
 // directory and the socket are named by it, so a rename used to start a second broker
 // beside the first: two queues on one machine. Now the name used is the one this
 // machine had when its broker first ran, recorded under a hash of a stable machine id

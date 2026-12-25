@@ -146,7 +146,7 @@ const cases = [
   ['interface (erased by the transform)', 'skip', () => w(SRC, base.replace('id: string', 'id: number'))],
   ['import line only', 'skip', () => w(SRC, base.replace("import { helper } from './b';", "import { helper } from './b';\nimport type { Thing } from './c';"))],
   // A value import pulls a module graph into load, which can reorder
-  // vi.mock(importOriginal) resolution (openwop-app #5360), or rebind a name an
+  // vi.mock(importOriginal) resolution (seen in an adopter), or rebind a name an
   // executed function uses. Loaded membership cannot prove either neutral, so
   // every added, removed or edited value import runs. Type-only stays neutral.
   ['value import of a module the test never loaded', 'run', () => w(SRC, base.replace("import { helper } from './b';", "import { helper } from './b';\nimport { toModelToolResult } from './c.js';"))],

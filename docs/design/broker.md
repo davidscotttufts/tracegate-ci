@@ -391,7 +391,7 @@ I1 ("one queue") held per repo and failed for the machine, which is what it is f
 owned by another user is refused.
 
 **`<host>` is pinned per machine.** A host name changes under a running machine: macOS
-renames it (`MacBook-Pro-4`) when another on the network claims the name. Both the
+renames it (`MacBook-Pro-2`) when another on the network claims the name. Both the
 directory and the socket used to follow it, so a rename started a second broker beside the
 first, with a second queue. Now `<host>` is the name the machine had when its broker files
 were first used, recorded in `<base>/.machines/<hash of the machine id>` (macOS

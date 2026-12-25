@@ -187,7 +187,7 @@ function doctorJest(ln, o, say) {
  * directory, else the first anywhere in the lane. A lane can track test-shaped files its
  * runner never includes — a Playwright `e2e/*.spec.ts` beside Vitest unit tests sorts
  * first, and the canary then reported "nothing recorded" for a healthy recorder
- * (openwop-app's frontend lane, 2026-12-02). Tests under `src` are the ones the
+ * (an adopter's frontend lane, 2026-12-02). Tests under `src` are the ones the
  * predictor maps, so they are the ones worth checking.
  */
 export function canaryFile(files, srcPrefix = '') {

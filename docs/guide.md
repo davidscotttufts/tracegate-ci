@@ -180,11 +180,11 @@ named by this machine's host name, taken from, in order:
 
 1. `TRACEGATE_HOST`;
 2. the first set variable that the config's `hostEnv` names, for a host name the adopter
-   already pins elsewhere (for example `"hostEnv": "OPENWOP_RELEASE_BUS_HOST"`);
+   already pins elsewhere (for example `"hostEnv": "MY_BUS_HOST"`);
 3. `os.hostname()` without its domain suffix.
 
 The OS name alone is not stable: macOS renames a machine on a network name clash
-("MacBook-Pro-48" one day, "Mac" the next), which splits one machine's history across two
+("MacBook-Pro-2" one day, "Mac" the next), which splits one machine's history across two
 names. `tracegate status` prints the name and its source, and warns
 `ledger has history under other host names: …` when the current name has no history but
 another has, or when another name is this machine's own: one it wrote under before
