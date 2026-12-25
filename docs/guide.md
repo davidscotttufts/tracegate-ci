@@ -1100,6 +1100,12 @@ end-to-end once per platform. A job GitHub cancels before any step ran (no runne
 automatically, at most twice, and only when no job really failed: a rerun never turns a red into a
 pass.
 
+`node scripts/check-leaks.mjs` (also in CI, and as a pre-commit hook after `git config
+core.hooksPath scripts/hooks`) refuses home-directory paths, email addresses, tokens, private keys,
+bucket names and any word in your own list (`~/.config/tracegate/leak-patterns.txt`, or the
+`LEAK_PATTERNS` repository secret in CI), never committed. A test fixture that must look like a
+secret carries `leak-check: allow (why)` on its line.
+
 A pushed tag `vX.Y.Z` that matches `package.json` runs the tests and the sabotage suite,
 then publishes to npm with provenance through Trusted Publishing. `mcp-publisher publish`
 then updates the MCP Registry entry.

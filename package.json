@@ -95,7 +95,8 @@
     "test:exports": "node test/exports.mjs",
     "test:broker-service": "node test/broker-service.mjs",
     "test:landall": "node test/landall.mjs",
-    "test:fleet": "node test/fleet.mjs"
+    "test:fleet": "node test/fleet.mjs",
+    "check:leaks": "node scripts/check-leaks.mjs"
   },
   "peerDependencies": {
     "typescript": ">=5.0.0 <7",

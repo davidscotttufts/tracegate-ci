@@ -1,0 +1,4 @@
+#!/bin/sh
+# Refuse a commit that would publish a private path, address, token or word (scripts/check-leaks.mjs).
+# Install: git config core.hooksPath scripts/hooks
+exec node scripts/check-leaks.mjs --staged
