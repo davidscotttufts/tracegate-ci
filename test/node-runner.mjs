@@ -31,13 +31,14 @@ w('test/red.test.mjs', "process.exitCode = 3;\n");
 w('test/deep/quiet.test.mjs', "import '../../src/math.mjs';\n");
 w('test/slow/long.test.mjs', "setTimeout(() => {}, 60000);\n");
 w('test/helper.mjs', 'export const x = 1;\n');
+w('test/ownrec.test.mjs', "process.env.TRACEGATE_RECORD = process.env.TG_OWN;\nconst { recorderState } = await import(process.env.TG_SRC + '/recorder.mjs');\nawait recorderState({ repoRoot: process.cwd(), srcPrefix: 'src/' });\nprocess.exit(0);\n");
 w('test/env.test.mjs', "process.exit(Object.keys(process.env).some((k) => k.startsWith('TRACEGATE_')) ? 1 : 0);\n");
 execFileSync('git', ['init', '-q'], { cwd: tmp });
 
 const ln = { name: 'app', dir: '', tests: ['test/**/*.test.mjs'], testsExclude: ['test/slow/**'] };
 const listed = list(ln, tmp).map((f) => path.relative(tmp, f));
-check('list: the globs pick test files in every folder, not helpers, minus testsExclude', listed.join() === 'test/add.test.mjs,test/deep/quiet.test.mjs,test/env.test.mjs,test/red.test.mjs', listed.join());
-check('list: the default glob is test/**/*.test.mjs', list({ dir: '' }, tmp).length === 5);
+check('list: the globs pick test files in every folder, not helpers, minus testsExclude', listed.join() === 'test/add.test.mjs,test/deep/quiet.test.mjs,test/env.test.mjs,test/ownrec.test.mjs,test/red.test.mjs', listed.join());
+check('list: the default glob is test/**/*.test.mjs', list({ dir: '' }, tmp).length === 6);
 
 const run = path.join(tmp, '.run');
 const go = (files, extra = [], env = {}) => spawnSync(process.execPath, [DRIVER, 'run', `--tg-results=${path.join(run, 'results.json')}`, ...extra, ...files], { cwd: tmp, encoding: 'utf8', env: { ...process.env, TRACEGATE_ROOT: tmp, TRACEGATE_LANE: 'app', ...env } });
@@ -45,7 +46,7 @@ const go = (files, extra = [], env = {}) => spawnSync(process.execPath, [DRIVER,
 let r = go(listed);
 const res = parseResults(JSON.parse(fs.readFileSync(path.join(run, 'results.json'), 'utf8')));
 const st = Object.fromEntries(res.map((x) => [path.relative(tmp, x.name), x.status]));
-check('verdicts: exit 0 passes, process.exitCode 3 fails, one entry per file', st['test/add.test.mjs'] === 'passed' && st['test/red.test.mjs'] === 'failed' && st['test/deep/quiet.test.mjs'] === 'passed' && res.length === 4, JSON.stringify(st));
+check('verdicts: exit 0 passes, process.exitCode 3 fails, one entry per file', st['test/add.test.mjs'] === 'passed' && st['test/red.test.mjs'] === 'failed' && st['test/deep/quiet.test.mjs'] === 'passed' && res.length === 5, JSON.stringify(st));
 check('exit code: 1 when any file failed', r.status === 1, String(r.status));
 r = go(['test/add.test.mjs']);
 check('exit code: 0 when every file passed', r.status === 0, r.stderr);
@@ -63,6 +64,12 @@ check('record: functions are mapped (offsets into the file as written), not unma
 const quiet = byFile['test/deep/quiet.test.mjs'];
 check('record: a file that called nothing records fewer executed functions', quiet && quiet.exec['src/math.mjs'] && quiet.exec['src/math.mjs'].offs.length < add.exec['src/math.mjs'].offs.length, JSON.stringify(quiet?.exec));
 check('record: the test sees no TRACEGATE_* setting (a test that runs Tracegate itself)', go(['test/env.test.mjs'], [], { TRACEGATE_RECORD: run, TRACEGATE_LEDGER: '/elsewhere', TRACEGATE_HOST: 'ci' }).status === 0);
+{
+  const own = path.join(tmp, '.own'); fs.rmSync(own, { recursive: true, force: true });
+  const r2 = go(['test/ownrec.test.mjs'], [], { TRACEGATE_RECORD: own, TG_SRC: path.join(HERE, '..', 'src'), TG_OWN: path.join(tmp, '.own-inner') });
+  const fps = fs.existsSync(path.join(own, 'raw')) ? fs.readdirSync(path.join(own, 'raw')).map((f) => JSON.parse(fs.readFileSync(path.join(own, 'raw', f), 'utf8'))) : [];
+  check('record: a test that starts its own recorder gets a fresh one, and its footprint is marked to always run', r2.status === 0 && fps.length === 1 && fps[0].subprocess === true, `${r2.status} ${JSON.stringify(fps.map((f) => f.subprocess))} ${r2.stderr.slice(0, 900)}`);
+}
 check('record: the exit code a test asked for survives the wrap', go(['test/red.test.mjs'], [], { TRACEGATE_RECORD: run }).status === 1);
 
 fs.rmSync(tmp, { recursive: true, force: true });
