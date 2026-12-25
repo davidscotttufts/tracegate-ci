@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A runner for plain Node tests.** `"runner": "node"` runs a lane's test scripts as `node <file>`,
+  one process per file, passing on exit 0, with `tests` / `testsExclude` globs. It records each
+  file's footprint itself (no setup file), including a test that ends with `process.exit()`, so
+  select, ingest, full runs and `attest` work on repositories with no test framework. JavaScript
+  sources are judged per module; a test that starts a subprocess always runs.
+
 Behaviour changes (read before upgrading):
 - **On macOS the host name is the computer's LocalHostName.** With no `TRACEGATE_HOST` or
   `hostEnv`, the per-host ledger files, bus leases and the fleet snapshot used `os.hostname()`,
