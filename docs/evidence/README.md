@@ -8,7 +8,7 @@ hand.
 
 | Card | Project | Window | Runs |
 |---|---|---|---|
-| [openwop-app-2026-10](openwop-app-2026-10.md) ([JSON](openwop-app-2026-10.json)) | openwop-app (private), the project Tracegate was built in | 2026-10-13 to 2026-11-02 | 649 (602 shadow, 47 enforce) |
+| [adopter-2026-10](adopter-2026-10.md) ([JSON](adopter-2026-10.json)) | a private monorepo, the project Tracegate was built in | 2026-10-13 to 2026-11-02 | 649 (602 shadow, 47 enforce) |
 
 ## Making one
 
