@@ -31,12 +31,13 @@ w('test/red.test.mjs', "process.exitCode = 3;\n");
 w('test/deep/quiet.test.mjs', "import '../../src/math.mjs';\n");
 w('test/slow/long.test.mjs', "setTimeout(() => {}, 60000);\n");
 w('test/helper.mjs', 'export const x = 1;\n');
+w('test/env.test.mjs', "process.exit(process.env.TRACEGATE_RECORD || process.env.TRACEGATE_LANE || process.env.TRACEGATE_ROOT ? 1 : 0);\n");
 execFileSync('git', ['init', '-q'], { cwd: tmp });
 
 const ln = { name: 'app', dir: '', tests: ['test/**/*.test.mjs'], testsExclude: ['test/slow/**'] };
 const listed = list(ln, tmp).map((f) => path.relative(tmp, f));
-check('list: the globs pick test files in every folder, not helpers, minus testsExclude', listed.join() === 'test/add.test.mjs,test/deep/quiet.test.mjs,test/red.test.mjs', listed.join());
-check('list: the default glob is test/**/*.test.mjs', list({ dir: '' }, tmp).length === 4);
+check('list: the globs pick test files in every folder, not helpers, minus testsExclude', listed.join() === 'test/add.test.mjs,test/deep/quiet.test.mjs,test/env.test.mjs,test/red.test.mjs', listed.join());
+check('list: the default glob is test/**/*.test.mjs', list({ dir: '' }, tmp).length === 5);
 
 const run = path.join(tmp, '.run');
 const go = (files, extra = [], env = {}) => spawnSync(process.execPath, [DRIVER, 'run', `--tg-results=${path.join(run, 'results.json')}`, ...extra, ...files], { cwd: tmp, encoding: 'utf8', env: { ...process.env, TRACEGATE_ROOT: tmp, TRACEGATE_LANE: 'app', ...env } });
@@ -44,7 +45,7 @@ const go = (files, extra = [], env = {}) => spawnSync(process.execPath, [DRIVER,
 let r = go(listed);
 const res = parseResults(JSON.parse(fs.readFileSync(path.join(run, 'results.json'), 'utf8')));
 const st = Object.fromEntries(res.map((x) => [path.relative(tmp, x.name), x.status]));
-check('verdicts: exit 0 passes, process.exitCode 3 fails, one entry per file', st['test/add.test.mjs'] === 'passed' && st['test/red.test.mjs'] === 'failed' && st['test/deep/quiet.test.mjs'] === 'passed' && res.length === 3, JSON.stringify(st));
+check('verdicts: exit 0 passes, process.exitCode 3 fails, one entry per file', st['test/add.test.mjs'] === 'passed' && st['test/red.test.mjs'] === 'failed' && st['test/deep/quiet.test.mjs'] === 'passed' && res.length === 4, JSON.stringify(st));
 check('exit code: 1 when any file failed', r.status === 1, String(r.status));
 r = go(['test/add.test.mjs']);
 check('exit code: 0 when every file passed', r.status === 0, r.stderr);
@@ -61,6 +62,7 @@ check('record: the footprint names the source module it loaded', add?.loaded.inc
 check('record: functions are mapped (offsets into the file as written), not unmapped', add?.exec?.['src/math.mjs'] && !add.unmapped.length, JSON.stringify(add?.exec));
 const quiet = byFile['test/deep/quiet.test.mjs'];
 check('record: a file that called nothing records fewer executed functions', quiet && quiet.exec['src/math.mjs'] && quiet.exec['src/math.mjs'].offs.length < add.exec['src/math.mjs'].offs.length, JSON.stringify(quiet?.exec));
+check('record: the test does not inherit the recorder, lane or root (a test that runs Tracegate itself)', go(['test/env.test.mjs'], [], { TRACEGATE_RECORD: run }).status === 0);
 check('record: the exit code a test asked for survives the wrap', go(['test/red.test.mjs'], [], { TRACEGATE_RECORD: run }).status === 1);
 
 fs.rmSync(tmp, { recursive: true, force: true });
