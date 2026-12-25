@@ -1081,7 +1081,9 @@ which it uses to read the fleet, the bus and attestations.
 ## Testing and releasing
 
 ```sh
-npm test                    # every unit suite
+npm test                    # every unit suite, all of them even after a red one, then a table
+node test/run-all.mjs fleet docs     # only these suites
+node test/run-all.mjs --shard 2/3   # one shard, as CI runs them in parallel
 node test/sabotage.mjs      # breaks each rule in a copy; each must turn its test red
 npm run test:e2e            # end to end on examples/sample-repo
 npm run test:e2e-jest       # the same on the Jest sample
@@ -1092,6 +1094,11 @@ npm run test:compare        # against Vitest's recordDependencies
 The self-test checks both directions on purpose: a predictor that always says "run" fails
 the skip cases, and one that always says "skip" fails the run cases. `examples/e2e.sh`
 asserts, for each kind of edit to the sample repository, exactly which test files run.
+
+CI runs the suites in shards (three per Node version on Linux, two on macOS) and sabotage and the
+end-to-end once per platform. A job GitHub cancels before any step ran (no runner came) is rerun
+automatically, at most twice, and only when no job really failed: a rerun never turns a red into a
+pass.
 
 `node scripts/check-leaks.mjs` (also in CI, and as a pre-commit hook after `git config
 core.hooksPath scripts/hooks`) refuses home-directory paths, email addresses, tokens, private keys,
