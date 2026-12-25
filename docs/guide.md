@@ -1040,6 +1040,14 @@ your git signing key (`gpg.format` ssh or openpgp). Without one it's stored unsi
 `verify` rejects it unless given `--allow-unsigned`. `attest --status` also sets a GitHub
 commit status through your `gh` login.
 
+Tracegate attests its own `main` this way: CI runs tracegate-ci's tests through the
+[node runner](#plain-node-tests) on every push and pushes a signed note. To check a commit:
+
+```sh
+git fetch origin refs/notes/tracegate:refs/notes/tracegate
+npx tracegate verify <commit> --allowed-signers .github/attest-allowed-signers
+```
+
 ## Per-PR bar and roles
 
 `tracegate pr` (the per-PR bar) and `tracegate role` (which machine deploys) are
