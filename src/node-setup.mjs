@@ -17,10 +17,16 @@ if (process.env.TRACEGATE_RECORD && process.argv[1]) {
   for (const k of Object.keys(process.env)) if (k.startsWith('TRACEGATE_')) delete process.env[k];
   // laneTarget() cached the repository's context; a test that points Tracegate elsewhere reads its own.
   resetContext();
+  // The recorder is one per process (globalThis.__tracegate). Hand the slot back, so a test that
+  // starts a recorder of its own (Tracegate's own tests) gets a fresh one, not this run's. Two
+  // recorders share V8's coverage counters, so such a file's footprint is not trusted: it is marked
+  // as starting a subprocess, which the predictor always runs.
+  delete globalThis.__tracegate;
   const testPath = process.argv[1];
   const realExit = process.exit.bind(process);
   let taking = null;
-  const take = () => (taking ??= takeFootprint(st, testPath).catch((e) => { process.stderr.write(`tracegate: footprint not recorded: ${e.message}\n`); }));
+  const untrusted = () => { if (globalThis.__tracegate && globalThis.__tracegate !== st) { if (st.git) st.git.subprocess = true; else st.git = { used: false, subprocess: true }; } };
+  const take = () => (taking ??= (untrusted(), takeFootprint(st, testPath)).catch((e) => { process.stderr.write(`tracegate: footprint not recorded: ${e.message}\n`); }));
   process.exit = (code) => {
     if (code !== undefined) process.exitCode = code;
     take().finally(() => realExit(process.exitCode));
