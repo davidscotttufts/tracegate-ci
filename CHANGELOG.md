@@ -3,6 +3,13 @@
 ## Unreleased
 
 Behaviour changes (read before upgrading):
+- **On macOS the host name is the computer's LocalHostName.** With no `TRACEGATE_HOST` or
+  `hostEnv`, the per-host ledger files, bus leases and the fleet snapshot used `os.hostname()`,
+  which a Mac takes from the network (one machine was "MacBook-Pro-2", "Mac" and
+  "name.attlocal.net" on different days). It is now `scutil --get LocalHostName` (set in
+  System Settings > General > Sharing), falling back to `os.hostname()`. A Mac whose history was
+  written under a network name reports the split once (`ledger has history under other host
+  names`); pin the old name with `TRACEGATE_HOST` to keep writing under it.
 - **A red full run can count as complete.** A lane runs whole when its last complete full
   run is over `fullRunMaxHours` (24) old, and until now only a green one counted. One
   flaky file that failed every full run, and passed when re-run alone, kept a lane in full
