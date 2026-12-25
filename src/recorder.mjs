@@ -238,9 +238,9 @@ export async function installRecorder({ afterAll, beforeAll, expect, repoRoot, s
 }
 
 /** The recorder's per-worker state, created once (a runner adapter's own setup uses it). */
-export async function recorderState({ repoRoot, srcPrefix, callCount = false, keyed = null, phases = false }) {
+export async function recorderState({ repoRoot, srcPrefix, callCount = false, keyed = null, phases = false, nativeSrc = false }) {
   const g = globalThis;
-  if (!g.__tracegate) g.__tracegate = await init(process.env.TRACEGATE_RECORD, repoRoot, srcPrefix, callCount, keyed, phases && callCount);
+  if (!g.__tracegate) g.__tracegate = await init(process.env.TRACEGATE_RECORD, repoRoot, srcPrefix, callCount, keyed, phases && callCount, nativeSrc);
   return g.__tracegate;
 }
 
@@ -475,7 +475,7 @@ function installWindows(st, { afterAll, beforeAll, expect, warm, bootDigest, boo
   });
 }
 
-async function init(outDir, repoRoot, srcPrefix, callCount = false, keyed = null, phases = false) {
+async function init(outDir, repoRoot, srcPrefix, callCount = false, keyed = null, phases = false, nativeSrc = false) {
   // The root as V8 reports it in script URLs: symlinks resolved (macOS /tmp is one).
   try { repoRoot = fs.realpathSync.native(repoRoot); } catch { /* keep as given */ }
   const session = new Session();
@@ -641,8 +641,11 @@ async function init(outDir, repoRoot, srcPrefix, callCount = false, keyed = null
     keyed: (file) => !/\.(test|spec)\.tsx?$/.test(file) && (file.startsWith(srcPrefix) || (!!keyedRe && keyedRe.test(file))),
     // A keyed module Node loaded natively (no runner text) maps by its own source:
     // offset = character in the file. Marked `raw` so ingest applies no source map.
+    // `nativeSrc` (the plain-Node runner, where no runner compiles anything) extends
+    // that to the lane's src; under Vitest and Jest only `keyed` paths load natively.
     rawModule: (file) => {
-      if (!keyedRe || !/\.[cm]?js$/.test(file) || !keyedRe.test(file)) return null;
+      if (!/\.[cm]?js$/.test(file)) return null;
+      if (!(keyedRe && keyedRe.test(file)) && !(nativeSrc && file.startsWith(srcPrefix))) return null;
       if (raws.has(file)) return raws.get(file);
       let m = null;
       try {

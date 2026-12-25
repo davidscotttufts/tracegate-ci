@@ -163,6 +163,8 @@ function buildLane(name, raw, cfg) {
     bar,
     lockfile: raw.lockfile ?? null,
     runner: raw.runner ?? 'vitest',
+    tests: Array.isArray(raw.tests) ? raw.tests : null,
+    testsExclude: Array.isArray(raw.testsExclude) ? raw.testsExclude : [],
     preSelect: typeof raw.preSelect === 'string' && raw.preSelect.trim() ? raw.preSelect : null,
     keyedExtract: typeof raw.keyedExtract === 'string' && raw.keyedExtract.trim() ? raw.keyedExtract : null,
     replayExclude: (raw.replayExclude ?? []).map((g) => new RegExp('^' + (dir ? `${dir}/` : '') + patternSource(g))),
