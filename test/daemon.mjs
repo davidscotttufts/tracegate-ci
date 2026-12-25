@@ -154,7 +154,7 @@ check('window: a malformed window is never open', !D.inWindow('nights', 3));
     execFileSync(process.execPath, [cli, 'daemon', 'uninstall', '--no-load', '--home', home], { env, stdio: 'ignore' });
     check('uninstall removes them', unit.files.every((f) => !fs.existsSync(f.path)));
 
-  // Linux and WSL2 (ported from openwop-app's tracegate-daemon.sh, ADR 1237).
+  // Linux and WSL2 (ported from an adopter's daemon script).
   // systemd quoting: % is a specifier everywhere and $ a variable in ExecStart.
   check('install (Linux): unit values double % (and $ in ExecStart); quotes and backslashes are escaped',
     D.unitQuote('/a b/$x%y"z\\w') === '"/a b/$$x%%y\\"z\\\\w"' && D.unitQuote('K=/a$b%c', false) === '"K=/a$b%%c"');
