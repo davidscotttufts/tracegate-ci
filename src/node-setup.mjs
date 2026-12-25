@@ -12,9 +12,9 @@ import { recorderState, takeFootprint } from './recorder.mjs';
 if (process.env.TRACEGATE_RECORD && process.argv[1]) {
   const st = await recorderState({ ...laneTarget(), nativeSrc: true });
   st.reads.clear(); st.keyReads.clear(); if (st.git) { st.git.used = false; st.git.subprocess = false; }
-  // The test sees the environment it would have without recording: a test that runs Tracegate
-  // itself (or anything reading these) must not inherit this run's recorder, lane or root.
-  for (const k of ['TRACEGATE_RECORD', 'TRACEGATE_LANE', 'TRACEGATE_ROOT', 'TRACEGATE_PHASES']) delete process.env[k];
+  // The test sees no Tracegate settings: they configure the run around it (recorder, lane, root,
+  // ledger, host…), and a test that runs Tracegate itself must not inherit this run's.
+  for (const k of Object.keys(process.env)) if (k.startsWith('TRACEGATE_')) delete process.env[k];
   // laneTarget() cached the repository's context; a test that points Tracegate elsewhere reads its own.
   resetContext();
   const testPath = process.argv[1];

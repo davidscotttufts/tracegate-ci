@@ -31,7 +31,7 @@ w('test/red.test.mjs', "process.exitCode = 3;\n");
 w('test/deep/quiet.test.mjs', "import '../../src/math.mjs';\n");
 w('test/slow/long.test.mjs', "setTimeout(() => {}, 60000);\n");
 w('test/helper.mjs', 'export const x = 1;\n');
-w('test/env.test.mjs', "process.exit(process.env.TRACEGATE_RECORD || process.env.TRACEGATE_LANE || process.env.TRACEGATE_ROOT ? 1 : 0);\n");
+w('test/env.test.mjs', "process.exit(Object.keys(process.env).some((k) => k.startsWith('TRACEGATE_')) ? 1 : 0);\n");
 execFileSync('git', ['init', '-q'], { cwd: tmp });
 
 const ln = { name: 'app', dir: '', tests: ['test/**/*.test.mjs'], testsExclude: ['test/slow/**'] };
@@ -62,7 +62,7 @@ check('record: the footprint names the source module it loaded', add?.loaded.inc
 check('record: functions are mapped (offsets into the file as written), not unmapped', add?.exec?.['src/math.mjs'] && !add.unmapped.length, JSON.stringify(add?.exec));
 const quiet = byFile['test/deep/quiet.test.mjs'];
 check('record: a file that called nothing records fewer executed functions', quiet && quiet.exec['src/math.mjs'] && quiet.exec['src/math.mjs'].offs.length < add.exec['src/math.mjs'].offs.length, JSON.stringify(quiet?.exec));
-check('record: the test does not inherit the recorder, lane or root (a test that runs Tracegate itself)', go(['test/env.test.mjs'], [], { TRACEGATE_RECORD: run }).status === 0);
+check('record: the test sees no TRACEGATE_* setting (a test that runs Tracegate itself)', go(['test/env.test.mjs'], [], { TRACEGATE_RECORD: run, TRACEGATE_LEDGER: '/elsewhere', TRACEGATE_HOST: 'ci' }).status === 0);
 check('record: the exit code a test asked for survives the wrap', go(['test/red.test.mjs'], [], { TRACEGATE_RECORD: run }).status === 1);
 
 fs.rmSync(tmp, { recursive: true, force: true });
