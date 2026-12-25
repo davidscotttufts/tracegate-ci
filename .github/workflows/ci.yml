@@ -79,3 +79,16 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm pack --dry-run
+
+  # Nothing private in a public repo: home paths, emails, tokens, keys, buckets, and the
+  # maintainers' own word list from a repository secret (never committed).
+  leaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/check-leaks.mjs
+        env:
+          TRACEGATE_LEAK_PATTERNS: ${{ secrets.LEAK_PATTERNS }}
