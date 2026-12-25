@@ -6,7 +6,7 @@
 // the coverage take. A wrapped exit keeps the code the test asked for. Code a test runs after
 // calling process.exit() (rare) may still run before the process ends; that can only ADD to the
 // footprint, never hide a dependency.
-import { laneTarget } from './config.mjs';
+import { laneTarget, resetContext } from './config.mjs';
 import { recorderState, takeFootprint } from './recorder.mjs';
 
 if (process.env.TRACEGATE_RECORD && process.argv[1]) {
@@ -15,6 +15,8 @@ if (process.env.TRACEGATE_RECORD && process.argv[1]) {
   // The test sees the environment it would have without recording: a test that runs Tracegate
   // itself (or anything reading these) must not inherit this run's recorder, lane or root.
   for (const k of ['TRACEGATE_RECORD', 'TRACEGATE_LANE', 'TRACEGATE_ROOT', 'TRACEGATE_PHASES']) delete process.env[k];
+  // laneTarget() cached the repository's context; a test that points Tracegate elsewhere reads its own.
+  resetContext();
   const testPath = process.argv[1];
   const realExit = process.exit.bind(process);
   let taking = null;
