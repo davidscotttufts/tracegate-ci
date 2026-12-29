@@ -33,6 +33,25 @@ Behaviour changes (read before upgrading):
   `sync` in the config every other name is). The broker's pinned name is unchanged.
 
 Added:
+- **`tracegate remote`: gate a commit on a Linux worker over SSH** (docs/remote-gate.md).
+  `remote run` snapshots the clean candidate as a git bundle and runs the project's
+  configured install steps and gate command on the worker. It validates the result
+  locally: exit 0 green, 1 red, 3 fallback ("gate locally").
+  - **Trust model:**
+    - a literal host and one pinned Ed25519 host key, with `ProxyCommand=none`;
+    - a restricted `authorized_keys` forced command;
+    - a request that selects no command, path or environment;
+    - a policy pin that makes the controller and the worker the same code.
+  - **The ledger:** a remote result is never imported into the local ledger.
+  - **Merge train:** `train run --remote-gate` (or `"remote": { "train": true }`) gates
+    each batch remote-first, and gates it locally when the host is unreachable within
+    30 s.
+  - **Worker side:** `remote worker | runner | recover`; a provider-neutral
+    `remote install-worker` for Debian or Ubuntu with systemd, including WSL2.
+  - **Cloud hosts:** a provider hook (`disabled`, `start`, `reach`) for a cloud plugin.
+    The built-in static host makes no cloud call.
+  - **Tests:** 15 test files, `test/remote-*.mjs`, including a loopback end-to-end run
+    of the real worker, runner, supervisor and gate.
 - `tracegate full-done --lane <l> --packet <id>`: records a red whole-lane run from its red
   packet under the same rule, for gates that run the lane themselves; refused (logged red,
   exit 1) otherwise.

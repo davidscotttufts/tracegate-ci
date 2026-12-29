@@ -1,0 +1,183 @@
+// `tracegate remote …`: gate a commit on a remote Linux worker over SSH
+// (docs/remote-gate.md).
+//
+// Controller side (the machine that submits):
+//   run     [--repo d] [--base sha] [--base-ref ref] [--max-min n] [--accept-out f] [--json]
+//           snapshot the clean candidate, gate it remotely, validate the result locally.
+//           Prints one JSON outcome; exit 0 green, 1 red, 3 fallback ("gate locally").
+//   status  [--id <request id>]   without --id: the requests this machine sent; with it:
+//                                 the worker's journal state for that request
+//   fetch   --id <request id> [--out dir]   bring a finished job's gate log home
+//   cancel  --id <request id>     ask the worker to cancel (the supervisor stops it)
+//   payload [--out file.tgz]      print this installation's policy pin; --out writes the payload
+// Worker side (the Linux host):
+//   worker | runner <id> | recover [--config worker.json]   the installed entry points
+//   install-worker --config <file> [--force]   provision this Linux host (root)
+//
+// A remote GREEN is never imported into the local ledger: a footprint recorded on a
+// Linux worker is not a footprint of this machine. It only answers "did this exact
+// tree pass the project's gate over there".
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const cacheDir = () => path.join(process.env.TRACEGATE_REMOTE_CACHE || path.join(os.homedir(), '.cache', 'tracegate', 'remote'));
+function privateDir(p) { fs.mkdirSync(p, { recursive: true, mode: 0o700 }); fs.chmodSync(p, 0o700); return p; }
+const requestsDir = () => privateDir(path.join(cacheDir(), 'requests'));
+const KEEP_REQUESTS = 50;
+
+function saveRequest(bytes) {
+  const id = JSON.parse(bytes.toString('utf8')).id;
+  const dir = requestsDir();
+  fs.writeFileSync(path.join(dir, `${id}.json`), bytes, { mode: 0o600 });
+  const old = fs.readdirSync(dir).filter((n) => /^[a-f0-9]{32}\.json$/.test(n))
+    .map((n) => [n, fs.statSync(path.join(dir, n)).mtimeMs]).sort((a, b) => b[1] - a[1]).slice(KEEP_REQUESTS);
+  for (const [n] of old) fs.rmSync(path.join(dir, n), { force: true });
+}
+function loadRequest(id) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new Error('give --id <32-hex request id> (see `tracegate remote status`)');
+  const p = path.join(requestsDir(), `${id}.json`);
+  if (!fs.existsSync(p)) throw new Error(`no request ${id} was sent from this machine`);
+  return fs.readFileSync(p);
+}
+
+async function config(o) {
+  const { ctx } = await import('./config.mjs');
+  const { remoteConfig } = await import('./remote-config.mjs');
+  const c = ctx();
+  const cfg = remoteConfig({ repo: c.remote, root: c.root });
+  if (!cfg.enabled) throw Object.assign(new Error(cfg.why), { exitCode: 3 });
+  return { c, cfg };
+}
+
+/** Reach the host through the provider and return a connector for control calls. */
+async function reachHost(cfg, work, log) {
+  const { loadProvider } = await import('./remote-config.mjs');
+  const { pinnedHostKey, remoteGateSshPlan } = await import('./remote/ssh.mjs');
+  const { sshConnector } = await import('./remote/controller.mjs');
+  const { reachBoundMs } = await import('./remote/static.mjs');
+  const provider = await loadProvider(cfg);
+  const bound = provider.boundMs ?? reachBoundMs();
+  const began = performance.now();
+  const ctxp = { config: cfg, log, left: () => bound - (performance.now() - began) };
+  const off = await provider.disabled?.(ctxp);
+  if (off) throw new Error(`remote gate disabled (${off})`);
+  await provider.start?.(ctxp);
+  const at = await provider.reach(ctxp);
+  if (!at || at.fallback) throw new Error(at?.fallback ?? 'remote gate host unreachable');
+  const trust = { runnerId: cfg.runnerId, policySha256: cfg.policySha256, publicHostKey: cfg.publicHostKey,
+    hostKey: pinnedHostKey(cfg.publicHostKey), identityFile: cfg.identityFile, user: at.user ?? cfg.user, host: at.host, port: at.port };
+  remoteGateSshPlan(trust, '/dev/null');
+  return { connect: sshConnector({ trust, privateDir: work }), close: () => at.close?.() };
+}
+
+function workDir() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-remote-'));
+  fs.chmodSync(d, 0o700);
+  return d;
+}
+
+export async function run(o, { log = (m) => console.error(`tracegate remote: ${m}`) } = {}) {
+  // No usable config is a fallback, not an error: a train then gates locally.
+  let c, cfg;
+  try { ({ c, cfg } = await config(o)); } catch (e) { return { verdict: 'fallback', reason: e.message }; }
+  const { payloadSha256 } = await import('./remote/payload.mjs');
+  const { loadProvider, loadEvidenceValidator } = await import('./remote-config.mjs');
+  const { reachBoundMs, runRemoteGateOnHost } = await import('./remote/static.mjs');
+  const fallback = (reason) => ({ verdict: 'fallback', reason, runner: cfg.runnerId });
+  // The controller and the worker must be the same reviewed code: refuse to submit
+  // from a tracegate-ci whose payload is not the pinned policy.
+  const mine = payloadSha256();
+  if (mine !== cfg.policySha256) return fallback(`this tracegate-ci's payload ${mine.slice(0, 12)} is not the pinned policy ${cfg.policySha256.slice(0, 12)} (run \`tracegate remote payload\` here and on the worker)`);
+  const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim();
+  const repo = o.repo && o.repo !== true ? path.resolve(o.repo) : c.root;
+  const baseRef = o['base-ref'] && o['base-ref'] !== true ? o['base-ref'] : cfg.baseRef;
+  let commit, base;
+  try {
+    commit = git('-C', repo, 'rev-parse', 'HEAD');
+    base = o.base && o.base !== true ? git('-C', repo, 'rev-parse', '--verify', `${o.base}^{commit}`) : git('-C', repo, 'rev-parse', '--verify', `${baseRef}^{commit}`);
+  } catch (e) { return fallback(`candidate unreadable: ${e.message.split('\n')[0]}`); }
+  const maxMin = Number(o['max-min'] ?? (o.train ? cfg.trainMaxMin : cfg.maxMin));
+  if (!(maxMin > 0)) throw new Error('remote run: --max-min must be a positive number');
+  let provider, validateEvidence;
+  try { provider = await loadProvider(cfg); validateEvidence = await loadEvidenceValidator(cfg); }
+  catch (e) { return fallback(`remote provider/validator: ${e.message}`); }
+  const work = workDir();
+  try {
+    const home = fs.mkdtempSync(path.join(work, 'home-'));
+    const logDir = privateDir(path.join(cacheDir(), 'logs'));
+    const outcome = await runRemoteGateOnHost({ config: cfg, provider, reachMs: reachBoundMs(), log,
+      repo, home, commit, base, baseRef, workRoot: work, logDir, gate: cfg.gate, requireNode: cfg.requireNode,
+      validateEvidence, onRequest: saveRequest, pollMs: cfg.pollSec * 1000, maxMs: Math.round(maxMin * 60_000) });
+    if (outcome.verdict === 'green' && o['accept-out'] && o['accept-out'] !== true) {
+      const a = outcome.accepted;
+      fs.writeFileSync(o['accept-out'], JSON.stringify({ version: 1, requestId: a.requestId, commit: a.commit, tree: a.tree, base,
+        runnerId: a.runnerId, policySha256: cfg.policySha256, gateDurationMs: a.gateDurationMs, acceptedAt: new Date().toISOString() }) + '\n',
+      { flag: 'wx', mode: 0o600 });
+    }
+    return outcome;
+  } finally { fs.rmSync(work, { recursive: true, force: true }); }
+}
+
+export const exitFor = (outcome) => (outcome.verdict === 'green' ? 0 : outcome.verdict === 'red' ? 1 : 3);
+
+async function control(o, operation) {
+  const { cfg } = await config(o);
+  const requestBytes = loadRequest(o.id);
+  const { remoteGateControl } = await import('./remote/controller.mjs');
+  const work = workDir();
+  let host;
+  try {
+    host = await reachHost(cfg, work, (m) => console.error(`tracegate remote: ${m}`));
+    const got = await remoteGateControl({ connect: host.connect, requestBytes, operation, spoolRoot: work });
+    if (got.code !== 0) throw new Error(`worker answered ${got.reason}`);
+    try {
+      if (operation === 'log') {
+        const out = privateDir(o.out && o.out !== true ? path.resolve(o.out) : path.join(cacheDir(), 'logs'));
+        const dest = path.join(out, `${o.id}.log.gz`);
+        fs.copyFileSync(got.frame.paths['gate.log.gz'], dest);
+        return { id: o.id, log: dest };
+      }
+      return JSON.parse(fs.readFileSync(got.frame.paths['status.json'], 'utf8'));
+    } finally { fs.rmSync(got.frame.work, { recursive: true, force: true }); }
+  } finally { host?.close(); fs.rmSync(work, { recursive: true, force: true }); }
+}
+
+export async function remote(sub, o, argv) {
+  if (['worker', 'runner', 'recover'].includes(sub)) return (await import('./remote/main.mjs')).workerMain(argv);
+  if (sub === 'payload') {
+    const { buildPayloadFromDir, payloadFiles, payloadSha256 } = await import('./remote/payload.mjs');
+    if (o.out && o.out !== true) fs.writeFileSync(o.out, buildPayloadFromDir());
+    console.log(o.json ? JSON.stringify({ policySha256: payloadSha256(), files: payloadFiles() }) : payloadSha256());
+    return 0;
+  }
+  if (sub === 'install-worker') {
+    if (!o.config || o.config === true) throw new Error('install-worker: --config <file> (see docs/remote-gate.md)');
+    const args = [path.join(HERE, 'remote-provision.sh'), path.resolve(o.config), ...(o.force ? ['--force'] : [])];
+    return spawnSync('bash', args, { stdio: 'inherit', env: { ...process.env, TRACEGATE_REMOTE_PAYLOAD_DIR: path.join(HERE, 'remote'), TRACEGATE_NODE: process.execPath } }).status ?? 1;
+  }
+  if (sub === 'run') {
+    const outcome = await run(o);
+    console.log(o.json ? JSON.stringify(outcome, null, 2) : JSON.stringify(outcome));
+    return exitFor(outcome);
+  }
+  if (sub === 'status' && (!o.id || o.id === true)) {
+    const dir = requestsDir();
+    const rows = fs.readdirSync(dir).filter((n) => /^[a-f0-9]{32}\.json$/.test(n)).map((n) => {
+      const r = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8'));
+      return { id: r.id, createdAt: r.createdAt, commit: r.commit, runnerId: r.runnerId };
+    }).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    if (o.json) console.log(JSON.stringify(rows, null, 2));
+    else for (const r of rows) console.log(`${r.id}  ${r.createdAt}  ${r.commit.slice(0, 12)}  ${r.runnerId}`);
+    return 0;
+  }
+  if (sub === 'status' || sub === 'cancel' || sub === 'fetch') {
+    const out = await control(o, { status: 'status', cancel: 'cancel', fetch: 'log' }[sub]);
+    console.log(JSON.stringify(out, null, o.json ? 2 : 0));
+    return 0;
+  }
+  throw new Error('remote: run | status [--id i] | fetch --id i | cancel --id i | payload | worker | runner <id> | recover | install-worker --config f');
+}

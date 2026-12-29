@@ -56,10 +56,18 @@ const USAGE = `usage: tracegate <command> [options]
                                        fail-first order score, and train-composition advice
   train   add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json]
           | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--push]
-                [--remote origin] [--no-verdict] [--json] [--quiet]
+                [--remote origin] [--remote-gate] [--no-verdict] [--json] [--quiet]
                                        local merge train: each batch is gated as its exact
                                        merge commit, red batches are bisected, green ones land
-                                       by compare-and-swap; pushing is opt-in
+                                       by compare-and-swap; pushing is opt-in; --remote-gate
+                                       gates on the remote worker first, locally on a fallback
+  remote  run [--repo d] [--base sha] [--base-ref ref] [--max-min n] [--accept-out f] [--json]
+          | status [--id i] | fetch --id i [--out dir] | cancel --id i | payload [--out f.tgz]
+          | worker | runner <id> | recover [--config worker.json] | install-worker --config f
+                                       gate a clean commit on a Linux worker over SSH (pinned
+                                       host key, forced command); the result is validated here
+                                       and never imported into the ledger. run: exit 0 green,
+                                       1 red, 3 fallback (gate locally) (docs/remote-gate.md)
   land-all run [--plan] [--once] [--to <step>] [--exclude n,m] [--no-deploy] [--skip-certify]
           | resume [--batch b] [--from <step>] [--rerun-full] [--plan] | status [--batch b] [--json]
           | plan [--batch b] | abandon --batch b
@@ -231,6 +239,7 @@ try {
   else if (cmd === 'attest') process.exitCode = (await import('./attest.mjs')).attestCli(o);
   else if (cmd === 'verify') { const c = process.argv[3] && !process.argv[3].startsWith('--') ? process.argv[3] : undefined; process.exitCode = (await import('./attest.mjs')).verifyCli({ ...o, commit: c }); }
   else if (cmd === 'train') process.exitCode = (await import('./train.mjs')).train(process.argv[3], o);
+  else if (cmd === 'remote') process.exitCode = await (await import('./remote-cli.mjs')).remote(process.argv[3], o, process.argv.slice(3));
   else if (cmd === 'land-all') process.exitCode = (await import('./landall.mjs')).landAll(process.argv[3], o);
   else if (cmd === 'daemon') process.exitCode = (await import('./daemon.mjs')).daemon(process.argv[3], o);
   else if (cmd === 'conductor') (await import('./conductor.mjs')).conductor(process.argv[3], o);
