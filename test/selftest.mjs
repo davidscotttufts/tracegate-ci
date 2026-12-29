@@ -721,6 +721,9 @@ fs.rmSync(fullLog);
   const spawnTool = path.join(R, 'node_modules/fake-tool/index.mjs');
   fs.writeFileSync(spawnHere, "import { spawnSync } from 'node:child_process';\nexport const run = () => spawnSync(process.execPath, ['-e', '0']);\n");
   fs.writeFileSync(spawnTool, "import { spawnSync } from 'node:child_process';\nexport const run = () => spawnSync(process.execPath, ['-e', '0']);\n");
+  const promisified = path.join(R, 'packages/api/test/support/promisified.mjs');
+  fs.writeFileSync(promisified, "import { execFile } from 'node:child_process';\nimport { promisify } from 'node:util';\nexport const run = () => promisify(execFile)(process.execPath, ['-e', 'process.stdout.write(\"ok\")']);\n");
+  const promisifiedOut = path.join(out2, 'promisified.json');
   const script2 = `
     const { recorderState, takeFootprint } = await import(${JSON.stringify(path.join(PKG, 'src', 'recorder.mjs'))});
     const st = await recorderState({ repoRoot: ${JSON.stringify(R)}, srcPrefix: 'packages/api/src/' });
@@ -729,11 +732,17 @@ fs.rmSync(fullLog);
     reset(); here.run(); await takeFootprint(st, ${JSON.stringify(path.join(R, 'packages/api/test/spawns.test.ts'))});
     reset(); tool.run(); await takeFootprint(st, ${JSON.stringify(path.join(R, 'packages/api/test/tooling.test.ts'))});
     reset(); await takeFootprint(st, ${JSON.stringify(path.join(R, 'packages/api/test/plain.test.ts'))});
+    const pz = await import(${JSON.stringify(promisified)});
+    reset(); const got = await pz.run(); (await import('node:fs')).writeFileSync(${JSON.stringify(promisifiedOut)}, JSON.stringify(got));
+    await takeFootprint(st, ${JSON.stringify(path.join(R, 'packages/api/test/promisified.test.ts'))});
   `;
   execFileSync(process.execPath, ['--input-type=module', '-e', script2], { env: { ...process.env, TRACEGATE_RECORD: out2 }, stdio: ['ignore', 'ignore', 'inherit'] });
   const sp = Object.fromEntries(fs.readdirSync(path.join(out2, 'raw')).map((f) => JSON.parse(fs.readFileSync(path.join(out2, 'raw', f), 'utf8'))).map((r) => [path.basename(r.testFile), r.subprocess]));
   check('subprocess: the recorder marks the test that spawned from repo code, not tooling\'s spawn or a plain test',
     sp['spawns.test.ts'] === true && sp['tooling.test.ts'] === false && sp['plain.test.ts'] === false, JSON.stringify(sp));
+  const pr = JSON.parse(fs.readFileSync(promisifiedOut, 'utf8'));
+  check('subprocess: promisify(execFile) still resolves {stdout, stderr} under the recorder, and the call is recorded',
+    pr && pr.stdout === 'ok' && typeof pr.stderr === 'string' && sp['promisified.test.ts'] === true, JSON.stringify({ pr, sp: sp['promisified.test.ts'] }));
   fs.rmSync(out2, { recursive: true, force: true }); fs.rmSync(path.join(R, 'node_modules/fake-tool'), { recursive: true, force: true }); fs.rmSync(path.join(R, 'packages/api/test/support'), { recursive: true, force: true });
 
   // The predictor: reused at its own commit, run after any new commit.
