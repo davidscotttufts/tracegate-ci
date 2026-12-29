@@ -64,7 +64,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node test/selftest.mjs && node test/broker.mjs && node test/adaptive.mjs && node test/red.mjs && node test/recheck.mjs && node test/fullrun.mjs && node test/host.mjs && node test/deps.mjs && node test/conductor.mjs && node test/jobserver.mjs && node test/onboarding.mjs && node test/evidence.mjs && node test/train.mjs && node test/bus.mjs && node test/daemon.mjs && node test/silence.mjs && node test/attest.mjs && node test/jest.mjs && node test/role.mjs && node test/pr.mjs && node test/docs.mjs && node test/prune.mjs && node test/exports.mjs && node test/broker-service.mjs && node test/startup.mjs && node test/landall.mjs && node test/fleet.mjs && node test/node-runner.mjs",
+    "test": "node test/selftest.mjs && node test/broker.mjs && node test/adaptive.mjs && node test/red.mjs && node test/recheck.mjs && node test/fullrun.mjs && node test/host.mjs && node test/deps.mjs && node test/conductor.mjs && node test/jobserver.mjs && node test/onboarding.mjs && node test/evidence.mjs && node test/train.mjs && node test/bus.mjs && node test/daemon.mjs && node test/silence.mjs && node test/attest.mjs && node test/jest.mjs && node test/role.mjs && node test/pr.mjs && node test/docs.mjs && node test/prune.mjs && node test/exports.mjs && node test/broker-service.mjs && node test/startup.mjs && node test/landall.mjs && node test/fleet.mjs && node test/node-runner.mjs && node test/remote-frame.mjs && node test/remote-job.mjs && node test/remote-source.mjs && node test/remote-ssh.mjs && node test/remote-result.mjs && node test/remote-accept.mjs && node test/remote-control.mjs && node test/remote-cancel.mjs && node test/remote-status.mjs && node test/remote-publish.mjs && node test/remote-supervisor.mjs && node test/remote-static.mjs && node test/remote-e2e.mjs && node test/remote-train.mjs && node test/remote-provision.mjs && node test/remote-gce.mjs && node test/remote-gce-budget-stop.mjs && node test/remote-gce-startup.mjs",
     "test:sabotage": "node test/sabotage.mjs",
     "test:startup": "node test/startup.mjs",
     "test:e2e": "bash examples/e2e.sh",
@@ -96,6 +96,8 @@
     "test:broker-service": "node test/broker-service.mjs",
     "test:landall": "node test/landall.mjs",
     "test:fleet": "node test/fleet.mjs",
+    "test:remote-gce": "node test/remote-gce.mjs && node test/remote-gce-budget-stop.mjs && node test/remote-gce-startup.mjs",
+    "test:remote": "node test/remote-frame.mjs && node test/remote-job.mjs && node test/remote-source.mjs && node test/remote-ssh.mjs && node test/remote-result.mjs && node test/remote-accept.mjs && node test/remote-control.mjs && node test/remote-cancel.mjs && node test/remote-status.mjs && node test/remote-publish.mjs && node test/remote-supervisor.mjs && node test/remote-static.mjs && node test/remote-e2e.mjs && node test/remote-train.mjs && node test/remote-provision.mjs && node test/remote-gce.mjs && node test/remote-gce-budget-stop.mjs && node test/remote-gce-startup.mjs",
     "check:leaks": "node scripts/check-leaks.mjs"
   },
   "peerDependencies": {

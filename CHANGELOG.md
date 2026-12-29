@@ -39,6 +39,50 @@ Behaviour changes (read before upgrading):
   `sync` in the config every other name is). The broker's pinned name is unchanged.
 
 Added:
+- **`tracegate remote`: gate a commit on a Linux worker over SSH** (docs/remote-gate.md).
+  `remote run` snapshots the clean candidate as a git bundle and runs the project's
+  configured install steps and gate command on the worker. It validates the result
+  locally: exit 0 green, 1 red, 3 fallback ("gate locally").
+  - **Trust model:**
+    - a literal host and one pinned Ed25519 host key, with `ProxyCommand=none`;
+    - a restricted `authorized_keys` forced command;
+    - a request that selects no command, path or environment;
+    - a policy pin that makes the controller and the worker the same code.
+  - **The ledger:** a remote result is never imported into the local ledger.
+  - **Merge train:** `train run --remote-gate` (or `"remote": { "train": true }`) gates
+    each batch remote-first, and gates it locally when the host is unreachable within
+    30 s.
+  - **Worker side:** `remote worker | runner | recover`; a provider-neutral
+    `remote install-worker` for Debian or Ubuntu with systemd, including WSL2.
+  - **Cloud hosts:** a provider hook (`disabled`, `start`, `reach`) for a cloud plugin.
+    The built-in static host makes no cloud call.
+  - **Tests:** 15 test files, `test/remote-*.mjs`, including a loopback end-to-end run
+    of the real worker, runner, supervisor and gate.
+- **Remote gate on Google Compute Engine: the built-in `gce` provider**
+  (docs/remote-gate.md, "Google Compute Engine"). Select it with `"provider": "gce"` and
+  `providerOptions` `{ project, zone, instance }`. It shells out to `gcloud` and adds no
+  dependency. It is imported only when named, so the static host still makes no cloud call.
+  - **Start and stop:** it starts a `TERMINATED` instance and waits for SSH, bounded at
+    3 min (`startBoundMs`), else a fallback. The instance powers itself off after 15 idle
+    minutes. A controller never stops it.
+  - **Disabled flag:** an instance whose disabled metadata flag is set
+    (`tracegate-remote-disabled`, or `disabledKey`) is a fallback, and is never started.
+  - **IAP only:** it reaches the instance only through
+    `gcloud compute start-iap-tunnel … --listen-on-stdin`, relayed on `127.0.0.1`. SSH
+    then runs under the same pinned-key rules as a static host.
+  - **Boot script:** `src/remote/providers/gce-startup.sh` provisions the VM from
+    `tracegate-remote-*` instance metadata, using `src/remote-provision.sh` in library
+    mode. sshd accepts the client key only from the IAP range, and the script publishes
+    the host key as the guest attribute `tracegate-remote/host-key`.
+  - **`tracegate remote provision-gce`:** writes that metadata into an existing instance
+    and restarts it. It prints every key it would change, and does nothing without
+    `--yes`. It never starts an instance whose disabled flag is set.
+  - **Budget stop:** an optional Cloud Run function
+    (`src/remote/providers/gce-budget-stop/`). When a budget message reports
+    cost >= budget, it sets the disabled flag and stops the instance.
+  - **Tests:** `test/remote-gce.mjs` (fake `gcloud` on a path),
+    `test/remote-gce-budget-stop.mjs` and `test/remote-gce-startup.mjs` (the boot script
+    traced under stubs).
 - `tracegate full-done --lane <l> --packet <id>`: records a red whole-lane run from its red
   packet under the same rule, for gates that run the lane themselves; refused (logged red,
   exit 1) otherwise.
