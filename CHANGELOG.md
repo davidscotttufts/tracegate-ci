@@ -52,6 +52,28 @@ Added:
     The built-in static host makes no cloud call.
   - **Tests:** 15 test files, `test/remote-*.mjs`, including a loopback end-to-end run
     of the real worker, runner, supervisor and gate.
+- **Remote gate on any cloud: the built-in `command`, `aws` and `azure` providers**
+  (docs/remote-gate.md, "Providers"). Each is imported only when named and runs its
+  cloud's own CLI as a child process; the core imports no cloud SDK, and SSH still
+  connects only to the literal address the provider returns, with the pinned host key,
+  `ProxyCommand=none` and the dedicated identity.
+  - **`command`:** your own `status`, `start`, `disabled` and `relay` commands (an argv
+    array with no shell, or a string for `/bin/sh -c`), or a fixed `host`. The relay is a
+    long-running command that forwards `127.0.0.1:{port}`; the provider picks the port,
+    waits within the bound for it to accept TCP, and kills the relay's process group when
+    the gate ends or anything fails.
+  - **`aws`:** EC2 state and start through `aws ec2`, reach through
+    `aws ssm start-session --document-name AWS-StartPortForwardingSession`. Options
+    `region`, `instanceId`, `profile`; a `tracegate-remote-disabled` tag disables it.
+  - **`azure`:** VM power state and start through `az vm`, reach through
+    `az network bastion tunnel`. Options `subscription`, `resourceGroup`, `vm`,
+    `bastion`; a `tracegate-remote-disabled` tag disables it.
+  - **One relay:** `aws` and `azure` are presets on the `command` provider's machine.
+    `gce` keeps its own per-connection IAP relay.
+  - **Every failure is a fallback:** a missing CLI, a non-zero exit, a timeout, an unknown
+    state, or a relay that exits or never listens.
+  - **Not yet live:** `aws` and `azure` are tested against stubbed CLIs only
+    (`test/remote-providers.mjs`) and have not been run against a live account.
 - **Remote gate on Google Compute Engine: the built-in `gce` provider**
   (docs/remote-gate.md, "Google Compute Engine"). Select it with `"provider": "gce"` and
   `providerOptions` `{ project, zone, instance }`. It shells out to `gcloud` and adds no
