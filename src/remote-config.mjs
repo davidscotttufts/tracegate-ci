@@ -30,9 +30,10 @@ const KEYS = ['host', 'runnerId', 'publicHostKey', 'identityFile', 'policySha256
 function expand(p, home) { return typeof p === 'string' && p.startsWith('~/') ? path.join(home, p.slice(2)) : p; }
 
 /** The merged, checked remote configuration, or { enabled: false, why } when there is none.
+ * With `unpinned`, the host key and the policy pin may be missing (`remote provision-gce`).
  * `root` is the directory relative paths (evidenceValidator, provider) resolve against:
  * the checkout that holds the config, never a candidate's worktree. */
-export function remoteConfig({ repo = null, root = process.cwd(), env = process.env, home = os.homedir() } = {}) {
+export function remoteConfig({ repo = null, root = process.cwd(), env = process.env, home = os.homedir(), unpinned = false } = {}) {
   const userPath = userRemoteConfigPath(env, home);
   let user = {};
   if (fs.existsSync(userPath)) user = JSON.parse(fs.readFileSync(userPath, 'utf8'));
@@ -60,19 +61,25 @@ export function remoteConfig({ repo = null, root = process.cwd(), env = process.
     user: merged.user ?? null, root,
     sources: [repo ? 'tracegate.config.json' : null, Object.keys(user).length ? userPath : null, Object.keys(fromEnv).length ? 'env' : null].filter(Boolean),
   };
-  for (const k of ['runnerId', 'publicHostKey', 'identityFile', 'policySha256']) {
+  // `unpinned`: provisioning a host comes before its key and pin are known.
+  for (const k of unpinned ? ['runnerId', 'identityFile'] : ['runnerId', 'publicHostKey', 'identityFile', 'policySha256']) {
     if (typeof out[k] !== 'string' || !out[k]) throw new Error(`remote config: "${k}" is required`);
   }
   if (!out.provider && !out.host) throw new Error('remote config: "host" (user@host[:port]) is required for the static SSH host');
   return out;
 }
 
-/** The provider: a module (path relative to the config's checkout, or a package
- * name) whose default export or `createProvider` is a function (options, config) →
- * provider; else the built-in static SSH host. */
+/** Providers this package ships, by name (docs/remote-gate.md). */
+export const BUILT_IN_PROVIDERS = Object.freeze({ gce: './remote/providers/gce.mjs' });
+
+/** The provider: "static", a built-in name ("gce"), or a module (path relative to the
+ * config's checkout, or a package name) whose default export or `createProvider` is
+ * a function (options, config) → provider. Default: the built-in static SSH host. */
 export async function loadProvider(cfg) {
   if (!cfg.provider || cfg.provider === 'static') return staticProvider(cfg.host);
-  const spec = cfg.provider.startsWith('.') || path.isAbsolute(cfg.provider) ? pathToFileURL(path.resolve(cfg.root, cfg.provider)).href : cfg.provider;
+  // A built-in cloud provider is imported only when named: the static path stays cloud-free.
+  const builtIn = Object.hasOwn(BUILT_IN_PROVIDERS, cfg.provider) ? BUILT_IN_PROVIDERS[cfg.provider] : null;
+  const spec = builtIn ? new URL(builtIn, import.meta.url).href : cfg.provider.startsWith('.') || path.isAbsolute(cfg.provider) ? pathToFileURL(path.resolve(cfg.root, cfg.provider)).href : cfg.provider;
   const mod = await import(spec);
   const make = mod.createProvider ?? mod.default;
   if (typeof make !== 'function') throw new Error(`remote provider ${cfg.provider}: export createProvider(options, config) or a default function`);

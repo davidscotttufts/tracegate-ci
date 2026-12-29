@@ -248,8 +248,11 @@ npx tracegate train run --remote-gate # a merge train that gates remote-first
   red.
 
 Set up a worker with `sudo npx tracegate remote install-worker --config worker.conf`.
-See [docs/remote-gate.md](docs/remote-gate.md) for the setup (including WSL2), the trust
-model and the provider hook for cloud hosts.
+On Google Compute Engine, the built-in `gce` provider starts a stopped VM, reaches it
+only through an IAP tunnel, and falls back when a budget stop has disabled it.
+`npx tracegate remote provision-gce` provisions the VM from instance metadata.
+See [docs/remote-gate.md](docs/remote-gate.md) for the setup (including WSL2 and GCE),
+the trust model and the provider hook for other cloud hosts.
 
 ## What else is in the box
 

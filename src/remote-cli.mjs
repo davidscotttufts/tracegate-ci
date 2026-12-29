@@ -13,6 +13,10 @@
 // Worker side (the Linux host):
 //   worker | runner <id> | recover [--config worker.json]   the installed entry points
 //   install-worker --config <file> [--force]   provision this Linux host (root)
+// GCE (the "gce" provider):
+//   provision-gce [--project p] [--zone z] [--instance i] [--client-key f.pub] [--yes]
+//           write the worker's configuration into an existing instance's metadata and
+//           restart it; prints the change and does nothing without --yes
 //
 // A remote GREEN is never imported into the local ledger: a footprint recorded on a
 // Linux worker is not a footprint of this machine. It only answers "did this exact
@@ -159,6 +163,7 @@ export async function remote(sub, o, argv) {
     const args = [path.join(HERE, 'remote-provision.sh'), path.resolve(o.config), ...(o.force ? ['--force'] : [])];
     return spawnSync('bash', args, { stdio: 'inherit', env: { ...process.env, TRACEGATE_REMOTE_PAYLOAD_DIR: path.join(HERE, 'remote'), TRACEGATE_NODE: process.execPath } }).status ?? 1;
   }
+  if (sub === 'provision-gce') return (await import('./remote/providers/gce-provision.mjs')).provisionGce(o);
   if (sub === 'run') {
     const outcome = await run(o);
     console.log(o.json ? JSON.stringify(outcome, null, 2) : JSON.stringify(outcome));
@@ -179,5 +184,5 @@ export async function remote(sub, o, argv) {
     console.log(JSON.stringify(out, null, o.json ? 2 : 0));
     return 0;
   }
-  throw new Error('remote: run | status [--id i] | fetch --id i | cancel --id i | payload | worker | runner <id> | recover | install-worker --config f');
+  throw new Error('remote: run | status [--id i] | fetch --id i | cancel --id i | payload | worker | runner <id> | recover | install-worker --config f | provision-gce [--yes]');
 }

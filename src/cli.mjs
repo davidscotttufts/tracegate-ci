@@ -64,6 +64,7 @@ const USAGE = `usage: tracegate <command> [options]
   remote  run [--repo d] [--base sha] [--base-ref ref] [--max-min n] [--accept-out f] [--json]
           | status [--id i] | fetch --id i [--out dir] | cancel --id i | payload [--out f.tgz]
           | worker | runner <id> | recover [--config worker.json] | install-worker --config f
+          | provision-gce [--project p] [--zone z] [--instance i] [--client-key f.pub] [--yes]
                                        gate a clean commit on a Linux worker over SSH (pinned
                                        host key, forced command); the result is validated here
                                        and never imported into the ledger. run: exit 0 green,

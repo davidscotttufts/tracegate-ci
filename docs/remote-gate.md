@@ -29,6 +29,7 @@ chance.
 - [What is never imported](#what-is-never-imported)
 - [Set up an SSH Linux host](#set-up-an-ssh-linux-host)
 - [WSL2 on a Windows PC](#wsl2-on-a-windows-pc)
+- [Google Compute Engine](#google-compute-engine)
 - [Configuration](#configuration)
 - [Commands](#commands)
 - [Merge train](#merge-train)
@@ -199,6 +200,221 @@ WSL2 works as a static host. Before you provision it:
 - **Keep it awake.** A sleeping PC is an unreachable host. That is a fallback within
   30 s, never a stall, but it gates nothing.
 
+## Google Compute Engine
+
+The built-in `gce` provider runs the gate on a Compute Engine VM that is stopped while
+nobody gates. It shells out to `gcloud` (no extra npm dependency). Your machine needs
+`gcloud`, signed in with an account that may start the VM and open an IAP tunnel to it.
+
+- **Start.** A `TERMINATED` VM is started, and the controller waits for SSH. Starting
+  takes up to `startBoundMs` (3 min), else it is a fallback. A start that fails because
+  the zone has no capacity is a fallback too.
+- **Stop.** The VM powers itself off after 15 minutes with no gate, no worker process and
+  no SSH session (`provision.idleMin`). A guest poweroff is a GCE stop. A controller never
+  stops the VM, because another machine may be mid-gate.
+- **Disabled flag.** A VM whose metadata holds `tracegate-remote-disabled` (any value,
+  even empty) is a fallback, in every state, and is never started. The budget stop below
+  sets it, and you can set it by hand for maintenance. Only you clear it.
+- **IAP only.** The VM has no external address and accepts SSH only from Google's IAP
+  TCP-forwarding range. The controller opens a relay on `127.0.0.1`, and each connection
+  runs through its own `gcloud compute start-iap-tunnel <vm> 22 --listen-on-stdin`. SSH
+  then connects to that literal address with the pinned host key and `ProxyCommand=none`,
+  as for a static host. The provider never hands SSH an address from the instance
+  description.
+
+What it costs (us-central1, on demand, December 2026; check current prices):
+
+- `c2d-standard-16` (16 vCPU, 64 GB): about **$0.73/h**, only while it runs. A 45-minute
+  gate plus the 15-minute idle tail is about $0.73.
+- 100 GB `pd-balanced` boot disk: about **$10/month, also while the VM is stopped**.
+- Cloud NAT for egress (npm, apt): a few dollars a month at gate volumes.
+
+### 1. The network
+
+Use a dedicated VPC, so that the default network's `default-allow-ssh` from `0.0.0.0/0`
+never applies. Give it one ingress rule: tcp:22 from the IAP range `35.235.240.0/20` to
+the VM's tag. Add Cloud NAT for egress, so the VM needs no external address.
+
+```sh
+PROJECT=my-project REGION=us-central1 ZONE=us-central1-b VM=tracegate-gate
+gcloud compute networks create tracegate-ci --project=$PROJECT --subnet-mode=custom
+gcloud compute networks subnets create tracegate-ci-$REGION --project=$PROJECT --network=tracegate-ci \
+  --region=$REGION --range=10.88.0.0/24 --enable-private-ip-google-access
+gcloud compute firewall-rules create tracegate-ci-allow-iap-ssh --project=$PROJECT --network=tracegate-ci \
+  --direction=INGRESS --action=ALLOW --rules=tcp:22 --source-ranges=35.235.240.0/20 --target-tags=tracegate-gate
+gcloud compute routers create tracegate-ci-router --project=$PROJECT --network=tracegate-ci --region=$REGION
+gcloud compute routers nats create tracegate-ci-nat --project=$PROJECT --router=tracegate-ci-router \
+  --region=$REGION --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges
+```
+
+On the VM, sshd's `authorized_keys` line also carries `from="35.235.240.0/20"`
+(`CLIENT_FROM` of the static host is fixed to the IAP range), so even a firewall mistake
+does not let the key in from anywhere else.
+
+### 2. The service accounts
+
+- **The VM's account has no roles and no access scopes.** The VM cannot call any Google
+  API and holds no credentials. It reads its own metadata and writes its own guest
+  attribute through the metadata server, which needs neither.
+- **The budget stop's account** (step 6) gets only a custom role bound on the one
+  instance.
+- **No human binding is added for the VM itself.** Each controller's account needs to
+  read and start the instance and open the tunnel: `roles/iap.tunnelResourceAccessor` and a
+  custom role with `compute.instances.get` and `compute.instances.start`, both on the
+  instance. To run `provision-gce` it also needs `compute.instances.setMetadata`,
+  `compute.instances.stop` and `compute.instances.getGuestAttributes`, plus
+  `roles/iam.serviceAccountUser` on the VM's account, which GCE requires for
+  `setMetadata`.
+
+```sh
+gcloud iam service-accounts create tracegate-vm --project=$PROJECT --display-name="Gate VM for tracegate-ci (no roles)"
+VM_SA="tracegate-vm@${PROJECT}.iam.gserviceaccount.com"
+```
+
+### 3. The VM
+
+Debian 12, Shielded VM, no external address, the role-less account with no scopes,
+project-wide SSH keys blocked and OS Login off (only the gate key in
+`/etc/ssh/authorized_keys/ci` is accepted), guest attributes on, and a label to filter
+the budget by:
+
+```sh
+gcloud compute instances create $VM --project=$PROJECT --zone=$ZONE \
+  --machine-type=c2d-standard-16 --image-family=debian-12 --image-project=debian-cloud \
+  --boot-disk-size=100GB --boot-disk-type=pd-balanced \
+  --network=tracegate-ci --subnet=tracegate-ci-$REGION --no-address --tags=tracegate-gate \
+  --service-account=$VM_SA --no-scopes \
+  --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
+  --labels=tracegate-remote=gate \
+  --metadata=block-project-ssh-keys=TRUE,enable-oslogin=FALSE,enable-guest-attributes=TRUE
+gcloud compute disks add-labels $VM --project=$PROJECT --zone=$ZONE --labels=tracegate-remote=gate
+```
+
+### 4. The configuration
+
+The project's `tracegate.config.json` names the provider and the gate, so every machine
+agrees on both:
+
+```json
+{ "remote": {
+    "provider": "gce",
+    "providerOptions": { "project": "my-project", "zone": "us-central1-b", "instance": "tracegate-gate",
+      "provision": { "nodeVersion": "22.13.1", "nodeSha256": "<from SHASUMS256.txt>", "extraPackages": ["jq"] } },
+    "install": ["npm ci --no-audit --no-fund"], "gate": "npm test" } }
+```
+
+Each controller's `~/.config/tracegate/remote.json` holds its own key and the pins that
+`provision-gce` prints:
+
+```json
+{ "runnerId": "tracegate-gate", "identityFile": "~/.ssh/tracegate_remote",
+  "publicHostKey": "ssh-ed25519 AAAA…", "policySha256": "<the printed pin>" }
+```
+
+`providerOptions`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `project`, `zone`, `instance` | (required) | The VM. |
+| `iap` | `true` | Must be `true`: IAP is the only reach. |
+| `disabledKey` | `tracegate-remote-disabled` | The metadata key whose presence disables the VM. |
+| `startBoundMs` | 180000 | The bound for start plus SSH readiness (at most 15 min). |
+| `pollMs` | 5000 | How often a starting VM is re-read. |
+| `gcloud` | `gcloud` | The gcloud command or path. |
+| `user` | `ci` | The gate account on the VM. |
+| `provision` | `{}` | For `provision-gce` only: `nodeVersion` + `nodeSha256`, `extraPackages`, `gateEnv`, `maxGateMin` (120), `idleMin` (15), `autoUpgrades` (true), `retire`. |
+
+### 5. Provision the VM
+
+`provision-gce` writes the worker's configuration into the VM's metadata, then restarts
+it. On boot, `src/remote/providers/gce-startup.sh` (the `startup-script`) reads that
+metadata. It sources `src/remote-provision.sh` in library mode and provisions the worker
+as `install-worker` would. It runs again only when the metadata changes. Run it once
+without `--yes` to see the change:
+
+```sh
+npx tracegate remote provision-gce          # prints each key it would add or change
+npx tracegate remote provision-gce --yes    # writes, stops/starts the VM, waits for the host key
+```
+
+- It reads the gate, the runner id and the client key (`<identityFile>.pub`) from the
+  remote config. The gate on the VM is therefore the one the controllers check results
+  against.
+- A RUNNING VM is stopped and started, which interrupts a gate on it (its controller falls
+  back). A TERMINATED one is started.
+- A VM whose disabled flag is set gets its metadata, but is not started. Its flag is not
+  cleared.
+- It prints the `runnerId`, `policySha256` and `publicHostKey` to pin. The host key comes
+  from the VM over the authenticated GCE API. To read it again:
+  `gcloud compute instances get-guest-attributes $VM --zone=$ZONE --query-path=tracegate-remote/host-key`.
+
+| Metadata key | Value |
+|---|---|
+| `startup-script` | `gce-startup.sh` |
+| `enable-guest-attributes` | `TRUE` |
+| `tracegate-remote-provision-b64`, `-provision-sha` | `src/remote-provision.sh` and its sha256 (checked before it is sourced) |
+| `tracegate-remote-payload-b64`, `-payload-sha` | the worker payload (`.tgz`) and its sha256 (checked before it is unpacked) |
+| `tracegate-remote-policy-sha` | the policy pin; the installed payload must hash to it |
+| `tracegate-remote-runner-id` | the runner id |
+| `tracegate-remote-client-key` | the controller's ed25519 public key |
+| `tracegate-remote-gate-spec`, `-gate-env` | the gate (JSON) and extra gate environment (JSON) |
+| `tracegate-remote-node-version`, `-node-sha256` | Node to install (optional) |
+| `tracegate-remote-extra-packages` | apt packages (optional) |
+| `tracegate-remote-max-gate-min`, `-idle-min`, `-auto-upgrades` | 120, 15, 1 |
+| `tracegate-remote-retire` | systemd units an older provisioning left, disabled at every boot |
+| `tracegate-remote-disabled` | the disabled flag (set by the budget stop or by hand; never by `provision-gce`) |
+
+The VM publishes its host key as the guest attribute `tracegate-remote/host-key`.
+
+**A VM that an older script provisioned** may still run that script's units. Its idle
+timer is the dangerous one: it does not know this worker's jobs and can power the VM off
+mid-gate. List such units in `provision.retire` (for example `["old-idle.timer",
+"old-recover.service"]`). The boot script disables and stops them first, before it
+provisions anything.
+
+### 6. Budget stop (optional)
+
+A Cloud Billing budget only notifies. The function in
+`src/remote/providers/gce-budget-stop/` is the action. When a budget message reports
+`costAmount >= budgetAmount`, it sets the disabled flag, then stops the VM, and waits for
+both operations. Any failure is an error, so Eventarc retries. The target comes from the
+deployment's environment, never from the message. Budget notifications can lag by
+hours, so the cap is approximate. The idle stop and the gate's own time limit bound how
+far a run can overshoot.
+
+```sh
+gcloud pubsub topics create tracegate-ci-budget --project=$PROJECT
+# A budget (console or `gcloud billing budgets create`) on this project, filtered to the label
+# tracegate-remote=gate, with thresholds 50/90/100 % and the topic above for notifications.
+
+gcloud iam service-accounts create tracegate-budget-stop --project=$PROJECT
+STOP_SA="tracegate-budget-stop@${PROJECT}.iam.gserviceaccount.com"
+gcloud iam roles create tracegateStop --project=$PROJECT \
+  --permissions=compute.instances.get,compute.instances.stop,compute.instances.setMetadata
+gcloud compute instances add-iam-policy-binding $VM --project=$PROJECT --zone=$ZONE \
+  --member=serviceAccount:$STOP_SA --role=projects/$PROJECT/roles/tracegateStop
+gcloud iam service-accounts add-iam-policy-binding $VM_SA --project=$PROJECT \
+  --member=serviceAccount:$STOP_SA --role=roles/iam.serviceAccountUser   # GCE requires actAs for setMetadata
+
+cd node_modules/tracegate-ci/src/remote/providers/gce-budget-stop
+gcloud functions deploy tracegate-budget-stop --gen2 --project=$PROJECT --region=$REGION \
+  --runtime=nodejs22 --entry-point=budgetStop --source=. --trigger-topic=tracegate-ci-budget \
+  --service-account=$STOP_SA --trigger-service-account=$STOP_SA \
+  --ingress-settings=internal-only --max-instances=1 \
+  --set-env-vars=TRACEGATE_GCE_PROJECT=$PROJECT,TRACEGATE_GCE_ZONE=$ZONE,TRACEGATE_GCE_INSTANCE=$VM
+gcloud functions add-invoker-policy-binding tracegate-budget-stop --project=$PROJECT --region=$REGION \
+  --member=serviceAccount:$STOP_SA
+```
+
+- **The budget stop's IAM:** the custom role, bound on the one instance, not the project.
+  `iam.serviceAccountUser` is granted on the VM's own account only, and that account holds
+  no roles. `run.invoker` is granted on the function only, for its Eventarc trigger.
+- **Test it** by publishing a message with cost at or over budget, then check that the VM
+  stops, the flag is set, and `npx tracegate remote run` falls back:
+  `gcloud pubsub topics publish tracegate-ci-budget --message='{"costAmount":1,"budgetAmount":1}'`.
+- **To re-enable the VM**, remove the flag yourself:
+  `gcloud compute instances remove-metadata $VM --zone=$ZONE --keys=tracegate-remote-disabled`.
+
 ## Configuration
 
 Three layers, the later winning: the `remote` section of `tracegate.config.json`, then
@@ -237,6 +453,7 @@ never raise it.
 | `tracegate remote cancel --id i` | Ask the worker to cancel. The supervisor stops the processes and records the cleanup. |
 | `tracegate remote payload [--out f.tgz] [--json]` | This install's policy pin, and optionally the payload. |
 | `tracegate remote install-worker --config f [--force]` | Provision this Linux host (root). |
+| `tracegate remote provision-gce [--project p] [--zone z] [--instance i] [--client-key f.pub] [--wait-min n] [--yes]` | Write a GCE worker's configuration into an existing instance's metadata and restart it. It prints the change and does nothing without `--yes`. See [Google Compute Engine](#google-compute-engine). |
 | `tracegate remote worker` / `runner <id>` / `recover` | The worker host's installed entry points. You do not run these yourself. |
 
 ## Merge train
@@ -274,8 +491,9 @@ config)` or default export returns an object with these members:
 Whatever `reach` returns, SSH still connects to that literal address with the pinned key
 and `ProxyCommand=none`. A provider that opens a relay (a cloud tunnel to `127.0.0.1`)
 does it in-process and returns the local port. A provider cannot change the host key,
-the identity, the account rules or the result checks. A cloud provider is a separate
-plugin. This package ships only the static one.
+the identity, the account rules or the result checks. This package ships the static
+provider and `gce` ([Google Compute Engine](#google-compute-engine)). Any other cloud is a
+separate plugin.
 
 `src/remote-provision.sh` can be sourced with `TRACEGATE_REMOTE_PROVISION_LIB=1` to get
 its `tgr_*` steps without running its main. A cloud image's boot script uses that to
