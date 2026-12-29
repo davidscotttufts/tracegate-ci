@@ -96,6 +96,8 @@
     "test:broker-service": "node test/broker-service.mjs",
     "test:landall": "node test/landall.mjs",
     "test:fleet": "node test/fleet.mjs",
+    "test:remote-gce": "node test/remote-gce.mjs && node test/remote-gce-budget-stop.mjs && node test/remote-gce-startup.mjs",
+    "test:remote": "node test/remote-frame.mjs && node test/remote-job.mjs && node test/remote-source.mjs && node test/remote-ssh.mjs && node test/remote-result.mjs && node test/remote-accept.mjs && node test/remote-control.mjs && node test/remote-cancel.mjs && node test/remote-status.mjs && node test/remote-publish.mjs && node test/remote-supervisor.mjs && node test/remote-static.mjs && node test/remote-e2e.mjs && node test/remote-train.mjs && node test/remote-provision.mjs && node test/remote-gce.mjs && node test/remote-gce-budget-stop.mjs && node test/remote-gce-startup.mjs",
     "check:leaks": "node scripts/check-leaks.mjs"
   },
   "peerDependencies": {

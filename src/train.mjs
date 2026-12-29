@@ -42,6 +42,13 @@
 // verdict can stop a train, never land anything.
 // Pushing is opt-in (`--push`), never the default.
 //
+// Remote-first (`--remote-gate`, or "remote": {"train": true}): each gate first runs
+// `tracegate remote run` on the batch's merge commit (docs/remote-gate.md). Green
+// counts only when its acceptance names that exact commit and tree; red is final
+// for the batch (no local second chance); a fallback (host unreachable within the
+// reach bound, busy, refused, timed out, evidence refused, …) gates locally, as if
+// the remote gate did not exist. The remote gate never lands anything by itself.
+//
 // The queue is `trainq-<host>.tsv`, append-only: add, drop, landed, rejected,
 // held (a held PR stays queued).
 import { spawnSync } from 'node:child_process';
@@ -127,14 +134,20 @@ function checkedOutAt(branch) {
 const sh = (args, opts) => spawnSync(args[0], args.slice(1), { encoding: 'utf8', ...opts });
 const gitIn = (dir, ...a) => sh(['git', '-C', dir, ...a], { stdio: ['ignore', 'pipe', 'pipe'] });
 
-/** Build the merge of `prs` on `base` in a fresh worktree: { dir, head, merged, conflicts }. */
-function build(base, prs, id) {
+// A fresh worktree has no node_modules; a local gate uses the repository's.
+function linkNodeModules(dir) {
+  const nm = path.join(ctx().root, 'node_modules');
+  if (fs.existsSync(nm) && !fs.existsSync(path.join(dir, 'node_modules'))) fs.symlinkSync(nm, path.join(dir, 'node_modules'));
+}
+
+/** Build the merge of `prs` on `base` in a fresh worktree: { dir, head, merged, conflicts }.
+ * With `remote`, node_modules is linked only if the gate falls back to local: the
+ * remote snapshot refuses a tree with an untracked file, and a symlink is one. */
+function build(base, prs, id, { remote = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `tracegate-train-${id}-`));
   const r = gitIn(ctx().root, 'worktree', 'add', '--detach', '--quiet', dir, base);
   if (r.status !== 0) throw new Error(`train: worktree add failed: ${r.stderr.trim()}`);
-  // A fresh worktree has no node_modules; the gate uses the repository's.
-  const nm = path.join(ctx().root, 'node_modules');
-  if (fs.existsSync(nm) && !fs.existsSync(path.join(dir, 'node_modules'))) fs.symlinkSync(nm, path.join(dir, 'node_modules'));
+  if (!remote) linkNodeModules(dir);
   const merged = [], conflicts = [];
   const id8 = ['-c', 'user.name=tracegate train', '-c', 'user.email=train@tracegate.invalid', '-c', 'commit.gpgsign=false'];
   for (const p of prs) {
@@ -148,6 +161,26 @@ function remove(dir) {
   gitIn(ctx().root, 'worktree', 'remove', '--force', dir);
   fs.rmSync(dir, { recursive: true, force: true });
   gitIn(ctx().root, 'worktree', 'prune');
+}
+
+/** The remote-first attempt: 'green' | 'red' | 'fallback'. `head` is the batch's
+ * merge commit, gated on the worker against `base` (the target's commit). */
+export function remoteGate(dir, o, head, base, target, say = () => {}) {
+  const env = { ...process.env, TRACEGATE_ROOT: ctx().root };
+  const r = sh([process.execPath, CLI, 'remote', 'run', '--train', '--repo', dir, '--base', base, '--base-ref', `refs/heads/${target}`],
+    { cwd: ctx().root, env, stdio: ['ignore', 'pipe', o.quiet ? 'ignore' : 'inherit'] });
+  let out = {};
+  try { out = JSON.parse(String(r.stdout).trim().split('\n').at(-1)); } catch { /* no outcome: fallback below */ }
+  const where = `remote ${out.runner ?? 'worker'}${out.id ? ` (request ${String(out.id).slice(0, 12)})` : ''}`;
+  if (r.status === 0 && out.verdict === 'green') {
+    // The acceptance must name THIS commit and its exact tree, or it is not ours.
+    const tree = gitIn(dir, 'rev-parse', `${head}^{tree}`).stdout.trim();
+    if (out.accepted?.commit === head && out.accepted?.tree === tree) { say(`gate ran on: ${where} — GREEN`); return 'green'; }
+    say(`remote acceptance does not match ${head.slice(0, 9)}; gating locally`); return 'fallback';
+  }
+  if (r.status === 1 && out.verdict === 'red') { say(`gate ran on: ${where} — RED${out.log ? ` (log: ${out.log})` : ''}`); return 'red'; }
+  say(`remote fallback: ${out.reason ?? `exit ${r.status}`} — gating locally`);
+  return 'fallback';
 }
 
 /** Run the gate in `dir`; true when it exits 0. */
@@ -200,6 +233,8 @@ export function run(o = {}) {
       out.advice = a.id; alone = a.alone;
       if (alone.length) say(`advice ${a.id}: ${alone.join(', ')} alone (reach ${alone.map((p) => a.reach[p]).join(', ')})`);
     } catch (e) { say(`no advice (${e.message}); one batch.`); }
+    const remoteOn = !!(o['remote-gate'] || (ctx().remote?.train && process.env.TRACEGATE_REMOTE !== 'off'));
+    if (remoteOn) say('gating remote-first (tracegate remote run); a fallback gates locally.');
     const batches = [...q.filter((p) => alone.includes(p.pr)).map((p) => [p]), q.filter((p) => !alone.includes(p.pr))].filter((b) => b.length);
     const reject = (p, why) => { appendTsv('trainq-', TRAINQ_HEADER, [now(), p.pr, p.ref, p.sha, target, 'rejected', why]); out.rejected.push({ pr: p.pr, why }); say(`${p.pr} rejected: ${why}`); };
     const halted = () => out.invalidated || out.stopped;
@@ -209,14 +244,16 @@ export function run(o = {}) {
     // head }) or null (green, conflicts only, or the train stopped).
     const gateOnce = (prs) => {
       if (!prs.length || halted()) return null;
-      const b = build(tip, prs, `${out.gates + 1}`);
+      const b = build(tip, prs, `${out.gates + 1}`, { remote: remoteOn });
       try {
         for (const p of b.conflicts) reject(p, 'merge conflict');
         if (!b.merged.length) return null;
         const label = `${target}+${b.merged.map((p) => p.pr).join('+')}`;
         out.gates++;
         say(`gate ${out.gates}: ${b.merged.map((p) => p.pr).join(', ')} on ${tip.slice(0, 9)}`);
-        if (gate(b.dir, o, label, trainId, b.merged, tip)) {
+        let verdict = remoteOn ? remoteGate(b.dir, o, b.head, tip, target, say) : 'fallback';
+        if (verdict === 'fallback') { linkNodeModules(b.dir); verdict = gate(b.dir, o, label, trainId, b.merged, tip) ? 'green' : 'red'; }
+        if (verdict === 'green') {
           const tree = gitIn(b.dir, 'rev-parse', `${b.head}^{tree}`).stdout.trim();
           const why = land(target, tip, b.head);
           if (why) { out.invalidated = why; say(`not landed: ${why}. The train stops; the queue is kept.`); return null; }
@@ -295,5 +332,5 @@ export function train(sub, o) {
   if (sub === 'drop') { drop(o); console.log(`tracegate train: ${o.pr} dropped`); return 0; }
   if (sub === 'status') { const s = status(o); console.log(o.json ? JSON.stringify(s, null, 2) : [`queued (${s.queued.length}):`, ...s.queued.map((p) => `  ${p.pr.padEnd(16)} ${p.sha} → ${p.target}  (${p.ref})`), 'recent:', ...s.recent.map((r) => `  ${r.at}  ${r.pr.padEnd(16)} ${r.event}${r.note ? `  ${r.note}` : ''}`)].join('\n')); return 0; }
   if (sub === 'run') { const r = run(o); if (o.json) console.log(JSON.stringify(r, null, 2)); return r.invalidated || r.stopped || r.rejected.length || r.held.length ? 1 : 0; }
-  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--max-holds n] [--push] [--json]');
+  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--max-holds n] [--push] [--remote-gate] [--json]');
 }
