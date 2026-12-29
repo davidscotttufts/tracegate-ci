@@ -1,0 +1,525 @@
+# Remote gate: run the full gate on a Linux box over SSH
+
+`tracegate remote run` sends one clean, committed candidate to a Linux worker you
+control (a spare PC, a WSL2 distro on a Windows machine, a VM), runs the project's own
+gate there, and checks the result on your machine. The point is to keep the machine you
+work on free while a long gate runs, without trusting anything the worker says that you
+cannot check.
+
+```sh
+npx tracegate remote run            # gate HEAD on the worker; exit 0 green, 1 red, 3 fallback
+npx tracegate train run --remote-gate   # a merge train that gates remote-first
+```
+
+A **fallback** (exit 3) means "gate locally". It is never a red. You get one when:
+
+- the host does not answer within the reach bound (30 s);
+- the worker is busy with another job;
+- the worker refuses the request;
+- the job times out or is interrupted;
+- the result fails a local check.
+
+A **red** means the remote gate ran the project's gate command and that command failed.
+In a merge train a remote red is final for the batch, and there is no local second
+chance.
+
+## Contents
+
+- [Trust model](#trust-model)
+- [What is never imported](#what-is-never-imported)
+- [Set up an SSH Linux host](#set-up-an-ssh-linux-host)
+- [WSL2 on a Windows PC](#wsl2-on-a-windows-pc)
+- [Google Compute Engine](#google-compute-engine)
+- [Configuration](#configuration)
+- [Commands](#commands)
+- [Merge train](#merge-train)
+- [Providers](#providers)
+- [How a job runs](#how-a-job-runs)
+
+## Trust model
+
+The worker is a **trusted runner**: you provision it and you hold its keys. Everything
+below checks that you reached that runner and that it ran your gate on your exact tree.
+None of it makes a compromised worker safe. A result is evidence from a machine you
+trust. It is not a signature that would survive that machine being taken over.
+
+- **A literal host and one pinned key.** SSH connects to a literal `user@host:port`,
+  never a name from `~/.ssh/config`: it is run as `ssh -F /dev/null`. The host's ONE
+  Ed25519 public key is pinned. It is the only line of a private `known_hosts`, under a
+  dedicated alias, with `StrictHostKeyChecking=yes`. There is no CA, no wildcard, no DNS
+  record (`VerifyHostKeyDNS=no`) and no automatic key update (`UpdateHostKeys=no`). A host
+  that shows any other key is refused at once, as a fallback named
+  `remote gate host key mismatch`.
+- **No indirection.** The SSH command sets these options:
+  - `ProxyCommand=none` and `ProxyJump=none`;
+  - `ControlMaster=no`, plus no agent and no forwarding of any kind;
+  - `IdentitiesOnly=yes`, with only the one identity file you configure;
+  - `BatchMode=yes`, so there is no password or keyboard-interactive prompt;
+  - `SendEnv -*`, so no environment variable is sent.
+- **A forced command.** On the worker, the gate key's `authorized_keys` line is
+  `restrict,command="/usr/local/libexec/tracegate-remote-worker",from="<your range>"`.
+  The key can run only the installed worker, only from your network, with no TTY and no
+  forwarding. Keys come only from `/etc/ssh/authorized_keys/<user>`. The gate runs as
+  that same user, and it cannot add a key for itself there.
+- **Nothing in the request chooses anything.** The request carries the candidate as data:
+  - a git bundle;
+  - a manifest of its refs;
+  - commit, tree and base SHAs;
+  - its expiry;
+  - the runner id;
+  - the policy pin.
+
+  The worker's paths, its gate command, its environment and its launcher are installed
+  configuration. The source is rebuilt into a fresh `.git`, with hooks, fsmonitor and
+  protocols switched off. The bundle is verified in an empty object store and checked
+  with `fsck --strict`. Symlinks that leave the tree and submodules are refused.
+- **A policy pin.** The worker's code is `src/remote/` of tracegate-ci. Its sha256
+  (`tracegate remote payload`) is the policy pin. The controller refuses to submit unless
+  its OWN payload hashes to the pinned policy. The worker journals every job under it. So
+  the controller and the worker run the same reviewed code: upgrade both, then update the
+  pin.
+- **The result is checked here, by code installed here.** `result.json` must name:
+  - this request, its bytes, the runner and the policy;
+  - the commit, the base, the base ref, the ref snapshot and the bundle;
+  - a tree that is the same before and after the gate, with a clean checkout;
+  - exit 0, and times inside the request's lifetime.
+
+  The gate log's and the evidence file's bytes must match their digests. The gate the
+  worker reports must EQUAL the gate in your local configuration: the same install steps,
+  the same command and the same evidence file. The local checkout is re-read on both
+  sides of that check, so it cannot have moved. Optionally, `requireNode` pins the
+  worker's Node version, and your own `evidenceValidator` checks the evidence file.
+
+## What is never imported
+
+A remote green is **not** written into the local Tracegate ledger. No footprint, verdict,
+shadow row or full-run record comes back. A footprint recorded on a Linux worker is not a
+footprint of your Mac: paths, platform, toolchain and timing all differ, and Tracegate
+reuses a verdict only on the platform where it was proven. The remote gate answers one
+question: did this exact tree pass the project's gate over there? Acceptance never
+authorizes a merge by itself (`mergeAuthorized: false`). The merge train applies its own
+compare-and-swap rules on top.
+
+## Set up an SSH Linux host
+
+You need a Debian or Ubuntu host with systemd that you can reach over SSH from your
+machine, and `sudo` on it. Install tracegate-ci there (the same version as on your
+machine), then provision it.
+
+1. **On your machine**, make a key for the gate and nothing else:
+
+   ```sh
+   ssh-keygen -t ed25519 -N '' -f ~/.ssh/tracegate_remote -C tracegate-remote
+   ```
+
+2. **On the worker**, write a config file. It holds no secrets: the key is the public
+   half.
+
+   ```sh
+   RUNNER_ID=gatebox
+   CLIENT_KEY="ssh-ed25519 AAAA… tracegate-remote"   # ~/.ssh/tracegate_remote.pub
+   CLIENT_FROM=192.168.1.0/24                         # where your machine connects from
+   GATE_SPEC='{"install":["npm ci --no-audit --no-fund"],"command":"npm test"}'
+   SSH_PORT=22
+   # NODE_VERSION=22.13.1 NODE_SHA256=<from nodejs.org SHASUMS256.txt>
+   # EXTRA_PACKAGES="chromium"
+   # SSHD_ALLOW_USERS="you"      # see the warning below
+   ```
+
+   Then run, from the tracegate-ci install on the worker:
+
+   ```sh
+   sudo npx tracegate remote install-worker --config ./worker.conf
+   ```
+
+   The script then does the following:
+   - installs `git`, `python3`, `openssh-server` and a few tools, plus Node if you
+     pinned one;
+   - creates the unprivileged `ci` account;
+   - copies the payload root-owned to `/usr/local/libexec/tracegate-remote/`;
+   - writes `/etc/tracegate-remote/worker.json`;
+   - adds a boot unit that settles jobs a dead runner left;
+   - writes the sshd configuration (one key, one forced command, one source range).
+
+   It prints the values to pin.
+
+   > **sshd is configured for a dedicated gate host.** `AllowUsers` is set to `ci`, and
+   > keys are read only from `/etc/ssh/authorized_keys/<user>`. On a machine you also
+   > log into yourself, set `SSHD_ALLOW_USERS="you"` AND copy your key to
+   > `/etc/ssh/authorized_keys/you` BEFORE you run it, or you lock yourself out of SSH.
+
+3. **Check the host key out of band** (on the worker's console, not over the network you
+   are about to trust):
+
+   ```sh
+   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+   ```
+
+4. **On your machine**, put the printed values in `~/.config/tracegate/remote.json`:
+
+   ```json
+   {
+     "host": "ci@gatebox.test:22",
+     "runnerId": "gatebox",
+     "publicHostKey": "ssh-ed25519 AAAA…",
+     "identityFile": "~/.ssh/tracegate_remote",
+     "policySha256": "<the printed pin; equals `tracegate remote payload` here>"
+   }
+   ```
+
+   Put the gate in the project's `tracegate.config.json`, so every machine agrees on it.
+   It must equal `GATE_SPEC` on the worker:
+
+   ```json
+   { "remote": { "install": ["npm ci --no-audit --no-fund"], "gate": "npm test" } }
+   ```
+
+5. Try it: `npx tracegate remote run`.
+
+A host without systemd works with `LAUNCHER=detach`: the runner is then a detached
+process rather than a `systemd-run --user` unit. You also run
+`node /usr/local/libexec/tracegate-remote/main.mjs recover` as `ci` at boot yourself.
+
+## WSL2 on a Windows PC
+
+WSL2 works as a static host. Before you provision it:
+
+- **systemd**: put this in `/etc/wsl.conf` inside the distro, then run
+  `wsl.exe --shutdown` from PowerShell and reopen the distro:
+
+  ```ini
+  [boot]
+  systemd=true
+  ```
+
+  The script checks that systemd is PID 1 and says so when it is not.
+- **Reaching it.** With WSL's mirrored networking, sshd's port is Windows' port: use
+  `SSH_PORT=2222` if Windows already uses 22, and allow it in Windows Firewall. A
+  Tailscale address avoids port forwarding altogether. Then set
+  `CLIENT_FROM=100.64.0.0/10` and use the Tailscale name in `host`.
+- **Keep it awake.** A sleeping PC is an unreachable host. That is a fallback within
+  30 s, never a stall, but it gates nothing.
+
+## Google Compute Engine
+
+The built-in `gce` provider runs the gate on a Compute Engine VM that is stopped while
+nobody gates. It shells out to `gcloud` (no extra npm dependency). Your machine needs
+`gcloud`, signed in with an account that may start the VM and open an IAP tunnel to it.
+
+- **Start.** A `TERMINATED` VM is started, and the controller waits for SSH. Starting
+  takes up to `startBoundMs` (3 min), else it is a fallback. A start that fails because
+  the zone has no capacity is a fallback too.
+- **Stop.** The VM powers itself off after 15 minutes with no gate, no worker process and
+  no SSH session (`provision.idleMin`). A guest poweroff is a GCE stop. A controller never
+  stops the VM, because another machine may be mid-gate.
+- **Disabled flag.** A VM whose metadata holds `tracegate-remote-disabled` (any value,
+  even empty) is a fallback, in every state, and is never started. The budget stop below
+  sets it, and you can set it by hand for maintenance. Only you clear it.
+- **IAP only.** The VM has no external address and accepts SSH only from Google's IAP
+  TCP-forwarding range. The controller opens a relay on `127.0.0.1`, and each connection
+  runs through its own `gcloud compute start-iap-tunnel <vm> 22 --listen-on-stdin`. SSH
+  then connects to that literal address with the pinned host key and `ProxyCommand=none`,
+  as for a static host. The provider never hands SSH an address from the instance
+  description.
+
+What it costs (us-central1, on demand, December 2026; check current prices):
+
+- `c2d-standard-16` (16 vCPU, 64 GB): about **$0.73/h**, only while it runs. A 45-minute
+  gate plus the 15-minute idle tail is about $0.73.
+- 100 GB `pd-balanced` boot disk: about **$10/month, also while the VM is stopped**.
+- Cloud NAT for egress (npm, apt): a few dollars a month at gate volumes.
+
+### 1. The network
+
+Use a dedicated VPC, so that the default network's `default-allow-ssh` from `0.0.0.0/0`
+never applies. Give it one ingress rule: tcp:22 from the IAP range `35.235.240.0/20` to
+the VM's tag. Add Cloud NAT for egress, so the VM needs no external address.
+
+```sh
+PROJECT=my-project REGION=us-central1 ZONE=us-central1-b VM=tracegate-gate
+gcloud compute networks create tracegate-ci --project=$PROJECT --subnet-mode=custom
+gcloud compute networks subnets create tracegate-ci-$REGION --project=$PROJECT --network=tracegate-ci \
+  --region=$REGION --range=10.88.0.0/24 --enable-private-ip-google-access
+gcloud compute firewall-rules create tracegate-ci-allow-iap-ssh --project=$PROJECT --network=tracegate-ci \
+  --direction=INGRESS --action=ALLOW --rules=tcp:22 --source-ranges=35.235.240.0/20 --target-tags=tracegate-gate
+gcloud compute routers create tracegate-ci-router --project=$PROJECT --network=tracegate-ci --region=$REGION
+gcloud compute routers nats create tracegate-ci-nat --project=$PROJECT --router=tracegate-ci-router \
+  --region=$REGION --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges
+```
+
+On the VM, sshd's `authorized_keys` line also carries `from="35.235.240.0/20"`
+(`CLIENT_FROM` of the static host is fixed to the IAP range), so even a firewall mistake
+does not let the key in from anywhere else.
+
+### 2. The service accounts
+
+- **The VM's account has no roles and no access scopes.** The VM cannot call any Google
+  API and holds no credentials. It reads its own metadata and writes its own guest
+  attribute through the metadata server, which needs neither.
+- **The budget stop's account** (step 6) gets only a custom role bound on the one
+  instance.
+- **No human binding is added for the VM itself.** Each controller's account needs to
+  read and start the instance and open the tunnel: `roles/iap.tunnelResourceAccessor` and a
+  custom role with `compute.instances.get` and `compute.instances.start`, both on the
+  instance. To run `provision-gce` it also needs `compute.instances.setMetadata`,
+  `compute.instances.stop` and `compute.instances.getGuestAttributes`, plus
+  `roles/iam.serviceAccountUser` on the VM's account, which GCE requires for
+  `setMetadata`.
+
+```sh
+gcloud iam service-accounts create tracegate-vm --project=$PROJECT --display-name="Gate VM for tracegate-ci (no roles)"
+VM_SA="tracegate-vm@${PROJECT}.iam.gserviceaccount.com"
+```
+
+### 3. The VM
+
+Debian 12, Shielded VM, no external address, the role-less account with no scopes,
+project-wide SSH keys blocked and OS Login off (only the gate key in
+`/etc/ssh/authorized_keys/ci` is accepted), guest attributes on, and a label to filter
+the budget by:
+
+```sh
+gcloud compute instances create $VM --project=$PROJECT --zone=$ZONE \
+  --machine-type=c2d-standard-16 --image-family=debian-12 --image-project=debian-cloud \
+  --boot-disk-size=100GB --boot-disk-type=pd-balanced \
+  --network=tracegate-ci --subnet=tracegate-ci-$REGION --no-address --tags=tracegate-gate \
+  --service-account=$VM_SA --no-scopes \
+  --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
+  --labels=tracegate-remote=gate \
+  --metadata=block-project-ssh-keys=TRUE,enable-oslogin=FALSE,enable-guest-attributes=TRUE
+gcloud compute disks add-labels $VM --project=$PROJECT --zone=$ZONE --labels=tracegate-remote=gate
+```
+
+### 4. The configuration
+
+The project's `tracegate.config.json` names the provider and the gate, so every machine
+agrees on both:
+
+```json
+{ "remote": {
+    "provider": "gce",
+    "providerOptions": { "project": "my-project", "zone": "us-central1-b", "instance": "tracegate-gate",
+      "provision": { "nodeVersion": "22.13.1", "nodeSha256": "<from SHASUMS256.txt>", "extraPackages": ["jq"] } },
+    "install": ["npm ci --no-audit --no-fund"], "gate": "npm test" } }
+```
+
+Each controller's `~/.config/tracegate/remote.json` holds its own key and the pins that
+`provision-gce` prints:
+
+```json
+{ "runnerId": "tracegate-gate", "identityFile": "~/.ssh/tracegate_remote",
+  "publicHostKey": "ssh-ed25519 AAAA…", "policySha256": "<the printed pin>" }
+```
+
+`providerOptions`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `project`, `zone`, `instance` | (required) | The VM. |
+| `iap` | `true` | Must be `true`: IAP is the only reach. |
+| `disabledKey` | `tracegate-remote-disabled` | The metadata key whose presence disables the VM. |
+| `startBoundMs` | 180000 | The bound for start plus SSH readiness (at most 15 min). |
+| `pollMs` | 5000 | How often a starting VM is re-read. |
+| `gcloud` | `gcloud` | The gcloud command or path. |
+| `user` | `ci` | The gate account on the VM. |
+| `provision` | `{}` | For `provision-gce` only: `nodeVersion` + `nodeSha256`, `extraPackages`, `gateEnv`, `maxGateMin` (120), `idleMin` (15), `autoUpgrades` (true), `retire`. |
+
+### 5. Provision the VM
+
+`provision-gce` writes the worker's configuration into the VM's metadata, then restarts
+it. On boot, `src/remote/providers/gce-startup.sh` (the `startup-script`) reads that
+metadata. It sources `src/remote-provision.sh` in library mode and provisions the worker
+as `install-worker` would. It runs again only when the metadata changes. Run it once
+without `--yes` to see the change:
+
+```sh
+npx tracegate remote provision-gce          # prints each key it would add or change
+npx tracegate remote provision-gce --yes    # writes, stops/starts the VM, waits for the host key
+```
+
+- It reads the gate, the runner id and the client key (`<identityFile>.pub`) from the
+  remote config. The gate on the VM is therefore the one the controllers check results
+  against.
+- A RUNNING VM is stopped and started, which interrupts a gate on it (its controller falls
+  back). A TERMINATED one is started.
+- A VM whose disabled flag is set gets its metadata, but is not started. Its flag is not
+  cleared.
+- It prints the `runnerId`, `policySha256` and `publicHostKey` to pin. The host key comes
+  from the VM over the authenticated GCE API. To read it again:
+  `gcloud compute instances get-guest-attributes $VM --zone=$ZONE --query-path=tracegate-remote/host-key`.
+
+| Metadata key | Value |
+|---|---|
+| `startup-script` | `gce-startup.sh` |
+| `enable-guest-attributes` | `TRUE` |
+| `tracegate-remote-provision-b64`, `-provision-sha` | `src/remote-provision.sh` and its sha256 (checked before it is sourced) |
+| `tracegate-remote-payload-b64`, `-payload-sha` | the worker payload (`.tgz`) and its sha256 (checked before it is unpacked) |
+| `tracegate-remote-policy-sha` | the policy pin; the installed payload must hash to it |
+| `tracegate-remote-runner-id` | the runner id |
+| `tracegate-remote-client-key` | the controller's ed25519 public key |
+| `tracegate-remote-gate-spec`, `-gate-env` | the gate (JSON) and extra gate environment (JSON) |
+| `tracegate-remote-node-version`, `-node-sha256` | Node to install (optional) |
+| `tracegate-remote-extra-packages` | apt packages (optional) |
+| `tracegate-remote-max-gate-min`, `-idle-min`, `-auto-upgrades` | 120, 15, 1 |
+| `tracegate-remote-retire` | systemd units an older provisioning left, disabled at every boot |
+| `tracegate-remote-disabled` | the disabled flag (set by the budget stop or by hand; never by `provision-gce`) |
+
+The VM publishes its host key as the guest attribute `tracegate-remote/host-key`.
+
+**A VM that an older script provisioned** may still run that script's units. Its idle
+timer is the dangerous one: it does not know this worker's jobs and can power the VM off
+mid-gate. List such units in `provision.retire` (for example `["old-idle.timer",
+"old-recover.service"]`). The boot script disables and stops them first, before it
+provisions anything.
+
+### 6. Budget stop (optional)
+
+A Cloud Billing budget only notifies. The function in
+`src/remote/providers/gce-budget-stop/` is the action. When a budget message reports
+`costAmount >= budgetAmount`, it sets the disabled flag, then stops the VM, and waits for
+both operations. Any failure is an error, so Eventarc retries. The target comes from the
+deployment's environment, never from the message. Budget notifications can lag by
+hours, so the cap is approximate. The idle stop and the gate's own time limit bound how
+far a run can overshoot.
+
+```sh
+gcloud pubsub topics create tracegate-ci-budget --project=$PROJECT
+# A budget (console or `gcloud billing budgets create`) on this project, filtered to the label
+# tracegate-remote=gate, with thresholds 50/90/100 % and the topic above for notifications.
+
+gcloud iam service-accounts create tracegate-budget-stop --project=$PROJECT
+STOP_SA="tracegate-budget-stop@${PROJECT}.iam.gserviceaccount.com"
+gcloud iam roles create tracegateStop --project=$PROJECT \
+  --permissions=compute.instances.get,compute.instances.stop,compute.instances.setMetadata
+gcloud compute instances add-iam-policy-binding $VM --project=$PROJECT --zone=$ZONE \
+  --member=serviceAccount:$STOP_SA --role=projects/$PROJECT/roles/tracegateStop
+gcloud iam service-accounts add-iam-policy-binding $VM_SA --project=$PROJECT \
+  --member=serviceAccount:$STOP_SA --role=roles/iam.serviceAccountUser   # GCE requires actAs for setMetadata
+
+cd node_modules/tracegate-ci/src/remote/providers/gce-budget-stop
+gcloud functions deploy tracegate-budget-stop --gen2 --project=$PROJECT --region=$REGION \
+  --runtime=nodejs22 --entry-point=budgetStop --source=. --trigger-topic=tracegate-ci-budget \
+  --service-account=$STOP_SA --trigger-service-account=$STOP_SA \
+  --ingress-settings=internal-only --max-instances=1 \
+  --set-env-vars=TRACEGATE_GCE_PROJECT=$PROJECT,TRACEGATE_GCE_ZONE=$ZONE,TRACEGATE_GCE_INSTANCE=$VM
+gcloud functions add-invoker-policy-binding tracegate-budget-stop --project=$PROJECT --region=$REGION \
+  --member=serviceAccount:$STOP_SA
+```
+
+- **The budget stop's IAM:** the custom role, bound on the one instance, not the project.
+  `iam.serviceAccountUser` is granted on the VM's own account only, and that account holds
+  no roles. `run.invoker` is granted on the function only, for its Eventarc trigger.
+- **Test it** by publishing a message with cost at or over budget, then check that the VM
+  stops, the flag is set, and `npx tracegate remote run` falls back:
+  `gcloud pubsub topics publish tracegate-ci-budget --message='{"costAmount":1,"budgetAmount":1}'`.
+- **To re-enable the VM**, remove the flag yourself:
+  `gcloud compute instances remove-metadata $VM --zone=$ZONE --keys=tracegate-remote-disabled`.
+
+## Configuration
+
+Three layers, the later winning: the `remote` section of `tracegate.config.json`, then
+`~/.config/tracegate/remote.json` (or `$TRACEGATE_REMOTE_CONFIG`), then environment
+variables. Unknown keys are an error.
+
+| Key | Env | Default | Meaning |
+|---|---|---|---|
+| `host` | `TRACEGATE_REMOTE_HOST` | (required for the static host) | `user@host[:port]`. The user is never `root`. The host is a literal DNS name or IPv4 address. |
+| `runnerId` | `TRACEGATE_REMOTE_RUNNER` | (required) | Must equal the worker's `RUNNER_ID`. |
+| `publicHostKey` | `TRACEGATE_REMOTE_HOST_KEY` | (required) | The worker's `ssh-ed25519 AAAA…` host key. |
+| `identityFile` | `TRACEGATE_REMOTE_KEY` | (required) | Your private key for the gate (absolute, or `~/…`). |
+| `policySha256` | `TRACEGATE_REMOTE_POLICY` | (required) | The policy pin (`tracegate remote payload`). |
+| `install` | | `[]` | Install steps: a string run with `sh -c` at the checkout root, or `{ "run", "cwd" }`. |
+| `gate` | | (required) | The ONE gate command (same forms). |
+| `evidenceFile` | | none | A file the gate writes (relative to the checkout), returned as `evidence.json`. A missing file fails the gate. |
+| `evidenceValidator` | | none | A module in THIS checkout exporting `validateEvidence({ evidence, request, result })`. It throws to refuse. It is never loaded from a candidate. |
+| `requireNode` | | none | A regular expression the worker's Node version must match. |
+| `baseRef` | | `refs/remotes/origin/main` | The ref the candidate's base must be. The train passes its target branch. |
+| `maxMin` / `trainMaxMin` | | 180 / 75 | The whole remote attempt's bound. Past it the job is cancelled and the outcome is a fallback. |
+| `pollSec` | | 30 | Status poll interval. |
+| `train` | | false | `train run` gates remote-first without `--remote-gate`. |
+| `provider`, `providerOptions` | `TRACEGATE_REMOTE_PROVIDER` | static | See [Providers](#providers). |
+| `enabled` | `TRACEGATE_REMOTE=off` | true | Off: `remote run` falls back at once. |
+
+`TRACEGATE_REMOTE_REACH_MS` can lower the 30 s reach bound, which helps in tests. It can
+never raise it.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `tracegate remote run [--repo d] [--base sha] [--base-ref ref] [--max-min n] [--accept-out f] [--json]` | Gate the clean HEAD of `--repo`. Prints one JSON outcome. `--accept-out` writes the acceptance record (0600) for a caller that checks it before merging. |
+| `tracegate remote status [--id i]` | Without `--id`: the requests this machine sent (kept in `~/.cache/tracegate/remote/requests`). With it: the worker's journal state for that request. |
+| `tracegate remote fetch --id i [--out dir]` | Bring a finished job's gate log home, gzipped. A green run's log comes home by itself. |
+| `tracegate remote cancel --id i` | Ask the worker to cancel. The supervisor stops the processes and records the cleanup. |
+| `tracegate remote payload [--out f.tgz] [--json]` | This install's policy pin, and optionally the payload. |
+| `tracegate remote install-worker --config f [--force]` | Provision this Linux host (root). |
+| `tracegate remote provision-gce [--project p] [--zone z] [--instance i] [--client-key f.pub] [--wait-min n] [--yes]` | Write a GCE worker's configuration into an existing instance's metadata and restart it. It prints the change and does nothing without `--yes`. See [Google Compute Engine](#google-compute-engine). |
+| `tracegate remote worker` / `runner <id>` / `recover` | The worker host's installed entry points. You do not run these yourself. |
+
+## Merge train
+
+`tracegate train run --remote-gate` (or `"remote": { "train": true }`) first gates each
+batch's merge commit remotely, against the train's target branch as the base ref.
+
+- **Green** counts only when the acceptance names that exact commit and its tree.
+- **Red** is final for the batch, which is then bisected as usual.
+- **Fallback** (host unreachable within 30 s, busy, refused, timed out, evidence refused)
+  gates the batch locally, exactly as without the option.
+
+The remote attempt holds no broker lease, because the worker does the work. A local
+fallback takes the usual lease.
+
+## Providers
+
+The controller asks a provider "is the host up, and where is it?" before it connects. The
+built-in provider is the static host: no start, no cloud call of any kind, just a TCP
+check within the reach bound. A provider is a module named in `provider` (a path relative
+to the checkout that holds the config, or a package name). Its `createProvider(options,
+config)` or default export returns an object with these members:
+
+| Member | Required | Meaning |
+|---|---|---|
+| `name` | no | A short word for logs. |
+| `planned()` | no | `{ host, port, user? }` when known before any call. It is checked against every SSH rule first. |
+| `disabled(ctx)` | no | A reason string to fall back without touching the host (a budget stop's flag, maintenance), or null. |
+| `start(ctx)` | no | Make sure the host is up (start a stopped VM). Throwing is a fallback. |
+| `reach(ctx)` | **yes** | `{ host, port, user?, close?() }`, or `{ fallback: reason }`. `close` ends a relay it opened. |
+| `boundMs` | no | The bound for reach plus SSH readiness (a VM that boots needs minutes, not 30 s). |
+
+`ctx` is `{ config, log, left() }`, where `left()` is the time left in the bound.
+
+Whatever `reach` returns, SSH still connects to that literal address with the pinned key
+and `ProxyCommand=none`. A provider that opens a relay (a cloud tunnel to `127.0.0.1`)
+does it in-process and returns the local port. A provider cannot change the host key,
+the identity, the account rules or the result checks. This package ships the static
+provider and `gce` ([Google Compute Engine](#google-compute-engine)). Any other cloud is a
+separate plugin.
+
+`src/remote-provision.sh` can be sourced with `TRACEGATE_REMOTE_PROVISION_LIB=1` to get
+its `tgr_*` steps without running its main. A cloud image's boot script uses that to
+provision from instance metadata instead of a config file.
+
+## How a job runs
+
+1. **Snapshot** (your machine): HEAD and the base ref must be unchanged around a git
+   bundle of every ref, and the checkout must be clean, including untracked files.
+2. **Admit** (worker): the frame is received in full (bounded sizes, digests, an end
+   marker, then EOF) before anything happens. The source is rebuilt and verified, and
+   the job is journaled as `accepted`. Nothing runs yet. A worker with an unfinished job
+   answers busy. An admitted job nobody starts within 5 minutes is cancelled at the next
+   admission.
+3. **Start**: only after your machine has seen the job's status and asked for it, so you
+   always hold the request bytes that can cancel it. The runner starts outside the SSH
+   session (`systemd-run --user`), so a dropped connection cannot stop or orphan a gate.
+4. **Supervise**: the gate runs under a holder that leads a new process group. On Linux
+   the holder is a child subreaper, signals go through a pidfd, and identity is the boot
+   id plus `/proc` start time. Cleanup is `verified` only on positive evidence.
+   Otherwise the job is `interrupted`, with closed reasons, and can never be fetched.
+5. **Publish**: the three artifacts (`result.json`, `evidence.json`, `gate.log.gz`) are
+   copied into the job directory, then the journal moves to `completed` by
+   compare-and-swap. A cancellation that wins keeps its verdict.
+6. **Fetch and accept** (your machine): see [Trust model](#trust-model).
+
+The job journal is append-only: one immutable, fsynced record per state, each chained
+to the previous record's hash. A crash in `starting` is unresolved work, never
+permission to start again.
