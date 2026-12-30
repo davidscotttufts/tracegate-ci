@@ -44,6 +44,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import vm from 'node:vm';
+import { promisify } from 'node:util';
 import { pkgOf } from './pkg.mjs';
 
 const WRAP_HEAD = "'use strict';async (";
@@ -618,13 +619,25 @@ async function init(outDir, repoRoot, srcPrefix, callCount = false, keyed = null
   for (const [n, kind] of [['spawn', 'argv'], ['spawnSync', 'argv'], ['execFile', 'argv'], ['execFileSync', 'argv'], ['exec', 'shell'], ['execSync', 'shell'], ['fork', 'argv']]) {
     const orig = cp[n];
     if (typeof orig !== 'function') continue;
-    cp[n] = function (file, args, opts, ...rest) {
+    const note = (file, args, opts) => {
       try {
         if ((n === 'fork' || !isGitCommand(kind, file)) && !git.subprocess && calledFromRepo(new Error().stack, repoRoot)) git.subprocess = true;
         else if (!git.used && runsGitHere(kind, file, args, opts, repoRoot, realpath)) git.used = true;
       } catch { /* recording must never change behaviour */ }
-      return orig.call(this, file, args, opts, ...rest);
     };
+    const wrapped = function (file, args, opts, ...rest) { note(file, args, opts); return orig.call(this, file, args, opts, ...rest); };
+    // execFile and exec carry util.promisify.custom, which makes promisify() resolve
+    // {stdout, stderr}. A wrapper without it promisifies generically and resolves a
+    // bare string, so recording changed what a test's own code saw. Keep the custom
+    // form, wrapped so a promisified call is recorded too.
+    const custom = orig[promisify.custom];
+    if (typeof custom === 'function') {
+      Object.defineProperty(wrapped, promisify.custom, {
+        value: function (file, args, opts, ...rest) { note(file, args, opts); return custom.call(this, file, args, opts, ...rest); },
+        enumerable: false, writable: false, configurable: true,
+      });
+    }
+    cp[n] = wrapped;
   }
   // Named imports of builtins (`import { readFileSync } from 'node:fs'`) bind the
   // ORIGINAL function unless this runs after patching. Without it a trace can

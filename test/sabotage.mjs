@@ -463,7 +463,7 @@ const WITNESSES = [
     'report card: the window is the earliest to the latest row across hosts', 'evidence.mjs'],
   // Merge train (test/train.mjs).
   ['train-red-never-lands', 'src/train.mjs',
-    'if (gate(b.dir, o, label, trainId, b.merged, tip)) {', 'if (gate(b.dir, o, label, trainId, b.merged, tip) || b.merged.length === 1) {',
+    "if (verdict === 'green') {", "if (verdict === 'green' || b.merged.length === 1) {",
     'a red PR never lands', 'train.mjs'],
   ['train-gates-the-merged-tree', 'src/train.mjs',
     "const r = sh(leased, { cwd: dir, env,", "const r = sh(leased, { cwd: ctx().root, env,",

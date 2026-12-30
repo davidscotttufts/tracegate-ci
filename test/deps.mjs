@@ -161,6 +161,20 @@ const sc = deps.scoreDeps();
 check('oracle: score is recall over the files that failed, and the share it would have run', sc.predictions === 1 && sc.recall === 0 && sc.meanShare === 0.25, JSON.stringify(sc));
 check('oracle: nothing in the predictor reads predictions', !fs.readFileSync(new URL('../src/predictor.mjs', import.meta.url), 'utf8').includes('depsOpinions') && !fs.readFileSync(new URL('../src/predictor.mjs', import.meta.url), 'utf8').includes('annotateDeps'));
 
+// ── a worktree with no node_modules says so (instead of only "no TypeScript install found") ──
+{
+  const { worktreeDepsHint } = await import('../src/model.mjs');
+  const wt = path.join(tmp, 'hint-wt'), main = path.join(tmp, 'hint-main');
+  fs.mkdirSync(wt, { recursive: true }); fs.mkdirSync(path.join(main, 'node_modules'), { recursive: true });
+  const linked = (a) => (a[1] === '--git-common-dir' ? path.join(main, '.git') : path.join(main, '.git', 'worktrees', 'hint-wt'));
+  const h = worktreeDepsHint(wt, { git: linked });
+  check('deps hint: a linked worktree without node_modules names the main checkout that has them', h.includes('git worktree with no node_modules') && h.includes(main), h);
+  check('deps hint: a plain checkout without node_modules is told to install', /no node_modules: run your install/.test(worktreeDepsHint(wt, { git: () => path.join(wt, '.git') })));
+  fs.mkdirSync(path.join(wt, 'node_modules'));
+  check('deps hint: nothing to say once the worktree has node_modules', worktreeDepsHint(wt, { git: linked }) === '');
+  check('deps hint: nothing to say outside git', worktreeDepsHint(path.join(tmp, 'nowhere'), { git: () => { throw new Error('not a repo'); } }) === '');
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== dependency tests: ${fail} FAILED, ${pass} passed ==` : `\n== dependency tests: ${pass} passed ==`);
 process.exit(fail ? 1 : 0);

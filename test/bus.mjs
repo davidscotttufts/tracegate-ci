@@ -99,7 +99,7 @@ const race = async (n, env) => {
 {
   process.env.TRACEGATE_BUS = 'off';
   check('off: every call is { ok: false, why: off } and warnings are silent', B.claim().why === 'off' && B.busStatus().why === 'off' && B.warnings().length === 0);
-  process.env.TRACEGATE_BUS = 'gs://nowhere';
+  process.env.TRACEGATE_BUS = 'gs://nowhere'; // leak-check: allow (a fake bucket)
   process.env.TRACEGATE_GCLOUD = path.join(tmp, 'no-such-gcloud');
   let r; try { r = B.claim({ kind: 'gate' }); } catch (e) { r = { threw: e.message }; }
   check('no gcloud: { ok: false } with the reason, never a throw', r.ok === false && /not found/.test(r.why), JSON.stringify(r));
@@ -144,7 +144,7 @@ else if (a[1] === 'ls') { const p = key(a[2]); const names = [...new Set(fs.read
 else die('unsupported');
 `);
   fs.chmodSync(fake, 0o755);
-  const env = { TRACEGATE_BUS: 'gs://tg-test/bus', TRACEGATE_GCLOUD: fake };
+  const env = { TRACEGATE_BUS: 'gs://tg-test/bus', TRACEGATE_GCLOUD: fake }; // leak-check: allow (a fake bucket)
   Object.assign(process.env, env);
   const c = B.claim({ kind: 'deploy', note: 'backend' });
   const s = B.busStatus();
@@ -192,7 +192,7 @@ if (a[1] === 'rsync') {
   const { sync } = await import('../src/sync.mjs');
   process.env.TRACEGATE_GCLOUD = fake;
   const log = console.log; console.log = () => {};
-  let ok; try { ok = sync({ remote: 'gs://tg-test/ledger' }); } finally { console.log = log; delete process.env.TRACEGATE_GCLOUD; }
+  let ok; try { ok = sync({ remote: 'gs://tg-test/ledger' }); } finally { console.log = log; delete process.env.TRACEGATE_GCLOUD; } // leak-check: allow (a fake bucket)
   check('sync gs://: the other machine\'s blobs and shared logs arrive; ours go up', ok && fs.existsSync(path.join(ledger, 'shadow-there.tsv')) && fs.existsSync(path.join(ledger, 'escalations-there.tsv')) && fs.existsSync(path.join(far, 'shadow-here.tsv')) && fs.existsSync(path.join(far, 'fp', 'app', 'f.json')));
   check('sync gs://: the other machine\'s train queue stays there', !fs.existsSync(path.join(ledger, 'trainq-there.tsv')));
   check('sync gs://: an existing blob is never overwritten (content-addressed)', fs.readFileSync(path.join(ledger, 'blobs', 'cafe.json.gz'), 'utf8') === 'ours, same content address' && fs.readFileSync(path.join(far, 'blobs', 'cafe.json.gz'), 'utf8') === 'x');
@@ -203,7 +203,7 @@ if (a[1] === 'rsync') {
   const calls = path.join(tmp, 'gcloud-calls');
   const spy = path.join(tmp, 'fake-gcloud-spy');
   fs.writeFileSync(spy, `#!/bin/sh\necho "$*" >> ${JSON.stringify(calls)}\n[ -n "$FAKE_GCLOUD_SLEEP" ] && sleep "$FAKE_GCLOUD_SLEEP"\nexec ${JSON.stringify(fake)} "$@"\n`); fs.chmodSync(spy, 0o755);
-  const runSync = (env = {}) => { Object.assign(process.env, { TRACEGATE_GCLOUD: spy }, env); const l = console.log, e = console.error; console.log = () => {}; console.error = () => {}; try { return sync({ remote: 'gs://tg-test/ledger' }); } finally { console.log = l; console.error = e; process.exitCode = 0; delete process.env.TRACEGATE_GCLOUD; for (const k of Object.keys(env)) delete process.env[k]; } };
+  const runSync = (env = {}) => { Object.assign(process.env, { TRACEGATE_GCLOUD: spy }, env); const l = console.log, e = console.error; console.log = () => {}; console.error = () => {}; try { return sync({ remote: 'gs://tg-test/ledger' }); } finally { console.log = l; console.error = e; process.exitCode = 0; delete process.env.TRACEGATE_GCLOUD; for (const k of Object.keys(env)) delete process.env[k]; } }; // leak-check: allow (a fake bucket)
   fs.writeFileSync(lockF, String(process.pid)); fs.rmSync(calls, { force: true });
   const held = runSync();
   check('sync: a live sync of the same ledger is not joined (no transfer starts)', held === false && !fs.existsSync(calls) && fs.existsSync(lockF));
@@ -258,7 +258,7 @@ if (a[1] === 'rsync') {
   const end = s.events.find((e) => e.kind === 'end' && e.lease === start?.lease);
   check('train: a start event names the PRs; the end event the result and the landed tree', start?.prs?.join() === 'pr1' && end?.result === '1 landed, 0 rejected' && end?.tree === g('rev-parse', 'main^{tree}') && end?.landed?.join() === 'pr1', JSON.stringify({ start, end }));
   check('train: its lease is released when it ends', !s.leases.some((l) => l.host === 'here'));
-  process.env.TRACEGATE_BUS = 'gs://nowhere'; process.env.TRACEGATE_GCLOUD = path.join(tmp, 'no-such-gcloud');
+  process.env.TRACEGATE_BUS = 'gs://nowhere'; process.env.TRACEGATE_GCLOUD = path.join(tmp, 'no-such-gcloud'); // leak-check: allow (a fake bucket)
   g('checkout', '-q', '-b', 'pr2', 'main'); fs.writeFileSync(path.join(repo, 'src', 'c.txt'), 'c\n'); g('add', '-A'); g('commit', '-qm', 'pr2'); g('checkout', '-q', 'main');
   console.log = () => {}; let r2; try { T.add({ pr: 'pr2' }); r2 = T.run({ gate: 'true', 'no-lease': true }); } finally { console.log = log; }
   check('train: an unreachable bus changes nothing about the train', r2.landed.join() === 'pr2' && !r2.invalidated, JSON.stringify(r2));

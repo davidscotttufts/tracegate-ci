@@ -249,7 +249,7 @@ const lease = (host, args) => spawnSync(process.execPath, [CLI, 'lease', '--quie
   check('signins: an expired Firebase sign-in names `firebase login --reauth --no-localhost`', f.status !== 0 && f.all.includes('firebase login --reauth --no-localhost') && !secret(f.all), f.all);
   const h = run({ FAKE_GH: 'expired' });
   check('signins: an expired GitHub sign-in names `gh auth login` and the device page', h.status !== 0 && h.all.includes('gh auth login') && h.all.includes('github.com/login/device') && !secret(h.all), h.all);
-  const keyFile = path.join(tmp, 'sa.json'); fs.writeFileSync(keyFile, JSON.stringify({ type: 'service_account', client_email: 'deployer@proj.iam.gserviceaccount.com', private_key: `-----BEGIN PRIVATE KEY-----\n${KEY}\n-----END PRIVATE KEY-----\n` }), { mode: 0o600 });
+  const keyFile = path.join(tmp, 'sa.json'); fs.writeFileSync(keyFile, JSON.stringify({ type: 'service_account', client_email: 'deployer@proj.iam.gserviceaccount.com', private_key: `-----BEGIN PRIVATE KEY-----\n${KEY}\n-----END PRIVATE KEY-----\n` }), { mode: 0o600 }); // leak-check: allow (a fake key the credential scan must refuse)
   const sa = run({ FAKE_GCLOUD: 'expired', FAKE_FIREBASE: 'expired', GOOGLE_APPLICATION_CREDENTIALS: keyFile });
   check('signins: a readable GOOGLE_APPLICATION_CREDENTIALS key passes Google and Firebase from the service account, and says so', sa.status === 0 && /from the service account deployer@proj\.iam\.gserviceaccount\.com/.test(sa.all), sa.all);
   check('signins: ...reading only its client_email, never the key', !secret(sa.all) && !sa.all.includes('PRIVATE KEY'), sa.all);

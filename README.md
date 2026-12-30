@@ -226,12 +226,41 @@ worktree it did not create. It never uses `--delete-branch` on a PR another PR i
 on, and never merges a draft. It refuses deploy commands that set or clear env vars or
 secrets. See [docs/land-all.md](docs/land-all.md).
 
+## Remote gate: tracegate remote
+
+`tracegate remote run` runs the project's full gate on a Linux box you control (a spare
+PC, a WSL2 distro, a VM) over plain SSH, and checks the result on your machine. Your own
+machine stays free while a long gate runs.
+
+```sh
+npx tracegate remote run              # exit 0 green, 1 red, 3 fallback (gate locally)
+npx tracegate train run --remote-gate # a merge train that gates remote-first
+```
+
+- **The host.** It is a literal `user@host:port` with ONE pinned Ed25519 host key and
+  `ProxyCommand=none`. The key can only run the installed worker (a restricted
+  `authorized_keys` forced command).
+- **The result.** It must name this request, this exact tree, a clean checkout and the
+  gate you configured. It is checked here by code installed here.
+- **The ledger.** A remote green is never imported into the local ledger: a footprint
+  recorded on a Linux worker is not a footprint of your machine.
+- **A host that does not answer within 30 s** is a fallback, never a stall and never a
+  red.
+
+Set up a worker with `sudo npx tracegate remote install-worker --config worker.conf`.
+On Google Compute Engine, the built-in `gce` provider starts a stopped VM, reaches it
+only through an IAP tunnel, and falls back when a budget stop has disabled it.
+`npx tracegate remote provision-gce` provisions the VM from instance metadata.
+See [docs/remote-gate.md](docs/remote-gate.md) for the setup (including WSL2 and GCE),
+the trust model and the provider hook for other cloud hosts.
+
 ## What else is in the box
 
 | Feature | What it's for |
 |---|---|
 | [Broker](docs/guide.md#broker) | One queue for the machine, shared by every repo on it. Gates, background jobs, deploys someone asked for (`--on-demand`) and every agent's test runs share the CPU and memory instead of fighting over them. |
 | [Merge train](docs/guide.md#merge-train) | Gates a batch of branches as their real merge commit, bisects a red batch, and lands only exactly what passed. |
+| [Remote gate](docs/remote-gate.md) | Runs the full gate on a Linux box over SSH with a pinned host key, and checks the result locally. Nothing comes back into the ledger. |
 | [Red Reader](docs/guide.md#red-reader) | An agent reads each failed run and can mark a "flaky" failure as a real bug. It can never do the reverse. |
 | [Silence guard](docs/guide.md#silence-guard) | Fails a change that skips, focuses or deletes tests, until a person approves it. |
 | [Conductor](docs/guide.md#conductor) | Runs the tests most likely to fail first, and advises which branches to gate alone. |

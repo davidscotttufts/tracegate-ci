@@ -15,7 +15,9 @@
 //     `<const:X>`: an input only for tests whose code names X;
 //   - any other top-level statement is `<top>`: an input to every test that
 //     loaded the file.
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { TOOL_DIR, ctx } from './config.mjs';
@@ -56,8 +58,25 @@ const tsLib = () => {
     if (f.ts) return (_ts = f.ts);
     if (!first || f.why.includes('parser API')) first = f.why; // an unusable install says more than a missing one
   }
-  throw new Error(`tracegate: ${first}`);
+  let root = null;
+  try { root = ctx().root; } catch { /* no repo */ }
+  throw new Error(`tracegate: ${first}${worktreeDepsHint(root)}`);
 };
+
+/**
+ * A linked git worktree has no node_modules of its own, so "no TypeScript install found" there
+ * usually means "this worktree was never installed". Say so, and name the checkout that has them.
+ * Returns '' when that is not the case. `git` is injectable for tests.
+ */
+export function worktreeDepsHint(root, { git = (a) => execFileSync('git', ['-C', root, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() } = {}) {
+  if (!root || fs.existsSync(path.join(root, 'node_modules'))) return '';
+  let common, own;
+  try { common = path.resolve(root, git(['rev-parse', '--git-common-dir'])); own = path.resolve(root, git(['rev-parse', '--git-dir'])); } catch { return ''; }
+  if (common === own) return '\n  this checkout has no node_modules: run your install (npm ci, pnpm install) first';
+  const main = path.dirname(common);
+  const has = fs.existsSync(path.join(main, 'node_modules'));
+  return `\n  ${root} is a git worktree with no node_modules${has ? ` (the main checkout ${main} has them)` : ''}: run your install (npm ci, pnpm install) in the worktree first`;
+}
 export const ts = new Proxy({}, { get: (_t, k) => tsLib()[k] });
 
 function nameOf(n, sf) {

@@ -127,17 +127,35 @@ export const hostNameOf = (h) => (String(h ?? '').split('.')[0] || 'host').repla
  *   2. the first set variable among the config's `hostEnv` (a name or a list of
  *      names), so an adopter can reuse a host name it already pins elsewhere, e.g.
  *      `"hostEnv": "MY_BUS_HOST"`;
- *   3. os.hostname() without its domain suffix.
- * Every value goes through hostNameOf. The OS name alone is not stable: a network
- * can rename a Mac ("MacBook-Pro-2" one day, "Mac" the next; MEASURED 2026-12-06),
- * which splits one machine's history across two file names. Pure over its inputs.
+ *   3. on macOS, the computer's LocalHostName (System Settings > General > Sharing), which the
+ *      user sets and no network changes;
+ *   4. os.hostname() without its domain suffix.
+ * Every value goes through hostNameOf. os.hostname() alone is not stable on a Mac: it comes
+ * from the network ("MacBook-Pro-2" one day, "Mac" or "name.attlocal.net" the next; MEASURED
+ * 2026-12-06 and 2026-12-22), which splits one machine's history across two file names.
+ * TRACEGATE_TEST_HOSTNAME stands in for the OS's answer (3 and 4) in tests. Pure over its
+ * inputs, with the LocalHostName lookup passed in.
  */
-export function resolveHost(env = process.env, cfg = {}) {
+export function resolveHost(env = process.env, cfg = {}, { localHostName = macLocalHostName } = {}) {
   if (env.TRACEGATE_HOST) return { host: hostNameOf(env.TRACEGATE_HOST), from: 'TRACEGATE_HOST' };
   for (const k of [cfg?.hostEnv ?? []].flat()) {
     if (typeof k === 'string' && k && env[k]) return { host: hostNameOf(env[k]), from: k };
   }
-  return { host: hostNameOf(env.TRACEGATE_TEST_HOSTNAME || os.hostname()), from: 'os.hostname()' };
+  if (env.TRACEGATE_TEST_HOSTNAME) return { host: hostNameOf(env.TRACEGATE_TEST_HOSTNAME), from: 'os.hostname()' };
+  const local = localHostName();
+  if (local) return { host: hostNameOf(local), from: 'LocalHostName' };
+  return { host: hostNameOf(os.hostname()), from: 'os.hostname()' };
+}
+
+let localName;
+/** macOS's LocalHostName, read once (null elsewhere, or if scutil has none). */
+export function macLocalHostName() {
+  if (localName !== undefined) return localName;
+  localName = null;
+  if (process.platform === 'darwin') {
+    try { localName = execFileSync('scutil', ['--get', 'LocalHostName'], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null; } catch { /* not set */ }
+  }
+  return localName;
 }
 export const isTestFile = (p) => /\.(test|spec)\.tsx?$/.test(p);
 export const isTsFile = (p) => /\.tsx?$/.test(p);
@@ -243,6 +261,7 @@ export function ctx() {
     prune: cfg.prune ?? null, // `tracegate prune` reads it (src/prune.mjs)
     broker: cfg.broker ?? null, // the broker reads it (src/broker/paths.mjs)
     landAll: cfg.landAll ?? null, // `tracegate land-all` reads it (src/landall.mjs)
+    remote: cfg.remote ?? null, // `tracegate remote` and `train run --remote-gate` read it (src/remote-config.mjs)
     red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}),
       recheck: { ...DEFAULTS.red.recheck, ...(cfg.red?.recheck ?? {}), ...(process.env.TRACEGATE_RED_RECHECK ? { mode: process.env.TRACEGATE_RED_RECHECK } : {}) },
       contention: { ...DEFAULTS.red.contention, ...(cfg.red?.contention ?? {}) } },
