@@ -12,6 +12,9 @@
   take or renew `deployer:<project>` (new exit code 7), and a holder dropped from the target
   fails its next `role check`, so it stops before its traffic shift. Projects with no target
   behave as before. See docs/guide.md#deploy-targets.
+
+## 0.15.0 (2026-12-30)
+
 - **A runner for plain Node tests.** `"runner": "node"` runs a lane's test scripts as `node <file>`,
   one process per file, passing on exit 0, with `tests` / `testsExclude` globs. It records each
   file's footprint itself (no setup file), including a test that ends with `process.exit()`, so
