@@ -209,6 +209,8 @@ test('start is bounded: an instance that never comes up, a stockout, or a flag s
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// The bound covers a describe and the tunnel, both Node processes here. At 2.5 s a busy
+// machine reached it before the tunnel process had started, and no tunnel was recorded.
 test('through the relay, a host that never speaks SSH is a bounded fallback, and the tunnels are closed', async () => {
   const dir = privateTmp('tg-gce-run-');
   const sockets = new Set();
@@ -217,10 +219,10 @@ test('through the relay, a host that never speaks SSH is a bounded fallback, and
   const g = fakeGcloud({ status: 'RUNNING', tunnelPort: silent.address().port });
   try {
     const t0 = performance.now();
-    const out = await runRemoteGateOnHost({ config: baseConfig(dir), provider: createProvider({ ...OPTS, gcloud: g.bin, startBoundMs: 2500 }), workRoot: dir });
+    const out = await runRemoteGateOnHost({ config: baseConfig(dir), provider: createProvider({ ...OPTS, gcloud: g.bin, startBoundMs: 8000 }), workRoot: dir });
     assert.equal(out.verdict, 'fallback');
     assert.match(out.reason, /did not answer SSH in time \(127\.0\.0\.1:\d+\)/);
-    assert(performance.now() - t0 < 6000);
+    assert(performance.now() - t0 < 11_500, 'the bound holds');
     assert(g.verbs().includes('start-iap-tunnel'), 'ssh reached the relay, and the relay opened a tunnel');
     for (let i = 0; i < 60 && sockets.size; i++) await delay(50);
     assert.equal(sockets.size, 0, 'the tunnel processes were ended with the relay');
