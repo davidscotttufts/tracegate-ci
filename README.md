@@ -251,8 +251,12 @@ Set up a worker with `sudo npx tracegate remote install-worker --config worker.c
 On Google Compute Engine, the built-in `gce` provider starts a stopped VM, reaches it
 only through an IAP tunnel, and falls back when a budget stop has disabled it.
 `npx tracegate remote provision-gce` provisions the VM from instance metadata.
-See [docs/remote-gate.md](docs/remote-gate.md) for the setup (including WSL2 and GCE),
-the trust model and the provider hook for other cloud hosts.
+Other clouds work the same way through their own CLI, with no SDK in the core: `aws`
+(EC2 through SSM Session Manager port forwarding), `azure` (a VM through an Azure Bastion
+tunnel), and `command` for any tool that can forward a local port. `aws` and `azure` are
+tested against stubbed CLIs and have not yet been run against a live account.
+See [docs/remote-gate.md](docs/remote-gate.md) for the setup (including WSL2, GCE, EC2
+and Azure), the trust model and the provider hook.
 
 ## What else is in the box
 

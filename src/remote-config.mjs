@@ -70,9 +70,14 @@ export function remoteConfig({ repo = null, root = process.cwd(), env = process.
 }
 
 /** Providers this package ships, by name (docs/remote-gate.md). */
-export const BUILT_IN_PROVIDERS = Object.freeze({ gce: './remote/providers/gce.mjs' });
+export const BUILT_IN_PROVIDERS = Object.freeze({
+  command: './remote/providers/command.mjs',
+  gce: './remote/providers/gce.mjs',
+  aws: './remote/providers/aws.mjs',
+  azure: './remote/providers/azure.mjs',
+});
 
-/** The provider: "static", a built-in name ("gce"), or a module (path relative to the
+/** The provider: "static", a built-in name ("command", "gce", "aws", "azure"), or a module (path relative to the
  * config's checkout, or a package name) whose default export or `createProvider` is
  * a function (options, config) → provider. Default: the built-in static SSH host. */
 export async function loadProvider(cfg) {
