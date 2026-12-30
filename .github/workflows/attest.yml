@@ -1,0 +1,59 @@
+# Tracegate on itself: every push to main runs tracegate-ci's own tests through its node runner
+# (tracegate.config.json, lane "self"), attests the commit, and pushes the note to
+# refs/notes/tracegate. Check one with:
+#   git fetch origin refs/notes/tracegate:refs/notes/tracegate
+#   npx tracegate verify <commit> --allowed-signers .github/attest-allowed-signers
+# Signed with the ATTEST_SSH_KEY secret (its public half is .github/attest-allowed-signers);
+# without the secret the note is stored unsigned, which verify refuses unless --allow-unsigned.
+name: attest
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write # push refs/notes/tracegate
+concurrency:
+  group: attest-main
+  cancel-in-progress: false
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Identity for the note
+        run: |
+          git config user.name "tracegate-ci CI"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Run the self lane whole, recorded
+        env:
+          TRACEGATE_LEDGER: ${{ runner.temp }}/ledger
+          TRACEGATE_HOST: github-actions
+        run: node src/cli.mjs run --lane self --mode full
+      - name: Attest
+        env:
+          TRACEGATE_LEDGER: ${{ runner.temp }}/ledger
+          TRACEGATE_HOST: github-actions
+          ATTEST_SSH_KEY: ${{ secrets.ATTEST_SSH_KEY }}
+        run: |
+          git fetch origin refs/notes/tracegate:refs/notes/tracegate || true
+          if [ -n "$ATTEST_SSH_KEY" ]; then
+            install -m 600 /dev/null "$RUNNER_TEMP/attest-key"
+            printf '%s\n' "$ATTEST_SSH_KEY" > "$RUNNER_TEMP/attest-key"
+            git config gpg.format ssh
+            git config user.signingkey "$RUNNER_TEMP/attest-key"
+            node src/cli.mjs attest --sign
+            node src/cli.mjs verify HEAD --allowed-signers .github/attest-allowed-signers
+          else
+            echo "::warning::ATTEST_SSH_KEY is not set: the attestation is unsigned"
+            node src/cli.mjs attest --no-sign
+            node src/cli.mjs verify HEAD --allow-unsigned
+          fi
+          git push origin refs/notes/tracegate
