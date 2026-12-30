@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import test from 'node:test';
 import { remoteGateControlResponse } from '../src/remote/control.mjs';
-import { remoteGateControl } from '../src/remote/controller.mjs';
+import { REPLY_IDLE_MS, remoteGateControl } from '../src/remote/controller.mjs';
+import { CONNECT_TIMEOUT_S } from '../src/remote/ssh.mjs';
 import { remoteGateFrame, receiveRemoteGateFrame } from '../src/remote/frame.mjs';
 import { admitRemoteGateJob, readRemoteGateJob, transitionRemoteGateJob } from '../src/remote/job.mjs';
 import { sha256 } from '../src/remote/result.mjs';
@@ -211,4 +212,9 @@ test('controller: a worker that exits mid-upload is reported, not waited on fore
   assert.notEqual(result, 'HUNG', 'the controller waited on a pipe that had closed');
   assert.equal(result.code, 65);
   assert.match(result.reason, /exit 65.*frame magic differs/);
+});
+
+test('controller: the wait for a reply outlasts one slow connection', () => {
+  assert(CONNECT_TIMEOUT_S >= 60);
+  assert(REPLY_IDLE_MS >= CONNECT_TIMEOUT_S * 1000 + 15_000, 'ssh reports its own timeout first');
 });

@@ -72,7 +72,7 @@ test('a host that accepts TCP and never speaks SSH: fallback at the bound, ssh k
   await new Promise(r => silent.listen(0, '127.0.0.1', r));
   try {
     const t0 = performance.now();
-    // ssh's own ConnectTimeout is 15 s and its keepalive 45 s: only our deadline keeps this at 2 s.
+    // ssh's own ConnectTimeout is 60 s and its keepalive 45 s: only our deadline keeps this at 2 s.
     const out = await onStatic({ config: baseConfig(dir), hostSpec: `ci@${LOOP}:${silent.address().port}`, reachMs: 2000, workRoot: dir });
     const ms = performance.now() - t0;
     assert.equal(out.verdict, 'fallback');
