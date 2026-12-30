@@ -253,7 +253,8 @@ for (const c of CASES) {
 
       f = fakeClouds({ state: c.stopped, failStart: true });
       try {
-        const out = await runRemoteGateOnHost({ config: baseConfig(dir), provider: c.make(), workRoot: dir });
+        // A short bound: a provider that wrongly went on to SSH fails here in seconds.
+        const out = await runRemoteGateOnHost({ config: baseConfig(dir), provider: c.make({ startBoundMs: 4000 }), workRoot: dir });
         assert.match(out.reason, /^remote gate host would not start: .* failed: .*(capacity|Capacity|AllocationFailed)/);
         assert(!c.verbs(f.calls()).includes(c.relayVerb));
       } finally { f.cleanup(); }

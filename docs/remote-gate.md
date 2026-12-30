@@ -609,7 +609,7 @@ A custom role for the controllers, assigned at the scope of the VM, its NIC and 
 only (not the resource group or the subscription):
 
 ```json
-{ "Name": "tracegate gate controller",
+{ "Name": "Remote gate controller (tracegate-ci)",
   "Description": "Read and start one gate VM, and tunnel to it through Bastion.",
   "Actions": [
     "Microsoft.Compute/virtualMachines/read",
