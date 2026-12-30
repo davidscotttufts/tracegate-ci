@@ -130,6 +130,31 @@ test('later boots with the same metadata only re-assert sshd and the host key; a
   } finally { f.cleanup(); }
 });
 
+test('the project setup script: checked, run once as part of provisioning, run again when it changes; a failure stops before sshd', () => {
+  const f = fixture();
+  const setup = (text) => ({ 'tracegate-remote-setup-b64': Buffer.from(text).toString('base64'), 'tracegate-remote-setup-sha': sha(Buffer.from(text)) });
+  try {
+    f.setMd({ ...f.meta, ...setup(`echo "setup one $CI_USER" >> "${f.trace}"\n`) });
+    let { status, stderr, lines } = f.boot();
+    assert.equal(status, 0, stderr);
+    assert(first(lines, /^tgr_create_ci_user/) < first(lines, /^setup one ci$/) && first(lines, /^setup one ci$/) < first(lines, /^tgr_install_payload/), lines.join('\n'));
+    ({ lines } = f.boot());
+    assert.equal(first(lines, /^setup/), -1, 'not at every boot');
+    f.setMd({ ...f.meta, ...setup(`echo "setup two" >> "${f.trace}"\n`) });
+    ({ lines } = f.boot());
+    assert.notEqual(first(lines, /^setup two$/), -1, 'a changed script provisions again');
+    f.setMd({ ...f.meta, ...setup('exit 4\n') });
+    ({ status, stderr, lines } = f.boot());
+    assert.notEqual(status, 0); assert.match(stderr, /setup script failed/); assert.equal(first(lines, /^tgr_write_sshd/), -1);
+    f.setMd({ ...f.meta, ...setup('true\n'), 'tracegate-remote-setup-sha': 'd'.repeat(64) });
+    ({ status, stderr, lines } = f.boot());
+    assert.notEqual(status, 0); assert.match(stderr, /setup script does not match/); assert.equal(first(lines, /^tgr_install/), -1);
+    f.setMd({ ...f.meta, ...setup('true\n'), 'tracegate-remote-setup-sha': '' });
+    ({ status, stderr, lines } = f.boot());
+    assert.notEqual(status, 0); assert.match(stderr, /setup-b64 needs/); assert.equal(first(lines, /^tgr_install/), -1);
+  } finally { f.cleanup(); }
+});
+
 test('refusals: a library, payload or policy that does not match, and bad inputs, stop before sshd and leave no state', () => {
   const cases = [
     [{ 'tracegate-remote-provision-sha': 'd'.repeat(64) }, {}, /remote-provision\.sh does not match/],

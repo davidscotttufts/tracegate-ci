@@ -22,7 +22,7 @@ export const STARTUP_SCRIPT = path.join(HERE, 'gce-startup.sh');
 export const PROVISION_LIB = path.join(HERE, '..', '..', 'remote-provision.sh');
 export const HOST_KEY_ATTRIBUTE = 'tracegate-remote/host-key';
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
-const PROVISION_KEYS = ['nodeVersion', 'nodeSha256', 'extraPackages', 'gateEnv', 'maxGateMin', 'idleMin', 'autoUpgrades', 'retire'];
+const PROVISION_KEYS = ['nodeVersion', 'nodeSha256', 'extraPackages', 'gateEnv', 'maxGateMin', 'idleMin', 'autoUpgrades', 'retire', 'setup'];
 
 /** Client PUBLIC keys, one per line ("ssh-ed25519 AAAA… [comment]"): one per machine
  * that may gate here. Any other line refuses the whole text. `from` names it in errors. */
@@ -51,6 +51,9 @@ export function gceMetadata({ cfg, options, clientKey }) {
   for (const k of Object.keys(p)) if (!PROVISION_KEYS.includes(k)) throw new Error(`gce provider: unknown provision option "${k}" (known: ${PROVISION_KEYS.join(', ')})`);
   const tgz = buildPayloadFromDir();
   const lib = fs.readFileSync(PROVISION_LIB);
+  // The project's own setup script: relative to the checkout that holds the config.
+  if (p.setup !== undefined && (typeof p.setup !== 'string' || !p.setup)) throw new Error('provision.setup: a path to a bash script');
+  const setup = p.setup ? fs.readFileSync(path.resolve(cfg.root, p.setup)) : null;
   const md = {
     'startup-script': fs.readFileSync(STARTUP_SCRIPT, 'utf8'),
     'enable-guest-attributes': 'TRUE',
@@ -69,6 +72,8 @@ export function gceMetadata({ cfg, options, clientKey }) {
     'tracegate-remote-extra-packages': (p.extraPackages ?? []).join(' '),
     'tracegate-remote-node-version': p.nodeVersion ?? '',
     'tracegate-remote-node-sha256': p.nodeSha256 ?? '',
+    'tracegate-remote-setup-b64': setup ? setup.toString('base64') : '',
+    'tracegate-remote-setup-sha': setup ? sha256(setup) : '',
     'tracegate-remote-retire': (p.retire ?? []).join(' '),
   };
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(cfg.runnerId)) throw new Error('runnerId: letters, digits, . _ - (max 64)');

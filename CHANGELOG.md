@@ -10,6 +10,8 @@
   machine's key to the ones already there (`--client-key <file>` sets the exact list). Each key
   gets the forced command and the source range. A line that is not one ed25519 public key refuses
   the whole value.
+- **`provision.setup` for GCE workers:** the project's own root setup script, checked by sha256,
+  run once per configuration.
 
 ## 0.15.0 (2026-12-30)
 

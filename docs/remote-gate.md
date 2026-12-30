@@ -325,7 +325,7 @@ Each controller's `~/.config/tracegate/remote.json` holds its own key and the pi
 | `pollMs` | 5000 | How often a starting VM is re-read. |
 | `gcloud` | `gcloud` | The gcloud command or path. |
 | `user` | `ci` | The gate account on the VM. |
-| `provision` | `{}` | For `provision-gce` only: `nodeVersion` + `nodeSha256`, `extraPackages`, `gateEnv`, `maxGateMin` (120), `idleMin` (15), `autoUpgrades` (true), `retire`. |
+| `provision` | `{}` | For `provision-gce` only: `nodeVersion` + `nodeSha256`, `extraPackages`, `gateEnv`, `maxGateMin` (120), `idleMin` (15), `autoUpgrades` (true), `retire`, `setup`. |
 
 ### 5. Provision the VM
 
@@ -369,10 +369,17 @@ npx tracegate remote provision-gce --yes    # writes, stops/starts the VM, waits
 | `tracegate-remote-node-version`, `-node-sha256` | Node to install (optional) |
 | `tracegate-remote-extra-packages` | apt packages (optional) |
 | `tracegate-remote-max-gate-min`, `-idle-min`, `-auto-upgrades` | 120, 15, 1 |
+| `tracegate-remote-setup-b64`, `-setup-sha` | the project's own root setup script and its sha256 (optional) |
 | `tracegate-remote-retire` | systemd units an older provisioning left, disabled at every boot |
 | `tracegate-remote-disabled` | the disabled flag (set by the budget stop or by hand; never by `provision-gce`) |
 
 The VM publishes its host key as the guest attribute `tracegate-remote/host-key`.
+
+**Setup the gate needs beyond apt packages** (a service on `127.0.0.1`, a pinned npm, a
+browser's system libraries) goes in a bash script of your own, named in `provision.setup`
+(relative to the checkout that holds the config). It runs as root once per configuration,
+after the `ci` account exists and before the worker is installed, and again when its bytes
+change. Write it to be re-run. If it fails, the VM is not provisioned and accepts no gate.
 
 **A VM that an older script provisioned** may still run that script's units. Its idle
 timer is the dangerous one: it does not know this worker's jobs and can power the VM off
