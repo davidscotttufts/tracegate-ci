@@ -5,6 +5,11 @@
 - **`tracegate remote run` ends when the worker or ssh exits during the source upload.** The
   controller waits for the pipe to drain or to close, then reports the exit code and the
   reason, which is a fallback.
+- **Several controllers can share one remote worker**, each with its own key. `CLIENT_KEY` and
+  `tracegate-remote-client-key` take one ed25519 public key per line, and `provision-gce` adds this
+  machine's key to the ones already there (`--client-key <file>` sets the exact list). Each key
+  gets the forced command and the source range. A line that is not one ed25519 public key refuses
+  the whole value.
 
 ## 0.15.0 (2026-12-30)
 

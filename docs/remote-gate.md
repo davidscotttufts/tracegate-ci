@@ -120,7 +120,7 @@ machine), then provision it.
 
    ```sh
    RUNNER_ID=gatebox
-   CLIENT_KEY="ssh-ed25519 AAAA… tracegate-remote"   # ~/.ssh/tracegate_remote.pub
+   CLIENT_KEY="ssh-ed25519 AAAA… tracegate-remote"   # ~/.ssh/tracegate_remote.pub; one per line for several machines
    CLIENT_FROM=192.168.1.0/24                         # where your machine connects from
    GATE_SPEC='{"install":["npm ci --no-audit --no-fund"],"command":"npm test"}'
    SSH_PORT=22
@@ -347,6 +347,11 @@ npx tracegate remote provision-gce --yes    # writes, stops/starts the VM, waits
   back). A TERMINATED one is started.
 - A VM whose disabled flag is set gets its metadata, but is not started. Its flag is not
   cleared.
+- **Several machines.** Each controller has its own key, made on that machine, with its own
+  `~/.config/tracegate/remote.json` (the same pins, its own `identityFile`). `provision-gce`
+  adds this machine's key to the ones already on the VM. `--client-key <file>` writes exactly
+  the keys in that file, one per line, and names any key it removes. Every key gets the same
+  forced command and source range.
 - It prints the `runnerId`, `policySha256` and `publicHostKey` to pin. The host key comes
   from the VM over the authenticated GCE API. To read it again:
   `gcloud compute instances get-guest-attributes $VM --zone=$ZONE --query-path=tracegate-remote/host-key`.
@@ -359,7 +364,7 @@ npx tracegate remote provision-gce --yes    # writes, stops/starts the VM, waits
 | `tracegate-remote-payload-b64`, `-payload-sha` | the worker payload (`.tgz`) and its sha256 (checked before it is unpacked) |
 | `tracegate-remote-policy-sha` | the policy pin; the installed payload must hash to it |
 | `tracegate-remote-runner-id` | the runner id |
-| `tracegate-remote-client-key` | the controller's ed25519 public key |
+| `tracegate-remote-client-key` | the controllers' ed25519 public keys, one per line |
 | `tracegate-remote-gate-spec`, `-gate-env` | the gate (JSON) and extra gate environment (JSON) |
 | `tracegate-remote-node-version`, `-node-sha256` | Node to install (optional) |
 | `tracegate-remote-extra-packages` | apt packages (optional) |

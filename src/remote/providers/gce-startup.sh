@@ -16,7 +16,8 @@
 #   tracegate-remote-policy-sha             the policy pin the controllers hold; the
 #                                           installed payload must hash to it
 #   tracegate-remote-runner-id              the runner id
-#   tracegate-remote-client-key             the controller's ed25519 PUBLIC key
+#   tracegate-remote-client-key             the controllers' ed25519 PUBLIC keys, one per
+#                                           line (one per machine that may gate here)
 #   tracegate-remote-gate-spec              the gate as JSON (install steps + one command)
 #   tracegate-remote-gate-env               optional: extra gate environment, JSON ({})
 #   tracegate-remote-node-version / -node-sha256
@@ -79,7 +80,7 @@ AUTO_UPGRADES="$(mdo tracegate-remote-auto-upgrades 1)"
 export AUTO_UPGRADES
 
 [[ "$RUNNER_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "tracegate-remote-runner-id: letters, digits, . _ - (max 64)"
-[[ "$CLIENT_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+=*( [^\"]*)?$ ]] || die "tracegate-remote-client-key: one ssh-ed25519 public key"
+tgr_authorized_keys "$IAP_RANGE" "$CLIENT_KEY" >/dev/null || die "tracegate-remote-client-key: ssh-ed25519 public keys, one per line"
 [[ "$PAYLOAD_SHA" =~ ^[a-f0-9]{64}$ ]] || die "tracegate-remote-payload-sha: 64 lowercase hex"
 [[ "$EXPECT_POLICY" =~ ^[a-f0-9]{64}$ ]] || die "tracegate-remote-policy-sha: 64 lowercase hex"
 [[ "$MAX_GATE_MIN" =~ ^[0-9]{1,4}$ ]] && [ "$MAX_GATE_MIN" -ge 1 ] || die "tracegate-remote-max-gate-min: minutes"
@@ -138,7 +139,7 @@ EOF
   install -d -m 700 "$TGR_STATE" && echo "$KEY" > "$TGR_STATE/provisioned-version" && echo "$POLICY" > "$TGR_STATE/policy"
 fi
 
-# Every boot: one key, one forced command, from the IAP range only.
+# Every boot: the listed keys, one forced command, from the IAP range only.
 tgr_write_sshd "$IAP_RANGE" "$CLIENT_KEY"
 rm -f "$SSH_DIR/sshd_config.d/01-tracegate-remote-port.conf"
 sshd -t

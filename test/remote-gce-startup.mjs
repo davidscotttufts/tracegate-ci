@@ -46,6 +46,8 @@ TGR_STATE="${state}"; CI_USER="\${CI_USER:-ci}"
 for f in tgr_install_base_packages tgr_install_node tgr_create_ci_user tgr_write_worker_json tgr_write_recover_unit tgr_write_sshd; do
   eval "$f() { echo \\"$f \\$*\\" >> \\"${trace}\\"; }"
 done
+${/^tgr_authorized_keys\(\) \{[\s\S]*?^\}/m.exec(readFileSync(REAL_LIB, 'utf8'))[0]}
+TGR_WRAPPER=/usr/local/libexec/tracegate-remote-worker
 tgr_install_payload() { echo "tgr_install_payload $(ls "$1" | tr '\\n' ' ')$2" >> "${trace}"; printf '%s' "$STUB_POLICY"; }
 if [ "\${TRACEGATE_REMOTE_PROVISION_LIB:-}" = 1 ]; then return 0; fi
 echo "stand-in sourced without library mode" >> "${trace}"; exit 9
@@ -133,7 +135,8 @@ test('refusals: a library, payload or policy that does not match, and bad inputs
     [{ 'tracegate-remote-provision-sha': 'd'.repeat(64) }, {}, /remote-provision\.sh does not match/],
     [{ 'tracegate-remote-payload-sha': 'd'.repeat(64) }, {}, /the payload does not match/],
     [{}, { STUB_POLICY: 'e'.repeat(64) }, /policy pin is eeeeeeeeeeee, expected/],
-    [{ 'tracegate-remote-client-key': 'ssh-rsa AAAA' }, {}, /client-key: one ssh-ed25519/],
+    [{ 'tracegate-remote-client-key': 'ssh-rsa AAAA' }, {}, /client-key: ssh-ed25519 public keys, one per line/],
+    [{ 'tracegate-remote-client-key': `${CLIENT_KEY} a\nssh-rsa AAAA b` }, {}, /client-key: ssh-ed25519 public keys, one per line/],
     [{ 'tracegate-remote-retire': 'evil;id.timer' }, {}, /not a unit name/],
     [{ 'tracegate-remote-runner-id': undefined }, {}, /^/],
     [{ 'tracegate-remote-idle-min': '1' }, {}, /idle-min/],

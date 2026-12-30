@@ -10,7 +10,8 @@
 #
 # Config (a shell file of KEY=value lines; none of it is a secret):
 #   RUNNER_ID=gatebox                  runner identity; each controller's "runnerId"
-#   CLIENT_KEY="ssh-ed25519 AAAA…"     the controller's PUBLIC key (one key)
+#   CLIENT_KEY="ssh-ed25519 AAAA…"     the controllers' PUBLIC keys, one per line: one per
+#                                      machine that may gate here, each made on its own machine
 #   CLIENT_FROM=192.168.1.0/24         source range(s) sshd accepts that key from
 #   GATE_SPEC='{"install":["npm ci"],"command":"npm test"}'
 #                                      the gate, as JSON: install steps then ONE command,
@@ -120,14 +121,31 @@ WantedBy=multi-user.target
 EOF
 }
 
-# tgr_write_sshd <from-cidr> <client-ed25519-public-key> [other allowed users…]: sshd
-# accepts exactly one key for the gate account, for one forced command, from one
-# source range. Keys come only from /etc/ssh/authorized_keys/<user>, which the gate
+# tgr_authorized_keys <from-cidr> <client-ed25519-public-keys>: the gate account's
+# authorized_keys, one line per key, EVERY line with the one forced command and the
+# source range. A line that is anything but one ssh-ed25519 public key and a plain
+# comment (options, `#`, a quote or a control character) refuses the whole value.
+tgr_authorized_keys() {
+  local LC_ALL=C from="$1" line out='' n=0 re='^ssh-ed25519 [A-Za-z0-9+/]+=*( [^"[:cntrl:]]*)?$'
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [ -n "${line//[[:space:]]/}" ] || continue
+    [[ "$line" =~ $re ]] || { echo "tgr_authorized_keys: line $((n + 1)) is not one ssh-ed25519 public key" >&2; return 1; }
+    out+="$(printf 'restrict,command="%s",from="%s" %s' "$TGR_WRAPPER" "$from" "$line")"$'\n'
+    n=$((n + 1))
+  done <<< "$2"
+  [ "$n" -gt 0 ] || { echo "tgr_authorized_keys: no client key" >&2; return 1; }
+  printf '%s' "$out"
+}
+
+# tgr_write_sshd <from-cidr> <client-ed25519-public-keys> [other allowed users…]: sshd
+# accepts exactly the listed keys for the gate account, each for one forced command,
+# from one source range. Keys come only from /etc/ssh/authorized_keys/<user>, which the gate
 # (running as that account) cannot write. Does not restart sshd.
 tgr_write_sshd() {
-  local from="$1" key="$2"; shift 2
+  local keys; keys="$(tgr_authorized_keys "$1" "$2")" || return 1; shift 2
   install -d -m 755 /etc/ssh/authorized_keys
-  printf 'restrict,command="%s",from="%s" %s\n' "$TGR_WRAPPER" "$from" "$key" > "/etc/ssh/authorized_keys/$CI_USER"
+  printf '%s\n' "$keys" > "/etc/ssh/authorized_keys/$CI_USER"
   chmod 644 "/etc/ssh/authorized_keys/$CI_USER"
   [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
   cat > /etc/ssh/sshd_config.d/00-tracegate-remote.conf <<EOF
@@ -165,7 +183,7 @@ EXTRA_PACKAGES="" GATE_ENV_JSON="{}" MAX_GATE_MIN=120 LAUNCHER=systemd-run EXPEC
 CI_USER="${CI_USER:-ci}"; CI_HOME="/home/$CI_USER"
 [[ "$RUNNER_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "RUNNER_ID: letters, digits, . _ - (max 64)"
 [[ "$CI_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$CI_USER" != root ] || die "CI_USER: an unprivileged account name"
-[[ "$CLIENT_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+=*( [^\"]*)?$ ]] || die "CLIENT_KEY: one ssh-ed25519 public key"
+tgr_authorized_keys 0.0.0.0/0 "$CLIENT_KEY" >/dev/null || die "CLIENT_KEY: ssh-ed25519 public keys, one per line"
 [[ "$CLIENT_FROM" =~ ^[0-9a-fA-F.:/,]+$ ]] || die "CLIENT_FROM: CIDR list, e.g. 192.168.1.0/24"
 [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] && [ "$SSH_PORT" -ge 1 ] && [ "$SSH_PORT" -le 65535 ] || die "SSH_PORT"
 [[ "$MAX_GATE_MIN" =~ ^[0-9]{1,4}$ ]] && [ "$MAX_GATE_MIN" -ge 1 ] || die "MAX_GATE_MIN: minutes"
