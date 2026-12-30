@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0 (2026-12-30)
+
 - **`tracegate remote run` ends when the worker or ssh exits during the source upload.** The
   controller waits for the pipe to drain or to close, then reports the exit code and the
   reason, which is a fallback.
