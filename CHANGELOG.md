@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`tracegate remote run` ends when the worker or ssh exits during the source upload.** The
+  controller waits for the pipe to drain or to close, then reports the exit code and the
+  reason, which is a fallback.
+
 ## 0.15.0 (2026-12-30)
 
 - **A runner for plain Node tests.** `"runner": "node"` runs a lane's test scripts as `node <file>`,
