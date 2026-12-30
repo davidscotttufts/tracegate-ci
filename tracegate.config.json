@@ -1,0 +1,11 @@
+{
+  "lanes": {
+    "self": {
+      "dir": ".",
+      "src": "src",
+      "runner": "node",
+      "tests": ["test/*.mjs"],
+      "testsExclude": ["test/sabotage.mjs", "test/run-all.mjs"]
+    }
+  }
+}

@@ -16,6 +16,7 @@ The [README](../README.md) gets you running. This is the reference.
 - [Silence guard](#silence-guard)
 - [Dependency changes](#dependency-changes)
 - [Jest](#jest)
+- [Plain Node tests](#plain-node-tests)
 - [Attestation](#attestation)
 - [Per-PR bar and roles](#per-pr-bar-and-roles)
 - [Testing and releasing](#testing-and-releasing)
@@ -1010,6 +1011,20 @@ Everything else works the same. Two differences: recording uses V8 call counts, 
 more than under Vitest, and the dependency rule doesn't apply to Jest lanes. `init` doesn't
 write Jest configs yet; `doctor --canary` does check them.
 
+## Plain Node tests
+
+For tests that are scripts, each passing when `node <file>` exits 0 (no framework):
+
+```json
+{ "lanes": { "app": { "runner": "node", "tests": ["test/**/*.test.mjs"], "testsExclude": ["test/slow/**"] } } }
+```
+
+`tests` are globs relative to the lane (the default is `test/**/*.test.mjs`; `*` stays within a
+folder, `**/` spans folders). Files run one at a time, each in its own process, and record
+themselves: no setup file. A test that ends with `process.exit()` is recorded too, and a test sees no `TRACEGATE_*` variable. Two limits: a
+test that starts a subprocess always runs (what the subprocess reads isn't seen), and a
+JavaScript source file is judged as a whole module, not per function as TypeScript is.
+
 ## Attestation
 
 A signoff says a commit is green. An attestation says what ran on which tree, signed:
@@ -1024,6 +1039,14 @@ Every lane needs a green run at that exact tree, or nothing is attested. It sign
 your git signing key (`gpg.format` ssh or openpgp). Without one it's stored unsigned, and
 `verify` rejects it unless given `--allow-unsigned`. `attest --status` also sets a GitHub
 commit status through your `gh` login.
+
+Tracegate attests its own `main` this way: CI runs tracegate-ci's tests through the
+[node runner](#plain-node-tests) on every push and pushes a signed note. To check a commit:
+
+```sh
+git fetch origin refs/notes/tracegate:refs/notes/tracegate
+npx tracegate verify <commit> --allowed-signers .github/attest-allowed-signers
+```
 
 ## Per-PR bar and roles
 

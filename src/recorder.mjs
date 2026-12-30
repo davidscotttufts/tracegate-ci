@@ -44,6 +44,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import vm from 'node:vm';
+import { promisify } from 'node:util';
 import { pkgOf } from './pkg.mjs';
 
 const WRAP_HEAD = "'use strict';async (";
@@ -238,9 +239,9 @@ export async function installRecorder({ afterAll, beforeAll, expect, repoRoot, s
 }
 
 /** The recorder's per-worker state, created once (a runner adapter's own setup uses it). */
-export async function recorderState({ repoRoot, srcPrefix, callCount = false, keyed = null, phases = false }) {
+export async function recorderState({ repoRoot, srcPrefix, callCount = false, keyed = null, phases = false, nativeSrc = false }) {
   const g = globalThis;
-  if (!g.__tracegate) g.__tracegate = await init(process.env.TRACEGATE_RECORD, repoRoot, srcPrefix, callCount, keyed, phases && callCount);
+  if (!g.__tracegate) g.__tracegate = await init(process.env.TRACEGATE_RECORD, repoRoot, srcPrefix, callCount, keyed, phases && callCount, nativeSrc);
   return g.__tracegate;
 }
 
@@ -475,7 +476,7 @@ function installWindows(st, { afterAll, beforeAll, expect, warm, bootDigest, boo
   });
 }
 
-async function init(outDir, repoRoot, srcPrefix, callCount = false, keyed = null, phases = false) {
+async function init(outDir, repoRoot, srcPrefix, callCount = false, keyed = null, phases = false, nativeSrc = false) {
   // The root as V8 reports it in script URLs: symlinks resolved (macOS /tmp is one).
   try { repoRoot = fs.realpathSync.native(repoRoot); } catch { /* keep as given */ }
   const session = new Session();
@@ -618,13 +619,25 @@ async function init(outDir, repoRoot, srcPrefix, callCount = false, keyed = null
   for (const [n, kind] of [['spawn', 'argv'], ['spawnSync', 'argv'], ['execFile', 'argv'], ['execFileSync', 'argv'], ['exec', 'shell'], ['execSync', 'shell'], ['fork', 'argv']]) {
     const orig = cp[n];
     if (typeof orig !== 'function') continue;
-    cp[n] = function (file, args, opts, ...rest) {
+    const note = (file, args, opts) => {
       try {
         if ((n === 'fork' || !isGitCommand(kind, file)) && !git.subprocess && calledFromRepo(new Error().stack, repoRoot)) git.subprocess = true;
         else if (!git.used && runsGitHere(kind, file, args, opts, repoRoot, realpath)) git.used = true;
       } catch { /* recording must never change behaviour */ }
-      return orig.call(this, file, args, opts, ...rest);
     };
+    const wrapped = function (file, args, opts, ...rest) { note(file, args, opts); return orig.call(this, file, args, opts, ...rest); };
+    // execFile and exec carry util.promisify.custom, which makes promisify() resolve
+    // {stdout, stderr}. A wrapper without it promisifies generically and resolves a
+    // bare string, so recording changed what a test's own code saw. Keep the custom
+    // form, wrapped so a promisified call is recorded too.
+    const custom = orig[promisify.custom];
+    if (typeof custom === 'function') {
+      Object.defineProperty(wrapped, promisify.custom, {
+        value: function (file, args, opts, ...rest) { note(file, args, opts); return custom.call(this, file, args, opts, ...rest); },
+        enumerable: false, writable: false, configurable: true,
+      });
+    }
+    cp[n] = wrapped;
   }
   // Named imports of builtins (`import { readFileSync } from 'node:fs'`) bind the
   // ORIGINAL function unless this runs after patching. Without it a trace can
@@ -641,8 +654,11 @@ async function init(outDir, repoRoot, srcPrefix, callCount = false, keyed = null
     keyed: (file) => !/\.(test|spec)\.tsx?$/.test(file) && (file.startsWith(srcPrefix) || (!!keyedRe && keyedRe.test(file))),
     // A keyed module Node loaded natively (no runner text) maps by its own source:
     // offset = character in the file. Marked `raw` so ingest applies no source map.
+    // `nativeSrc` (the plain-Node runner, where no runner compiles anything) extends
+    // that to the lane's src; under Vitest and Jest only `keyed` paths load natively.
     rawModule: (file) => {
-      if (!keyedRe || !/\.[cm]?js$/.test(file) || !keyedRe.test(file)) return null;
+      if (!/\.[cm]?js$/.test(file)) return null;
+      if (!(keyedRe && keyedRe.test(file)) && !(nativeSrc && file.startsWith(srcPrefix))) return null;
       if (raws.has(file)) return raws.get(file);
       let m = null;
       try {
