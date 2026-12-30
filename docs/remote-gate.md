@@ -30,6 +30,9 @@ chance.
 - [Set up an SSH Linux host](#set-up-an-ssh-linux-host)
 - [WSL2 on a Windows PC](#wsl2-on-a-windows-pc)
 - [Google Compute Engine](#google-compute-engine)
+- [Any cloud: the command provider](#any-cloud-the-command-provider)
+- [Amazon EC2](#amazon-ec2)
+- [Azure](#azure)
 - [Configuration](#configuration)
 - [Commands](#commands)
 - [Merge train](#merge-train)
@@ -415,6 +418,260 @@ gcloud functions add-invoker-policy-binding tracegate-budget-stop --project=$PRO
 - **To re-enable the VM**, remove the flag yourself:
   `gcloud compute instances remove-metadata $VM --zone=$ZONE --keys=tracegate-remote-disabled`.
 
+## Any cloud: the command provider
+
+The built-in `command` provider drives any host you can reach with a command-line tool. It
+imports nothing: each step is a command you write in `providerOptions`. The `aws` and
+`azure` providers below are presets on the same machine, with the same relay.
+
+```json
+{ "remote": {
+    "provider": "command",
+    "providerOptions": {
+      "status":   "mycloud vm status gate | tr A-Z a-z",
+      "start":    ["mycloud", "vm", "start", "gate"],
+      "disabled": "mycloud vm get-label gate tracegate-remote-disabled",
+      "relay":    ["mycloud", "port-forward", "gate", "{port}:22"]
+    },
+    "install": ["npm ci --no-audit --no-fund"], "gate": "npm test" } }
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `relay` | | A LONG-RUNNING command that forwards `127.0.0.1:{port}` to the host's SSH port. The provider picks a free local port and fills in `{port}`. |
+| `host`, `port` | `22` | Instead of `relay`: a fixed literal address, when the host is reachable without a tunnel. Exactly one of `relay` and `host`. |
+| `status` | none | Prints the host's state on its first line: `running`, `stopped`, `starting` or `stopping`. Anything else is a fallback. Without it, the host is taken as running. |
+| `start` | none | Starts a stopped host. Run once; then `status` is polled every `pollMs` until `running`, within `startBoundMs`. Needs `status`. |
+| `disabled` | none | Prints a reason to fall back (a budget flag, maintenance), or nothing. A non-empty first line is the reason; the host is then not started or reached. |
+| `startBoundMs` | 180000 | The bound for start, relay and SSH readiness (at most 15 min). |
+| `pollMs` | 5000 | How often a starting host's `status` is re-run. |
+| `commandTimeoutMs` | 60000 | The bound for one `status`, `start` or `disabled` run. |
+| `user` | `ci` | The gate account on the host. |
+
+- **A command is an argv array or a string.** An array runs with no shell. A string runs
+  with `/bin/sh -c`. You own these commands, as you own the gate command. The only value
+  the provider puts into one is `{port}`, an integer it chose itself.
+- **The relay.** The provider waits, within the bound, until the local port accepts TCP,
+  then hands SSH `127.0.0.1` and that port. The relay runs in its own process group, and
+  the whole group is killed when the gate ends, when the relay does not listen in time,
+  and on every failure. A relay that exits before it listens is a fallback.
+- **Every failure is a fallback.** A missing CLI, a non-zero exit, a timeout, an unknown
+  state or a relay that never listens gates locally. None is a red, and none stalls.
+- **Nothing about SSH changes.** SSH connects to the literal address the provider returns,
+  with the pinned host key, `ProxyCommand=none` and the dedicated identity. A relay that
+  reaches the wrong machine meets a host key that is not the pinned one, and is refused.
+
+## Amazon EC2
+
+> **Status:** the `aws` provider is tested against a stubbed `aws` CLI only. It has
+> **not yet been run against a live AWS account.** The IAM policy and network setup below
+> follow AWS's documentation and have not been exercised end to end either. Report what
+> you find.
+
+The built-in `aws` provider runs the gate on an EC2 instance that is stopped while nobody
+gates, and reaches it only through **SSM Session Manager port forwarding**. The instance
+has no public address and no inbound rule at all. Your machine needs the `aws` CLI v2 and
+the Session Manager plugin (`session-manager-plugin`), signed in with a profile that may
+read and start the instance and open the session.
+
+- **State:** `aws ec2 describe-instances` (`pending`, `running`, `stopping`, `stopped`).
+  `shutting-down` and `terminated` are fallbacks.
+- **Start:** `aws ec2 start-instances`, once, then the state is polled within
+  `startBoundMs`. An insufficient-capacity error is a fallback.
+- **Disabled tag:** an instance with the tag `tracegate-remote-disabled` (any value; or
+  `disabledTag`) is a fallback in every state, and is never started.
+- **Reach:** `aws ssm start-session --target <id> --document-name
+  AWS-StartPortForwardingSession --parameters portNumber=22,localPortNumber=<port>`. The
+  provider relays only `127.0.0.1`, never an address from the instance description.
+
+### 1. The network
+
+- A private subnet. The instance gets **no public IPv4 address**.
+- A security group with **no inbound rules**. The SSM agent on the instance dials out, so
+  nothing needs to dial in.
+- Egress for the agent and for the install steps (npm, apt): a NAT gateway, or VPC
+  interface endpoints for `ssm`, `ssmmessages` and `ec2messages` plus a NAT gateway for
+  package downloads.
+- Require IMDSv2 (`--metadata-options HttpTokens=required`).
+
+Session Manager forwards to `localhost:22` on the instance, so sshd sees the gate's
+connections from `127.0.0.1`. Provision the worker with `CLIENT_FROM=127.0.0.1` (see
+[Set up an SSH Linux host](#set-up-an-ssh-linux-host)): the key is then refused from any
+other source, even if a security group is later opened by mistake.
+
+### 2. IAM
+
+- **The instance profile** holds only `AmazonSSMManagedInstanceCore`, which the SSM agent
+  needs. Nothing else.
+- **Each controller** gets this policy (replace `REGION`, `ACCOUNT` and `INSTANCE_ID`):
+
+```json
+{ "Version": "2012-10-17",
+  "Statement": [
+    { "Sid": "Read", "Effect": "Allow", "Action": "ec2:DescribeInstances", "Resource": "*" },
+    { "Sid": "Start", "Effect": "Allow", "Action": "ec2:StartInstances",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:instance/INSTANCE_ID" },
+    { "Sid": "Forward", "Effect": "Allow", "Action": "ssm:StartSession",
+      "Resource": [ "arn:aws:ec2:REGION:ACCOUNT:instance/INSTANCE_ID",
+                    "arn:aws:ssm:REGION::document/AWS-StartPortForwardingSession" ],
+      "Condition": { "BoolIfExists": { "ssm:SessionDocumentAccessCheck": "true" } } },
+    { "Sid": "EndOwnSessions", "Effect": "Allow", "Action": "ssm:TerminateSession",
+      "Resource": "arn:aws:ssm:*:*:session/${aws:userid}-*" } ] }
+```
+
+`ec2:DescribeInstances` does not support resource-level permissions, so it is granted on
+`*`: it reads instance descriptions, never changes anything. `StartInstances` and
+`StartSession` are bound to the one instance, and `SessionDocumentAccessCheck` limits the
+session to the port-forwarding document, so the controller cannot open a shell. It cannot
+stop, tag or modify the instance.
+
+### 3. The instance and the worker
+
+Debian 12 or Ubuntu with the SSM agent, in the subnet above. Provision the worker as for
+any SSH host (`install-worker`, [above](#set-up-an-ssh-linux-host)), from an
+administrator's session, with `CLIENT_FROM=127.0.0.1`. Read the host key out of band, for
+example from the console output (`aws ec2 get-console-output --instance-id <id> --latest`
+prints the cloud-init host-key block on Debian and Ubuntu images), not over the tunnel you
+are about to trust.
+
+**Idle self-stop.** `install-worker` does not install an idle timer. Copy the one
+`gce-startup.sh` writes (`tracegate-remote-idle` and its timer): a guest `poweroff` on EC2
+is a stop when the instance's shutdown behaviour is `stop` (the default). Keep it fail
+closed, so a gate is never powered off under it. A controller never stops the instance.
+
+### 4. The configuration
+
+```json
+{ "remote": {
+    "provider": "aws",
+    "providerOptions": { "region": "us-east-1", "instanceId": "i-0123456789abcdef0", "profile": "tracegate" },
+    "install": ["npm ci --no-audit --no-fund"], "gate": "npm test" } }
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `region`, `instanceId` | (required) | The instance. |
+| `profile` | none | The `aws` CLI profile. |
+| `disabledTag` | `tracegate-remote-disabled` | The tag key whose presence disables the instance. |
+| `remotePort` | `22` | sshd's port on the instance. |
+| `startBoundMs`, `pollMs`, `commandTimeoutMs`, `user` | 180000, 5000, 60000, `ci` | As for `command`. |
+| `aws` | `aws` | The aws command or path. |
+
+### 5. Cost guard
+
+- To disable the instance by hand: `aws ec2 create-tags --resources <id> --tags
+  Key=tracegate-remote-disabled,Value=maintenance`. Only you remove it.
+- An AWS Budget alone only notifies. A budget action that only **stops** the instance is
+  undone by the next gate, which starts it again. Pair it with a budget action that
+  applies an IAM policy denying `ec2:StartInstances` to the controllers (a start that is
+  denied is a fallback), or have it tag the instance as above. The idle self-stop and the
+  gate's own time limit bound how far a run overshoots.
+- Session Manager itself has no charge. A NAT gateway and interface endpoints bill by the
+  hour even while the instance is stopped; check current prices.
+
+## Azure
+
+> **Status:** the `azure` provider is tested against a stubbed `az` CLI only. It has
+> **not yet been run against a live Azure subscription.** The role and network setup below
+> follow Azure's documentation and have not been exercised end to end either. Report what
+> you find.
+
+The built-in `azure` provider runs the gate on an Azure VM and reaches it only through an
+**Azure Bastion native-client tunnel**. The VM has no public address. Your machine needs
+the `az` CLI with the `bastion` extension, signed in with an identity that may read and
+start the VM and use the Bastion.
+
+- **State:** `az vm get-instance-view` (`PowerState/running`, `starting`, `stopping`,
+  `deallocating`, `stopped`, `deallocated`). Anything else is a fallback.
+- **Start:** `az vm start --no-wait`, once, then the state is polled within
+  `startBoundMs`. An allocation failure is a fallback.
+- **Disabled tag:** a VM with the tag `tracegate-remote-disabled` (any value; or
+  `disabledTag`) is a fallback in every state, and is never started.
+- **Reach:** `az network bastion tunnel --name <bastion> --resource-group <rg>
+  --target-resource-id <vm id> --resource-port 22 --port <local port>`. The provider
+  relays only `127.0.0.1`.
+
+### 1. The network
+
+- The VM has **no public IP**. Its NSG allows tcp:22 inbound only from the
+  `AzureBastionSubnet` prefix, and denies the rest.
+- A Bastion of the **Standard** (or Premium) SKU with **native client support**
+  (`--enable-tunneling true`). The Basic and Developer SKUs have no tunnel.
+- Egress for the install steps through a NAT gateway.
+
+Provision the worker with `CLIENT_FROM=<the AzureBastionSubnet prefix>` (for example
+`10.0.1.0/26`): Bastion's connections reach sshd from that subnet, and the key is refused
+from anywhere else.
+
+### 2. The role
+
+A custom role for the controllers, assigned at the scope of the VM, its NIC and the Bastion
+only (not the resource group or the subscription):
+
+```json
+{ "Name": "Remote gate controller (tracegate-ci)",
+  "Description": "Read and start one gate VM, and tunnel to it through Bastion.",
+  "Actions": [
+    "Microsoft.Compute/virtualMachines/read",
+    "Microsoft.Compute/virtualMachines/instanceView/read",
+    "Microsoft.Compute/virtualMachines/start/action",
+    "Microsoft.Network/networkInterfaces/read",
+    "Microsoft.Network/bastionHosts/read",
+    "Microsoft.Network/virtualNetworks/read" ],
+  "NotActions": [], "DataActions": [], "NotDataActions": [],
+  "AssignableScopes": [ "/subscriptions/SUBSCRIPTION/resourceGroups/RG" ] }
+```
+
+Bastion's native-client tunnel requires read access on the VM, its NIC and the Bastion
+(and the virtual network if peered); that is all it checks. The controller cannot stop,
+deallocate, tag or run commands on the VM.
+
+### 3. The VM and the worker
+
+Debian 12 or Ubuntu, no public IP, in the subnet above. Provision the worker with
+`install-worker` ([above](#set-up-an-ssh-linux-host)) from an administrator's session,
+with `CLIENT_FROM` as above. Read the host key over the authenticated ARM API, not over
+the tunnel: `az vm run-command invoke -g <rg> -n <vm> --command-id RunShellScript
+--scripts 'cat /etc/ssh/ssh_host_ed25519_key.pub'` (as an administrator).
+
+**Idle self-stop.** A guest `poweroff` leaves an Azure VM **stopped but allocated, and
+still billed for compute**. Only a deallocation stops the charge. Either give the VM a
+system-assigned managed identity with a custom role holding only
+`Microsoft.Compute/virtualMachines/deallocate/action` on itself, and have the idle check
+(copied from `gce-startup.sh`, fail closed) call `deallocate` through the instance
+metadata token instead of `poweroff`; or rely on the VM's daily auto-shutdown schedule,
+which deallocates. The provider starts a `stopped` VM as it starts a `deallocated` one.
+
+### 4. The configuration
+
+```json
+{ "remote": {
+    "provider": "azure",
+    "providerOptions": { "subscription": "00000000-0000-0000-0000-000000000000",
+      "resourceGroup": "rg-tracegate", "vm": "tracegate-gate", "bastion": "tracegate-bastion" },
+    "install": ["npm ci --no-audit --no-fund"], "gate": "npm test" } }
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `subscription`, `resourceGroup`, `vm`, `bastion` | (required) | The VM and its Bastion. |
+| `bastionResourceGroup` | `resourceGroup` | The Bastion's resource group, when it differs. |
+| `disabledTag` | `tracegate-remote-disabled` | The tag whose presence disables the VM. |
+| `remotePort` | `22` | sshd's port on the VM. |
+| `startBoundMs`, `pollMs`, `commandTimeoutMs`, `user` | 180000, 5000, 60000, `ci` | As for `command`. |
+| `az` | `az` | The az command or path. |
+
+### 5. Cost guard
+
+- To disable the VM by hand: `az tag update --resource-id <vm id> --operation merge
+  --tags tracegate-remote-disabled=maintenance`. Only you remove it
+  (`--operation delete`).
+- **A Standard Bastion bills by the hour whether or not anyone gates.** At gate volumes
+  it can cost more than the VM; check current prices before you choose this setup.
+- An Azure budget alone only notifies. Point its action group at an automation that sets
+  the disabled tag and then deallocates the VM, so the next gate falls back instead of
+  starting it again.
+
 ## Configuration
 
 Three layers, the later winning: the `remote` section of `tracegate.config.json`, then
@@ -491,9 +748,23 @@ config)` or default export returns an object with these members:
 Whatever `reach` returns, SSH still connects to that literal address with the pinned key
 and `ProxyCommand=none`. A provider that opens a relay (a cloud tunnel to `127.0.0.1`)
 does it in-process and returns the local port. A provider cannot change the host key,
-the identity, the account rules or the result checks. This package ships the static
-provider and `gce` ([Google Compute Engine](#google-compute-engine)). Any other cloud is a
-separate plugin.
+the identity, the account rules or the result checks.
+
+Built-in providers (`"provider": "<name>"`). Each cloud provider is imported only when it
+is named, and runs its cloud's own CLI as a child process: the core imports no cloud SDK.
+
+| Provider | Reaches the host through | Starts a stopped host | Disabled by | Tested against |
+|---|---|---|---|---|
+| `static` (default) | a literal `user@host[:port]` | no | `TRACEGATE_REMOTE=off` | real SSH (loopback end to end) |
+| `command` | your own relay command on `127.0.0.1`, or a fixed host | your `start` command | your `disabled` command | stubbed commands |
+| `gce` | `gcloud compute start-iap-tunnel` (IAP), relayed on `127.0.0.1` | yes | metadata flag | stubbed `gcloud` |
+| `aws` | `aws ssm start-session` port forwarding on `127.0.0.1` | yes | instance tag | stubbed `aws` only, **not yet a live account** |
+| `azure` | `az network bastion tunnel` on `127.0.0.1` | yes | VM tag | stubbed `az` only, **not yet a live subscription** |
+
+See [Google Compute Engine](#google-compute-engine),
+[Any cloud: the command provider](#any-cloud-the-command-provider),
+[Amazon EC2](#amazon-ec2) and [Azure](#azure). Any other cloud, or a different tunnel,
+is either a `command` configuration or a module of your own named in `provider`.
 
 `src/remote-provision.sh` can be sourced with `TRACEGATE_REMOTE_PROVISION_LIB=1` to get
 its `tgr_*` steps without running its main. A cloud image's boot script uses that to

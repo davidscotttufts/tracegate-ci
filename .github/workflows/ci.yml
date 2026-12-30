@@ -21,6 +21,8 @@ jobs:
           - { os: ubuntu-latest, node: 24, shard: 3/3 }
           - { os: macos-latest, node: 22, shard: 1/2 }
           - { os: macos-latest, node: 22, shard: 2/2 }
+          - { os: macos-latest, node: 24, shard: 1/2 }
+          - { os: macos-latest, node: 24, shard: 2/2 }
     name: test (${{ matrix.os }}, ${{ matrix.node }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -33,6 +35,26 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm ci
       - run: node test/run-all.mjs --shard ${{ matrix.shard }}
+
+  # The "Protect main" ruleset requires one check per platform and Node version, named
+  # "test (<os>, <node>)". The shards above carry a third part in their names, so each of
+  # these jobs reports one required name, green only when every shard of the whole matrix
+  # passed (a matrix job's needs result covers all its shards). Each platform and version
+  # named here has its own shards above, so no name claims a run that did not happen.
+  test-required:
+    needs: test
+    if: always()
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 22 }
+          - { os: ubuntu-latest, node: 24 }
+          - { os: macos-latest, node: 22 }
+          - { os: macos-latest, node: 24 }
+    name: test (${{ matrix.os }}, ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.test.result }}" = success
 
   # Sabotage and the end-to-end run once per platform, beside the shards.
   e2e:

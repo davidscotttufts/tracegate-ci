@@ -20,7 +20,7 @@ const FILES = ['selftest', 'broker', 'adaptive', 'red', 'recheck', 'fullrun', 'h
   'broker-service', 'startup', 'landall', 'fleet', 'node-runner',
   'remote-frame', 'remote-job', 'remote-source', 'remote-ssh', 'remote-result', 'remote-accept', 'remote-control',
   'remote-cancel', 'remote-status', 'remote-publish', 'remote-supervisor', 'remote-static', 'remote-e2e', 'remote-train',
-  'remote-provision', 'remote-gce', 'remote-gce-budget-stop', 'remote-gce-startup'];
+  'remote-provision', 'remote-gce', 'remote-gce-budget-stop', 'remote-gce-startup', 'remote-providers'];
 // Run separately (npm run test:sabotage): it breaks things on purpose and takes long.
 const SEPARATE = new Set(['sabotage', 'run-all']);
 
