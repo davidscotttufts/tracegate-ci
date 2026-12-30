@@ -257,6 +257,98 @@ const lease = (host, args) => spawnSync(process.execPath, [CLI, 'lease', '--quie
   check('signins: a GOOGLE_APPLICATION_CREDENTIALS that is not readable fails', missing.status !== 0 && /not a readable file/.test(missing.all), missing.all);
 }
 
+// ── the pool: which devices may deploy which project ─────────────────────────
+{
+  const cli = (host, args, extra = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: repo, env: { ...baseEnv, TRACEGATE_HOST: host, ...extra }, encoding: 'utf8', timeout: 30000 });
+  const snap = (host = 'mac-a', project) => JSON.parse(cli(host, ['deploy-target', 'show', ...(project ? [project] : []), '--json']).stdout || '{}');
+  const mark = path.join(tmp, 'shop-pf');
+  writeConfig({ 'deployer:shop': { preflight: `touch ${JSON.stringify(mark)}` } });
+
+  const none = snap('mac-a', 'shop');
+  check('pool: with no pool record every project is unrestricted', none.schema === 'tracegate.deploy-targets/v1' && none.projects[0]?.rule === 'unrestricted' && none.projects[0].thisDevice.ok === true, JSON.stringify(none));
+  const j = [cli('mac-a', ['pool', 'join', '--capabilities', 'gate,deploy']), cli('mac-b', ['pool', 'join', '--capabilities', 'gate,deploy', '--kind', 'mac']),
+    cli('mac-a', ['pool', 'device', 'set', 'gate-box', '--capabilities', 'gate', '--kind', 'linux']),
+    cli('mac-a', ['pool', 'device', 'set', 'cloud-runner', '--capabilities', 'deploy', '--kind', 'cloud'])];
+  const s0 = snap();
+  check('pool: devices join with capabilities; a gate-only box and a cloud deploy runner are just devices', j.every((r) => r.status === 0) && s0.devices.length === 4 && s0.gateDevices.join() === 'gate-box,mac-a,mac-b' && s0.deployDevices.join() === 'cloud-runner,mac-a,mac-b' && s0.devices.find((d) => d.name === 'cloud-runner').kind === 'cloud', JSON.stringify(s0.devices) + j.map((r) => r.stderr).join());
+  const noJoin = cli('mac-a', ['pool', 'join']);
+  check('pool: join without --capabilities is refused (exit 2)', noJoin.status === 2 && /--capabilities is required/.test(noJoin.stderr), noJoin.stderr);
+
+  const gateOnly = cli('mac-a', ['deploy-target', 'set', 'shop', 'gate-box']);
+  const ghost = cli('mac-a', ['deploy-target', 'set', 'shop', 'mac-ghost']);
+  check('deploy-target: a device without the deploy capability, or not in the pool, cannot be a target (exit 2)', gateOnly.status === 2 && /lacks the deploy capability/.test(gateOnly.stderr) && ghost.status === 2 && /not in the pool/.test(ghost.stderr), `${gateOnly.stderr} ${ghost.stderr}`);
+  const set = cli('mac-a', ['deploy-target', 'set', 'shop', 'cloud-runner', 'mac-b', '--reason', 'runner first']);
+  const s1 = snap('mac-a', 'shop').projects[0];
+  const h1 = snap().history.at(-1);
+  check('deploy-target: set records an ordered list, the first is the primary, and the change is audited', set.status === 0 && s1.rule === 'list' && s1.devices.join() === 'cloud-runner,mac-b' && s1.primary === 'cloud-runner' && h1.action === 'target-set' && h1.subject === 'shop' && h1.host === 'mac-a' && h1.reason === 'runner first', JSON.stringify({ s1, h1 }) + set.stderr);
+
+  fs.rmSync(mark, { force: true });
+  const refused = role('mac-a', ['claim', 'deployer:shop']);
+  check('deploy-target: a device not in the list cannot claim deployer:<project> (exit 7), runs no preflight, writes nothing', refused.status === 7 && /not a deploy target for shop/.test(refused.stderr) && !fs.existsSync(mark) && !rec('deployer:shop'), `${refused.status} ${refused.stderr}`);
+  const tk = role('mac-a', ['take', 'deployer:shop', '--reason', 'try anyway']);
+  check('deploy-target: ...nor take it (exit 7)', tk.status === 7 && !rec('deployer:shop'), `${tk.status} ${tk.stderr}`);
+  const runner = role('cloud-runner', ['claim', 'deployer:shop']);
+  check('deploy-target: a listed device claims it (a cloud runner like any other)', runner.status === 0 && rec('deployer:shop')?.holder.host === 'cloud-runner' && fs.existsSync(mark), runner.stdout + runner.stderr);
+  const ho = role('cloud-runner', ['handover', 'deployer:shop', '--to', 'mac-a']);
+  check('deploy-target: a handover cannot be offered to a device outside the list (exit 7)', ho.status === 7 && !rec('deployer:shop').offer, `${ho.status} ${ho.stderr}`);
+  const busy = role('mac-b', ['claim', 'deployer:shop']);
+  check('deploy-target: a second listed device still waits for the live holder (exit 3): the lease prevents two deploys', busy.status === 3, `${busy.status} ${busy.stderr}`);
+
+  // The user moves the project to mac-b while cloud-runner holds the role mid-deploy.
+  const move = cli('mac-b', ['deploy-target', 'set', 'shop', 'mac-b', '--reason', 'runner is down']);
+  check('deploy-target: changing the target says the dropped holder will stop at its check', move.status === 0 && /cloud-runner holds deployer:shop at epoch 1 and is no longer a target/.test(move.stdout), move.stdout + move.stderr);
+  const fenced = role('cloud-runner', ['check', 'deployer:shop', '--epoch', '1']);
+  check('deploy-target: the dropped holder\'s `role check` fails (exit 4) before its irreversible step', fenced.status === 4 && /deploy target changed/.test(fenced.stderr), `${fenced.status} ${fenced.stderr}`);
+  const noRenew = role('cloud-runner', ['renew', 'deployer:shop']);
+  check('deploy-target: ...and it cannot renew (exit 7)', noRenew.status === 7, `${noRenew.status} ${noRenew.stderr}`);
+  const moved = role('mac-b', ['claim', 'deployer:shop']);
+  const r2 = rec('deployer:shop');
+  check('deploy-target: the new target claims from the dropped live holder at a new epoch, audited', moved.status === 0 && r2.epoch === 2 && r2.holder.host === 'mac-b' && r2.history.at(-1).previous?.host === 'cloud-runner' && /no longer lists cloud-runner/.test(r2.history.at(-1).reason), JSON.stringify(r2.history.at(-1)) + moved.stderr);
+  const sh = snap('mac-a', 'shop').projects[0];
+  check('deploy-target: show names the holder now, its epoch, and whether this device may deploy', sh.holder?.host === 'mac-b' && sh.holder.epoch === 2 && sh.holder.live && sh.holder.allowed && sh.thisDevice.ok === false, JSON.stringify(sh));
+
+  // "any" and the "*" default.
+  cli('mac-a', ['deploy-target', 'set', '*', 'any']);
+  const anyOk = role('mac-a', ['claim', 'deployer:blog']);
+  const anyGate = role('gate-box', ['claim', 'deployer:docs']);
+  const anyStranger = role('mac-z', ['claim', 'deployer:docs']);
+  check('deploy-target "*" any: a deploy-capable device may claim a project with no entry of its own; a gate-only or unknown device may not (exit 7)', anyOk.status === 0 && anyGate.status === 7 && anyStranger.status === 7 && /from "\*"/.test(anyStranger.stderr), `${anyOk.status} ${anyGate.status} ${anyStranger.status} ${anyStranger.stderr}`);
+  const clr = cli('mac-a', ['deploy-target', 'clear', '*']);
+  const free = role('mac-z', ['claim', 'deployer:docs']);
+  const gateBox = role('gate-box', ['claim', 'deployer:wiki']);
+  check('deploy-target clear: with no target an unknown device keeps today\'s behaviour, but a device recorded without "deploy" is refused', clr.status === 0 && free.status === 0 && gateBox.status === 7 && /without the deploy capability/.test(gateBox.stderr), `${clr.status} ${free.status} ${gateBox.status} ${gateBox.stderr}`);
+
+  const rm = cli('mac-a', ['pool', 'device', 'remove', 'mac-b']);
+  const strip = cli('mac-a', ['pool', 'device', 'set', 'mac-b', '--capabilities', 'gate']);
+  check('pool: a device a target lists cannot be removed or lose "deploy" (exit 2)', rm.status === 2 && strip.status === 2 && /deploy target for shop/.test(rm.stderr), `${rm.stderr} ${strip.stderr}`);
+  const at = role('mac-a', ['status', '@pool']);
+  check('pool: "@pool" is reserved, not a role', at.status === 2 && /reserved/.test(at.stderr), at.stderr);
+
+  // Two devices change the pool at the same moment: both changes land (CAS, re-read, re-apply).
+  const delay = { TRACEGATE_ROLE_TEST_DELAY_MS: '400' };
+  const run2 = (host, args) => new Promise((resolve) => { const p = spawn(process.execPath, [CLI, ...args], { cwd: repo, env: { ...baseEnv, TRACEGATE_HOST: host, ...delay }, stdio: 'ignore' }); p.on('exit', resolve); });
+  const codes = await Promise.all([run2('mac-a', ['deploy-target', 'set', 'p1', 'mac-a']), run2('mac-b', ['deploy-target', 'set', 'p2', 'mac-b'])]);
+  const both = snap();
+  check('pool race: two simultaneous changes both land; neither overwrites the other', codes.join() === '0,0' && both.projects.some((p) => p.project === 'p1') && both.projects.some((p) => p.project === 'p2'), `${codes} ${both.projects.map((p) => p.project)}`);
+
+  // MCP: read always; set only with --allow-write.
+  const mcpCall = async (args, calls) => {
+    const p = spawn(process.execPath, [CLI, 'mcp', ...args], { cwd: repo, env: { ...baseEnv, TRACEGATE_HOST: 'mac-a' }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const answers = []; let buf = '';
+    p.stdout.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { answers.push(JSON.parse(buf.slice(0, i))); buf = buf.slice(i + 1); } });
+    calls.forEach(([method, params], i) => p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i + 1, method, params }) + '\n'));
+    for (let i = 0; i < 100 && answers.length < calls.length; i++) await sleep(100);
+    p.stdin.end();
+    return (id) => answers.find((a) => a.id === id);
+  };
+  const ro = await mcpCall([], [['tools/list', {}], ['tools/call', { name: 'deploy_targets', arguments: { project: 'shop' } }]]);
+  const roNames = ro(1)?.result?.tools?.map((t) => t.name) ?? [];
+  check('MCP: deploy_targets is a read tool; deploy_target_set is not listed without --allow-write', roNames.includes('deploy_targets') && !roNames.includes('deploy_target_set') && ro(2)?.result?.structuredContent?.projects?.[0]?.holder?.host === 'mac-b', JSON.stringify(ro(2)));
+  const rw = await mcpCall(['--allow-write'], [['tools/call', { name: 'deploy_target_set', arguments: { project: 'shop', devices: ['mac-a', 'mac-b'], reason: 'from an agent' } }]]);
+  const after = snap('mac-a', 'shop').projects[0];
+  check('MCP: deploy_target_set changes the target with --allow-write, audited', !rw(1)?.result?.isError && after.devices.join() === 'mac-a,mac-b' && snap().history.at(-1).reason === 'from an agent', JSON.stringify(rw(1)));
+}
+
 stopBroker();
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== role tests: ${fail} FAILED, ${pass} passed ==` : `\n== role tests: ${pass} passed ==`);

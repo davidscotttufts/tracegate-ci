@@ -111,8 +111,18 @@ const USAGE = `usage: tracegate <command> [options]
           | check <role> --epoch N
                                        a cross-machine lease with fencing ("which machine
                                        deploys"), in "roles": {"store": "gs://…" | "git+<remote>"
-                                       | "file:///dir"}. Exit 3 held, 4 fenced, 5 preflight, 6 store.
-                                       Holding a role is never an approval (docs/design/roles.md)
+                                       | "file:///dir"}. Exit 3 held, 4 fenced, 5 preflight, 6 store,
+                                       7 not a deploy target. Holding a role is never an approval
+                                       (docs/design/roles.md)
+  deploy-target show [<project>] [--json] | set <project> <device…>|any [--reason r]
+          | clear <project>            which devices may deploy each project, in the role store
+                                       ("*" is the default). Only a listed device can claim
+                                       deployer:<project>; a holder dropped from the list fails
+                                       its next \`role check\`. Shows who holds each role now
+  pool    show [--json] | join --capabilities gate,deploy [--kind k] [--note n]
+          | device set <name> --capabilities gate,deploy|none | device remove <name>
+                                       the devices in the pool (laptops, Linux boxes, cloud
+                                       runners) and what each may do: gate, deploy
 
 Broker (one queue for the machine's CI work; see docs/design/broker.md):
   lease   [--class c] [--tokens n] [--min-tokens m] [--mem-per-token MB] [--exclusive]
@@ -246,6 +256,8 @@ try {
   else if (cmd === 'conductor') (await import('./conductor.mjs')).conductor(process.argv[3], o);
   else if (cmd === 'run') process.exitCode = runLane(o, rest);
   else if (cmd === 'pr') process.exitCode = (await import('./pr.mjs')).prCli(o, process.argv.slice(3));
+  else if (cmd === 'deploy-target') process.exitCode = (await import('./role/pool-cli.mjs')).deployTargetCli(process.argv[3], process.argv.slice(3), o);
+  else if (cmd === 'pool') process.exitCode = (await import('./role/pool-cmd.mjs')).poolCli(process.argv[3], process.argv.slice(3), o);
   else if (cmd === 'role') { const n = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = await (await import('./role/index.mjs')).roleCli(process.argv[3], n, o); }
   else if (cmd === 'lease') process.exitCode = await (await import('./broker/client.mjs')).lease(o, rest);
   else if (cmd === 'observe') process.exitCode = await (await import('./broker/client.mjs')).observe(o);
