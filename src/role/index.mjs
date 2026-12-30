@@ -26,7 +26,12 @@
 // for it, else `deployer`. A qualified name is used as given. R is "roles.repo" in
 // the config, else the name of the clone's directory.
 //
-// Commands (exit codes below):
+// DEPLOY TARGETS (pool.mjs). A deployer role is held only on a device the project's
+// deploy target allows: claim, take and renew refuse elsewhere (exit 7), a handover
+// cannot be offered to such a device, and `check` fails (exit 4) once the target no
+// longer includes the holder. Projects with no target keep the old behaviour.
+//
+// Commands (exit codes: EX below):
 //   status [<role>] | claim <role> [--ttl 30m] [--hold] | renew <role> [--epoch N]
 //   release <role> | handover <role> --to <host> | take <role> --reason "…" [--skip-preflight]
 //   check <role> --epoch N
@@ -38,8 +43,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { ctx, resolveHost } from '../config.mjs';
 import { openStore } from './stores.mjs';
+import { POOL_KEY, mayDeploy, normalize as normalizePool, projectOfRole, targetOf } from './pool.mjs';
 
-export const EX = Object.freeze({ OK: 0, USAGE: 2, HELD: 3, FENCED: 4, PREFLIGHT: 5, STORE: 6 });
+export const EX = Object.freeze({ OK: 0, USAGE: 2, HELD: 3, FENCED: 4, PREFLIGHT: 5, STORE: 6, NOT_TARGET: 7 });
 const HISTORY_MAX = 200;
 const DEFAULT_TTL = '30m';
 
@@ -54,7 +60,7 @@ export function parseTtl(v) {
   return Math.round(Number(m[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[m[2] ?? 'm']);
 }
 
-function settings() {
+export function settings() {
   let c = null; try { c = ctx(); } catch { /* outside a repo */ }
   const cfg = c?.roles ?? {};
   const url = process.env.TRACEGATE_ROLES_STORE || cfg.store || null;
@@ -63,17 +69,18 @@ function settings() {
 }
 
 /** Open the store: `opts.store` (tests) or the configured URL. */
-function storeOf(opts, s) {
+export function storeOf(opts, s) {
   if (opts.store) return opts.store;
   if (!s.url) throw new RoleError(EX.STORE, 'no role store: set "roles": {"store": "gs://…" | "git+<remote>" | "file:///dir"} or TRACEGATE_ROLES_STORE');
   return openStore(s.url, { root: s.c?.root });
 }
 
-const guardStore = (fn) => { try { return fn(); } catch (e) { if (e instanceof RoleError) throw e; throw new RoleError(EX.STORE, `role store: ${e.message}`); } };
+export const guardStore = (fn) => { try { return fn(); } catch (e) { if (e instanceof RoleError) throw e; throw new RoleError(EX.STORE, `role store: ${e.message}`); } };
 
 /** Which record an unqualified name means here (see the header). */
 export function resolveRole(name, opts = {}) {
   if (!name || name === true) throw new RoleError(EX.USAGE, 'name a role, e.g. `deployer`');
+  if (String(name).startsWith('@')) throw new RoleError(EX.USAGE, `${name}: names starting with "@" are reserved (${POOL_KEY} is the pool)`);
   const s = settings();
   if (name.includes(':') || !s.repo) return { role: name, scope: name.includes(':') ? 'repo' : 'global', why: name.includes(':') ? 'named in full' : 'not in a repo' };
   const own = `${name}:${s.repo}`;
@@ -84,14 +91,14 @@ export function resolveRole(name, opts = {}) {
 }
 
 const live = (rec, now) => !!rec?.holder && Date.parse(rec.until) > now;
-const me = (s) => ({ host: s.host, user: os.userInfo().username, session: process.env.TRACEGATE_SESSION || process.env.CLAUDE_CODE_SESSION_ID || null });
+export const me = (s) => ({ host: s.host, user: os.userInfo().username, session: process.env.TRACEGATE_SESSION || process.env.CLAUDE_CODE_SESSION_ID || null });
 const who = (h) => (h ? `${h.host}${h.user ? ` (${h.user})` : ''}` : 'nobody');
 
 /**
  * Compare-and-swap: read, let `change(record, now)` return the next record (or throw a
  * RoleError), write it at the generation read; on a lost race, read again and re-decide.
  */
-function mutate(st, role, change) {
+export function mutate(st, role, change) {
   let lost = 0;
   for (let i = 0; i < 50; i++) {
     const { gen, data } = guardStore(() => st.read(role));
@@ -111,6 +118,21 @@ function mutate(st, role, change) {
 function audit(prev, entry) {
   const h = [...(prev?.history ?? []), entry];
   return h.slice(-HISTORY_MAX);
+}
+
+// The pool's deploy target (pool.mjs): a deployer role is held only on a device the
+// project's target allows. Read again in `check`, so a target changed mid-deploy fences
+// the old device before its irreversible step.
+function readPool(st) { return normalizePool(guardStore(() => st.read(POOL_KEY)).data); }
+function deployGate(st, role, host) {
+  const project = projectOfRole(role);
+  if (project === null) return null;
+  const v = mayDeploy(readPool(st), project, host);
+  return v.ok ? null : v.why;
+}
+function requireTarget(st, role, host, verb) {
+  const why = deployGate(st, role, host);
+  if (why) throw new RoleError(EX.NOT_TARGET, `${verb} ${role}: ${why}. Change it with \`tracegate deploy-target set ${projectOfRole(role)} <device…>\``);
 }
 
 function preflight(s, role, base, { skip, reason } = {}) {
@@ -133,7 +155,13 @@ export function status(name, opts = {}) {
   const r = resolveRole(name, { ...opts, store: st });
   const { data } = guardStore(() => st.read(r.role));
   const now = Date.now();
-  return { ...r, host: s.host, record: data, live: live(data, now), mine: live(data, now) && data.holder.host === s.host };
+  const project = projectOfRole(r.role);
+  let deployTarget;
+  if (project !== null) {
+    const pool = readPool(st); const t = targetOf(pool, project);
+    deployTarget = { project, from: t.from, rule: t.rule, devices: t.devices, primary: t.primary, thisDevice: mayDeploy(pool, project, s.host) };
+  }
+  return { ...r, host: s.host, record: data, live: live(data, now), mine: live(data, now) && data.holder.host === s.host, ...(deployTarget ? { deployTarget } : {}) };
 }
 
 export function claim(name, opts = {}) {
@@ -147,9 +175,13 @@ export function claim(name, opts = {}) {
     if (!live(rec, now)) return 'free';
     if (rec.holder.host === s.host) return 'mine';
     if (rec.offer?.to === s.host) return 'accept';
+    // A holder the deploy target no longer lists is fenced already (it cannot renew or
+    // pass `check`), so a device the target does list may claim the role from it.
+    if (deployGate(st, role, rec.holder.host)) return 'dropped';
     throw new RoleError(EX.HELD, `${role} is held by ${who(rec.holder)} at epoch ${rec.epoch} until ${rec.until}. Ask them to hand it over, or \`tracegate role take ${role} --reason "…"\``);
   };
   // Decide first without writing, so a claim that will be refused runs no preflight.
+  requireTarget(st, role, s.host, 'claim');
   if (decide(guardStore(() => st.read(role)).data, Date.now()) === 'mine') return renew(name, { ...opts, store: st, ttl: opts.ttl });
   const pf = preflight(s, role, base);
   return mutate(st, role, (rec, now) => {
@@ -159,7 +191,7 @@ export function claim(name, opts = {}) {
     const epoch = (rec?.epoch ?? 0) + 1;
     return {
       role, epoch, holder: me(s), since: new Date(now).toISOString(), until: new Date(now + ttl).toISOString(), renewedAt: new Date(now).toISOString(), offer: null,
-      history: audit(rec, { epoch, action: accepting ? 'handover' : 'claim', host: s.host, user: me(s).user, at: new Date(now).toISOString(), reason: accepting ? `offered by ${rec.offer.by}` : rec?.holder ? `previous lease expired at ${rec.until}` : null,
+      history: audit(rec, { epoch, action: accepting ? 'handover' : 'claim', host: s.host, user: me(s).user, at: new Date(now).toISOString(), reason: accepting ? `offered by ${rec.offer.by}` : d === 'dropped' ? `the deploy target no longer lists ${rec.holder.host}` : rec?.holder ? `previous lease expired at ${rec.until}` : null,
         previous: rec?.holder ? { host: rec.holder.host, epoch: rec.epoch } : null, preflight: pf }),
     };
   });
@@ -171,6 +203,7 @@ export function renew(name, opts = {}) {
   const base = role.split(':')[0];
   const ttl = parseTtl(opts.ttl ?? s.cfg[role]?.ttl ?? s.cfg[base]?.ttl);
   const want = opts.epoch !== undefined && opts.epoch !== true ? Number(opts.epoch) : null;
+  requireTarget(st, role, s.host, 'renew');
   return mutate(st, role, (rec, now) => {
     if (!rec?.holder || rec.holder.host !== s.host) throw new RoleError(EX.FENCED, `${role} is not held by ${s.host} (holder: ${who(rec?.holder)}, epoch ${rec?.epoch ?? 0})`);
     if (want !== null && rec.epoch !== want) throw new RoleError(EX.FENCED, `${role} is at epoch ${rec.epoch}, not ${want}: it changed hands since`);
@@ -196,6 +229,7 @@ export function handover(name, opts = {}) {
   const to = opts.to && opts.to !== true ? String(opts.to) : null;
   if (!to) throw new RoleError(EX.USAGE, 'handover: --to <host> is required');
   if (to === s.host) throw new RoleError(EX.USAGE, `handover: ${s.host} already holds ${role}`);
+  requireTarget(st, role, to, 'handover');
   return mutate(st, role, (rec, now) => {
     if (!live(rec, now) || rec.holder.host !== s.host) throw new RoleError(EX.FENCED, `${role} is not held by ${s.host} (holder: ${who(rec?.holder)}); only the holder can hand it over`);
     return { ...rec, offer: { to, by: s.host, at: new Date(now).toISOString() },
@@ -210,6 +244,7 @@ export function take(name, opts = {}) {
   const reason = opts.reason && opts.reason !== true ? String(opts.reason).slice(0, 500) : null;
   if (!reason) throw new RoleError(EX.USAGE, 'take: --reason "<why>" is required; it goes in the audit trail');
   const ttl = parseTtl(opts.ttl ?? s.cfg[role]?.ttl ?? s.cfg[base]?.ttl);
+  requireTarget(st, role, s.host, 'take');
   const pf = preflight(s, role, base, { skip: !!opts['skip-preflight'] });
   return mutate(st, role, (rec, now) => {
     const epoch = (rec?.epoch ?? 0) + 1;
@@ -233,6 +268,8 @@ export function check(name, opts = {}) {
   if (!rec || rec.epoch !== want) throw new RoleError(EX.FENCED, `${role}: epoch ${want} is no longer current (now ${rec?.epoch ?? 0}, held by ${who(rec?.holder)}). Stop before the irreversible step`);
   if (!rec.holder || rec.holder.host !== s.host) throw new RoleError(EX.FENCED, `${role}: epoch ${want} is not held by ${s.host}`);
   if (!live(rec, now)) throw new RoleError(EX.FENCED, `${role}: the lease expired at ${rec.until}; renew it (\`tracegate role renew ${role}\`) before continuing`);
+  const why = deployGate(st, role, s.host);
+  if (why) throw new RoleError(EX.FENCED, `${role}: ${why}; the deploy target changed since epoch ${want}. Stop before the irreversible step`);
   return rec;
 }
 
@@ -248,6 +285,8 @@ function describe(r) {
     if (rec.offer) lines.push(`  offered to ${rec.offer.to} by ${rec.offer.by} at ${rec.offer.at} (it takes effect when ${rec.offer.to} runs \`claim\`)`);
     for (const h of (rec.history ?? []).slice(-5)) lines.push(`  ${h.at}  epoch ${h.epoch} ${h.action.padEnd(8)} ${h.host}${h.previous ? ` (from ${h.previous.host}@${h.previous.epoch})` : ''}${h.preflight && h.preflight !== 'none' ? ` preflight ${h.preflight}` : ''}${h.reason ? ` — ${h.reason}` : ''}`);
   }
+  const t = r.deployTarget;
+  if (t) lines.push(t.rule === 'unrestricted' ? `  deploy target: none set (any device without a recorded "no deploy" may hold it)` : `  deploy target${t.from === '*' ? ' (from "*")' : ''}: ${t.rule === 'any' ? `any deploy-capable device (${t.devices.join(', ') || 'none yet'})` : t.devices.join(', ')}; this machine ${t.thisDevice.ok ? 'may' : 'may NOT'} hold it`);
   return lines.join('\n');
 }
 

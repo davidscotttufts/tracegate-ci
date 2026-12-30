@@ -62,6 +62,38 @@ compare-and-swap:
 - **The audit trail lives in the record,** in its last 200 changes. That makes it atomic with
   the change it records. The git store also keeps every state as a commit.
 
+## Deploy targets (the pool)
+
+Added 2026-12-30. Machines join and leave a pool, and the user wants to choose which of them
+deploys each project, and change it, from any of them. A setting in a chat note or one
+machine's config can't do that: every machine has to read the same answer.
+
+The pool is one more record in the role store, under the reserved key `@pool` (role names
+starting with `@` are refused), written by the same compare-and-swap loop with the same audit
+trail:
+
+```
+{ schema: "tracegate.pool/v1",
+  devices: { "<name>": { capabilities: ["gate", "deploy"], kind, note, updatedAt, updatedBy } },
+  deploy:  { "<project>" | "*": { devices: ["<name>", …] | "any", reason, updatedAt, updatedBy } },
+  history: [ { at, host, user, action, subject, from, to, reason } ] }
+```
+
+| Rule | Why |
+|---|---|
+| `claim`, `take` and `renew` of `deployer:<project>` refuse a device the target doesn't allow (exit 7), before any preflight | "A device not in the list must refuse to claim" |
+| `role check` fails (exit 4) when the holder is no longer allowed | Changing the target mid-deploy stops the old device before its traffic shift, as a `take` does. Nothing is killed |
+| A device the target allows may `claim` from a live holder it no longer allows | That holder is fenced already, so the setting takes effect without a manual `take` |
+| A handover can't be offered to a device outside the target | It could never be accepted |
+| A target lists only devices in the pool with `deploy`; such a device can't be removed or lose `deploy` while listed | A typo can't become a target, and a target can't silently empty |
+| No target: unchanged behaviour, except a device recorded without `deploy` is refused | Adopting the pool changes nothing until a target is set |
+| The list's order is a preference (the first is the primary), not a rule | Any listed device may deploy; the lease already serialises them |
+
+The pool and a role are two records, so a target change and a claim are not one atomic
+write. The gap is closed by fencing, not by a transaction: a claim that read the old target
+can win the role, but its `role check` reads the new one and fails before the irreversible
+step.
+
 ## Names
 
 `deployer` is global, and `deployer:<repo>` is one repo's. For an unqualified name in repo R,

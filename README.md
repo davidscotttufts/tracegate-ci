@@ -323,7 +323,11 @@ tracegate role check deployer --epoch "$TRACEGATE_ROLE_EPOCH"      # right befor
 - **Audit.** Each role keeps its last 200 changes: action, epoch, host, user, time, reason,
   previous holder, and the preflight result. `role status` shows the latest.
 - **Exit codes:** 0 ok, 2 usage, 3 held by another machine (or lost a race), 4 fenced (not
-  the holder, a stale epoch, or expired), 5 preflight failed, 6 store unreachable.
+  the holder, a stale epoch, expired, or no longer a deploy target), 5 preflight failed,
+  6 store unreachable, 7 this device is not a deploy target for the project.
+- **Deploy targets.** Which devices may deploy each project is a setting in the same
+  store, changed with `tracegate deploy-target set <project> <device…>`: only a listed
+  device can claim `deployer:<project>`. See [Deploy targets](docs/guide.md#deploy-targets).
 - **Holding a role is never an approval.** It decides which machine deploys, never whether
   something may be deployed. Approvals stay with the people and scripts that give them.
 

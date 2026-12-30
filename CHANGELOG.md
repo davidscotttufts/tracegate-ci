@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Deploy targets: which devices may deploy which project.** A pool record in the role store
+  lists the devices (laptops, Linux boxes, cloud runners) with their capabilities (`gate`,
+  `deploy`), and for each project the ordered list of devices allowed to deploy it, or `any`
+  (`*` is the default). `tracegate pool join|show|device set|device remove` and `tracegate
+  deploy-target show|set|clear` read and change it from any machine that can write the store,
+  by compare-and-swap with an audit trail; MCP adds `deploy_targets` (read) and
+  `deploy_target_set` (with `--allow-write`). A device the target does not allow cannot claim,
+  take or renew `deployer:<project>` (new exit code 7), and a holder dropped from the target
+  fails its next `role check`, so it stops before its traffic shift. Projects with no target
+  behave as before. See docs/guide.md#deploy-targets.
+
 ## 0.15.0 (2026-12-30)
 
 - **A runner for plain Node tests.** `"runner": "node"` runs a lane's test scripts as `node <file>`,

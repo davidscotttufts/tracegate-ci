@@ -1,7 +1,9 @@
 // `tracegate mcp [--allow-write]` — a Model Context Protocol server over stdio.
 //
 // Agents coordinate through the broker instead of messaging each other. Read
-// tools are always on. The write tools need --allow-write: `cancel_queued` can only
+// tools are always on. The write tools need --allow-write: `deploy_target_set` changes
+// which devices may deploy a project (audited; never stops a running deploy, never
+// approves one); `cancel_queued` can only
 // cancel a QUEUED job, never a running one; `annotate_red` records an escalate-only
 // opinion (its one effect can only make a gate stricter, Phase 1b); `annotate_deps`
 // records a shadow prediction nothing reads back; `train_add` only queues a ref for the
@@ -120,6 +122,13 @@ const READ_TOOLS = [
     run: async ({ n }) => (await import('./bus.mjs')).busStatus({ n }),
   },
   {
+    name: 'deploy_targets',
+    description: 'The device pool, from the role store every machine shares: each device (laptop, Linux box, cloud runner) with its capabilities (gate, deploy), and for each project the ordered list of devices allowed to deploy it (or "any" deploy-capable device; "*" is the default), who holds its deployer role right now, and whether THIS device may deploy it. Read it before deploying, or to answer "which machine deploys X". Errors when no role store is configured.',
+    inputSchema: { type: 'object', properties: { project: { type: 'string', description: 'Only this project.' } }, additionalProperties: false },
+    annotations: { readOnlyHint: true },
+    run: async ({ project }) => (await import('./role/pool-cli.mjs')).snapshot({ project }),
+  },
+  {
     name: 'fleet_status',
     description: 'Every project on this machine that uses Tracegate (the fleet registry, `tracegate fleet add`): each one\'s installed tracegate-ci version against this one, its lanes (mode, entry bar, savings, misses and how many are untriaged), recent red runs and merge-train queue, plus this machine\'s broker and load, and the alarms (a lane held by a miss, untriaged misses, a version behind, a vendored copy, an escalated red run). Schema tracegate.fleet/v1. Read it to answer "how are my projects doing" or before work that spans repositories.',
     inputSchema: { type: 'object', properties: { project: { type: 'string', description: 'Only this project (a registered name or path).' } }, additionalProperties: false },
@@ -156,6 +165,21 @@ const WRITE_TOOLS = [
     inputSchema: { type: 'object', properties: { pr: { type: 'string', description: 'An id, or <id>=<ref>. A bare id is also the ref.' }, target: { type: 'string', default: 'main' } }, required: ['pr'], additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false },
     run: async ({ pr, target }) => (await import('./train.mjs')).add({ pr, target }),
+  },
+  {
+    name: 'deploy_target_set',
+    description: 'Change which devices may deploy a project: an ordered list of device names from the pool (the first is the preferred one), or ["any"] for every deploy-capable device. Recorded with this device and a reason in the pool\'s audit trail. It never stops a running deploy: a holder dropped from the list cannot renew, and fails its `role check` before its traffic shift. It is not an approval to deploy.',
+    inputSchema: { type: 'object', properties: {
+      project: { type: 'string', description: 'The project, or "*" for the default.' },
+      devices: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 50 },
+      reason: { type: 'string', maxLength: 500 },
+    }, required: ['project', 'devices'], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    run: async ({ project, devices, reason }) => {
+      const m = await import('./role/pool-cli.mjs');
+      m.setDeployTarget(project, devices, { reason });
+      return m.snapshot({ project });
+    },
   },
   {
     name: 'cancel_queued',
