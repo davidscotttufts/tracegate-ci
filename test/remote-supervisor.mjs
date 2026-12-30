@@ -108,9 +108,12 @@ test('a reparented grandchild is found, stopped by pid, and verified', supported
 });
 
 test('a TERM-ignoring gate is cancelled with KILL and still verified', supported, async t => {
-  scratch(t); const { table, signalled } = spied(); const began = performance.now();
+  const s = scratch(t); const { table, signalled } = spied(); const ready = join(s.dir, 'term-ignored');
+  // Cancel only once perl IS ignoring TERM: a fixed 300 ms raced perl's start on a
+  // loaded CI runner, and TERM then ended it (143) before the handler existed.
   const result = await superviseRemoteGate({ ...FAST, table, command: '/usr/bin/perl',
-    args: ['-e', '$SIG{TERM}="IGNORE"; sleep 30'], shouldCancel: () => performance.now() - began > 300 });
+    args: ['-e', '$SIG{TERM}="IGNORE"; open(my $f, ">", $ARGV[0]) or die; close($f); sleep 30', ready],
+    shouldCancel: () => existsSync(ready) });
   assert.equal(result.cancelled, true);
   assert.equal(result.exitCode, 137);
   assert.deepEqual(result.cleanup.cleanup, 'verified');
