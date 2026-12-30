@@ -120,7 +120,7 @@ machine), then provision it.
 
    ```sh
    RUNNER_ID=gatebox
-   CLIENT_KEY="ssh-ed25519 AAAA… tracegate-remote"   # ~/.ssh/tracegate_remote.pub
+   CLIENT_KEY="ssh-ed25519 AAAA… tracegate-remote"   # ~/.ssh/tracegate_remote.pub; one per line for several machines
    CLIENT_FROM=192.168.1.0/24                         # where your machine connects from
    GATE_SPEC='{"install":["npm ci --no-audit --no-fund"],"command":"npm test"}'
    SSH_PORT=22
@@ -325,7 +325,7 @@ Each controller's `~/.config/tracegate/remote.json` holds its own key and the pi
 | `pollMs` | 5000 | How often a starting VM is re-read. |
 | `gcloud` | `gcloud` | The gcloud command or path. |
 | `user` | `ci` | The gate account on the VM. |
-| `provision` | `{}` | For `provision-gce` only: `nodeVersion` + `nodeSha256`, `extraPackages`, `gateEnv`, `maxGateMin` (120), `idleMin` (15), `autoUpgrades` (true), `retire`. |
+| `provision` | `{}` | For `provision-gce` only: `nodeVersion` + `nodeSha256`, `extraPackages`, `gateEnv`, `maxGateMin` (120), `idleMin` (15), `autoUpgrades` (true), `retire`, `setup`. |
 
 ### 5. Provision the VM
 
@@ -347,6 +347,11 @@ npx tracegate remote provision-gce --yes    # writes, stops/starts the VM, waits
   back). A TERMINATED one is started.
 - A VM whose disabled flag is set gets its metadata, but is not started. Its flag is not
   cleared.
+- **Several machines.** Each controller has its own key, made on that machine, with its own
+  `~/.config/tracegate/remote.json` (the same pins, its own `identityFile`). `provision-gce`
+  adds this machine's key to the ones already on the VM. `--client-key <file>` writes exactly
+  the keys in that file, one per line, and names any key it removes. Every key gets the same
+  forced command and source range.
 - It prints the `runnerId`, `policySha256` and `publicHostKey` to pin. The host key comes
   from the VM over the authenticated GCE API. To read it again:
   `gcloud compute instances get-guest-attributes $VM --zone=$ZONE --query-path=tracegate-remote/host-key`.
@@ -359,15 +364,22 @@ npx tracegate remote provision-gce --yes    # writes, stops/starts the VM, waits
 | `tracegate-remote-payload-b64`, `-payload-sha` | the worker payload (`.tgz`) and its sha256 (checked before it is unpacked) |
 | `tracegate-remote-policy-sha` | the policy pin; the installed payload must hash to it |
 | `tracegate-remote-runner-id` | the runner id |
-| `tracegate-remote-client-key` | the controller's ed25519 public key |
+| `tracegate-remote-client-key` | the controllers' ed25519 public keys, one per line |
 | `tracegate-remote-gate-spec`, `-gate-env` | the gate (JSON) and extra gate environment (JSON) |
 | `tracegate-remote-node-version`, `-node-sha256` | Node to install (optional) |
 | `tracegate-remote-extra-packages` | apt packages (optional) |
 | `tracegate-remote-max-gate-min`, `-idle-min`, `-auto-upgrades` | 120, 15, 1 |
+| `tracegate-remote-setup-b64`, `-setup-sha` | the project's own root setup script and its sha256 (optional) |
 | `tracegate-remote-retire` | systemd units an older provisioning left, disabled at every boot |
 | `tracegate-remote-disabled` | the disabled flag (set by the budget stop or by hand; never by `provision-gce`) |
 
 The VM publishes its host key as the guest attribute `tracegate-remote/host-key`.
+
+**Setup the gate needs beyond apt packages** (a service on `127.0.0.1`, a pinned npm, a
+browser's system libraries) goes in a bash script of your own, named in `provision.setup`
+(relative to the checkout that holds the config). It runs as root once per configuration,
+after the `ci` account exists and before the worker is installed, and again when its bytes
+change. Write it to be re-run. If it fails, the VM is not provisioned and accepts no gate.
 
 **A VM that an older script provisioned** may still run that script's units. Its idle
 timer is the dangerous one: it does not know this worker's jobs and can power the VM off
@@ -772,7 +784,8 @@ provision from instance metadata instead of a config file.
 
 ## How a job runs
 
-1. **Snapshot** (your machine): HEAD and the base ref must be unchanged around a git
+1. **Snapshot** (your machine): submit from a full clone; a shallow clone, or a partial one
+   (`--filter=blob:none`) with objects missing, is refused as a fallback. HEAD and the base ref must be unchanged around a git
    bundle of every ref, and the checkout must be clean, including untracked files.
 2. **Admit** (worker): the frame is received in full (bounded sizes, digests, an end
    marker, then EOF) before anything happens. The source is rebuilt and verified, and

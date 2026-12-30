@@ -16,7 +16,8 @@
 #   tracegate-remote-policy-sha             the policy pin the controllers hold; the
 #                                           installed payload must hash to it
 #   tracegate-remote-runner-id              the runner id
-#   tracegate-remote-client-key             the controller's ed25519 PUBLIC key
+#   tracegate-remote-client-key             the controllers' ed25519 PUBLIC keys, one per
+#                                           line (one per machine that may gate here)
 #   tracegate-remote-gate-spec              the gate as JSON (install steps + one command)
 #   tracegate-remote-gate-env               optional: extra gate environment, JSON ({})
 #   tracegate-remote-node-version / -node-sha256
@@ -25,6 +26,9 @@
 #   tracegate-remote-max-gate-min           optional: the worker's limit for one gate (120)
 #   tracegate-remote-idle-min               optional: power off after this many idle minutes (15)
 #   tracegate-remote-auto-upgrades          optional: 1 (default) daily security upgrades
+#   tracegate-remote-setup-b64 / -setup-sha
+#                                           optional: the project's own root setup script
+#                                           (services, tools apt cannot give), its sha256
 #   tracegate-remote-retire                 optional: systemd units a previous provisioning
 #                                           left, disabled and stopped at every boot
 # Output: the guest attribute tracegate-remote/host-key = this VM's ed25519 PUBLIC
@@ -76,15 +80,23 @@ EXTRA_PACKAGES="$(mdo tracegate-remote-extra-packages)"
 MAX_GATE_MIN="$(mdo tracegate-remote-max-gate-min 120)"
 IDLE_MIN="$(mdo tracegate-remote-idle-min 15)"
 AUTO_UPGRADES="$(mdo tracegate-remote-auto-upgrades 1)"
+SETUP_SHA="$(mdo tracegate-remote-setup-sha)"
 export AUTO_UPGRADES
 
 [[ "$RUNNER_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "tracegate-remote-runner-id: letters, digits, . _ - (max 64)"
-[[ "$CLIENT_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+=*( [^\"]*)?$ ]] || die "tracegate-remote-client-key: one ssh-ed25519 public key"
+tgr_authorized_keys "$IAP_RANGE" "$CLIENT_KEY" >/dev/null || die "tracegate-remote-client-key: ssh-ed25519 public keys, one per line"
 [[ "$PAYLOAD_SHA" =~ ^[a-f0-9]{64}$ ]] || die "tracegate-remote-payload-sha: 64 lowercase hex"
 [[ "$EXPECT_POLICY" =~ ^[a-f0-9]{64}$ ]] || die "tracegate-remote-policy-sha: 64 lowercase hex"
 [[ "$MAX_GATE_MIN" =~ ^[0-9]{1,4}$ ]] && [ "$MAX_GATE_MIN" -ge 1 ] || die "tracegate-remote-max-gate-min: minutes"
 [[ "$IDLE_MIN" =~ ^[0-9]{1,4}$ ]] && [ "$IDLE_MIN" -ge 5 ] || die "tracegate-remote-idle-min: minutes (at least 5)"
 [ "$AUTO_UPGRADES" = 0 ] || [ "$AUTO_UPGRADES" = 1 ] || die "tracegate-remote-auto-upgrades: 0 or 1"
+if [ -n "$SETUP_SHA" ]; then
+  [[ "$SETUP_SHA" =~ ^[a-f0-9]{64}$ ]] || die "tracegate-remote-setup-sha: 64 lowercase hex"
+  md tracegate-remote-setup-b64 | base64 -d > "$WORK/setup.sh"
+  sha_ok "$SETUP_SHA" "$WORK/setup.sh" || die "the setup script does not match tracegate-remote-setup-sha"
+elif [ -n "$(mdo tracegate-remote-setup-b64)" ]; then
+  die "tracegate-remote-setup-b64 needs tracegate-remote-setup-sha"
+fi
 for p in $EXTRA_PACKAGES; do [[ "$p" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || die "tracegate-remote-extra-packages: $p"; done
 if [ -n "$NODE_VERSION" ]; then
   [[ "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tracegate-remote-node-version: e.g. 22.13.1"
@@ -93,7 +105,7 @@ fi
 
 # Provision again only when the configuration or the payload changes: a new payload
 # needs a metadata update and a restart, nothing else (every step is idempotent).
-KEY="gce-1:$PAYLOAD_SHA:$PROVISION_SHA:$EXPECT_POLICY:$RUNNER_ID:$CI_USER:$GATE_SPEC:$GATE_ENV_JSON:$MAX_GATE_MIN:$NODE_VERSION:$EXTRA_PACKAGES:$IDLE_MIN:$AUTO_UPGRADES"
+KEY="gce-1:$PAYLOAD_SHA:$PROVISION_SHA:$EXPECT_POLICY:$RUNNER_ID:$CI_USER:$GATE_SPEC:$GATE_ENV_JSON:$MAX_GATE_MIN:$NODE_VERSION:$EXTRA_PACKAGES:$IDLE_MIN:$AUTO_UPGRADES:$SETUP_SHA"
 if [ "$(cat "$TGR_STATE/provisioned-version" 2>/dev/null)" != "$KEY" ]; then
   # shellcheck disable=SC2086
   tgr_install_base_packages $EXTRA_PACKAGES
@@ -104,6 +116,7 @@ if [ "$(cat "$TGR_STATE/provisioned-version" 2>/dev/null)" != "$KEY" ]; then
   [ -n "$NODE" ] && [ "$("$NODE" -p 'process.versions.node.split(".")[0] >= 22')" = true ] \
     || die "Node >= 22 is required (set tracegate-remote-node-version and -node-sha256)"
   tgr_create_ci_user
+  if [ -n "$SETUP_SHA" ]; then CI_USER="$CI_USER" bash "$WORK/setup.sh" || die "the project's setup script failed"; fi
 
   md tracegate-remote-payload-b64 | base64 -d > "$WORK/payload.tgz"
   sha_ok "$PAYLOAD_SHA" "$WORK/payload.tgz" || die "the payload does not match tracegate-remote-payload-sha"
@@ -138,7 +151,7 @@ EOF
   install -d -m 700 "$TGR_STATE" && echo "$KEY" > "$TGR_STATE/provisioned-version" && echo "$POLICY" > "$TGR_STATE/policy"
 fi
 
-# Every boot: one key, one forced command, from the IAP range only.
+# Every boot: the listed keys, one forced command, from the IAP range only.
 tgr_write_sshd "$IAP_RANGE" "$CLIENT_KEY"
 rm -f "$SSH_DIR/sshd_config.d/01-tracegate-remote-port.conf"
 sshd -t

@@ -46,6 +46,8 @@ TGR_STATE="${state}"; CI_USER="\${CI_USER:-ci}"
 for f in tgr_install_base_packages tgr_install_node tgr_create_ci_user tgr_write_worker_json tgr_write_recover_unit tgr_write_sshd; do
   eval "$f() { echo \\"$f \\$*\\" >> \\"${trace}\\"; }"
 done
+${/^tgr_authorized_keys\(\) \{[\s\S]*?^\}/m.exec(readFileSync(REAL_LIB, 'utf8'))[0]}
+TGR_WRAPPER=/usr/local/libexec/tracegate-remote-worker
 tgr_install_payload() { echo "tgr_install_payload $(ls "$1" | tr '\\n' ' ')$2" >> "${trace}"; printf '%s' "$STUB_POLICY"; }
 if [ "\${TRACEGATE_REMOTE_PROVISION_LIB:-}" = 1 ]; then return 0; fi
 echo "stand-in sourced without library mode" >> "${trace}"; exit 9
@@ -128,12 +130,38 @@ test('later boots with the same metadata only re-assert sshd and the host key; a
   } finally { f.cleanup(); }
 });
 
+test('the project setup script: checked, run once as part of provisioning, run again when it changes; a failure stops before sshd', () => {
+  const f = fixture();
+  const setup = (text) => ({ 'tracegate-remote-setup-b64': Buffer.from(text).toString('base64'), 'tracegate-remote-setup-sha': sha(Buffer.from(text)) });
+  try {
+    f.setMd({ ...f.meta, ...setup(`echo "setup one $CI_USER" >> "${f.trace}"\n`) });
+    let { status, stderr, lines } = f.boot();
+    assert.equal(status, 0, stderr);
+    assert(first(lines, /^tgr_create_ci_user/) < first(lines, /^setup one ci$/) && first(lines, /^setup one ci$/) < first(lines, /^tgr_install_payload/), lines.join('\n'));
+    ({ lines } = f.boot());
+    assert.equal(first(lines, /^setup/), -1, 'not at every boot');
+    f.setMd({ ...f.meta, ...setup(`echo "setup two" >> "${f.trace}"\n`) });
+    ({ lines } = f.boot());
+    assert.notEqual(first(lines, /^setup two$/), -1, 'a changed script provisions again');
+    f.setMd({ ...f.meta, ...setup('exit 4\n') });
+    ({ status, stderr, lines } = f.boot());
+    assert.notEqual(status, 0); assert.match(stderr, /setup script failed/); assert.equal(first(lines, /^tgr_write_sshd/), -1);
+    f.setMd({ ...f.meta, ...setup('true\n'), 'tracegate-remote-setup-sha': 'd'.repeat(64) });
+    ({ status, stderr, lines } = f.boot());
+    assert.notEqual(status, 0); assert.match(stderr, /setup script does not match/); assert.equal(first(lines, /^tgr_install/), -1);
+    f.setMd({ ...f.meta, ...setup('true\n'), 'tracegate-remote-setup-sha': '' });
+    ({ status, stderr, lines } = f.boot());
+    assert.notEqual(status, 0); assert.match(stderr, /setup-b64 needs/); assert.equal(first(lines, /^tgr_install/), -1);
+  } finally { f.cleanup(); }
+});
+
 test('refusals: a library, payload or policy that does not match, and bad inputs, stop before sshd and leave no state', () => {
   const cases = [
     [{ 'tracegate-remote-provision-sha': 'd'.repeat(64) }, {}, /remote-provision\.sh does not match/],
     [{ 'tracegate-remote-payload-sha': 'd'.repeat(64) }, {}, /the payload does not match/],
     [{}, { STUB_POLICY: 'e'.repeat(64) }, /policy pin is eeeeeeeeeeee, expected/],
-    [{ 'tracegate-remote-client-key': 'ssh-rsa AAAA' }, {}, /client-key: one ssh-ed25519/],
+    [{ 'tracegate-remote-client-key': 'ssh-rsa AAAA' }, {}, /client-key: ssh-ed25519 public keys, one per line/],
+    [{ 'tracegate-remote-client-key': `${CLIENT_KEY} a\nssh-rsa AAAA b` }, {}, /client-key: ssh-ed25519 public keys, one per line/],
     [{ 'tracegate-remote-retire': 'evil;id.timer' }, {}, /not a unit name/],
     [{ 'tracegate-remote-runner-id': undefined }, {}, /^/],
     [{ 'tracegate-remote-idle-min': '1' }, {}, /idle-min/],

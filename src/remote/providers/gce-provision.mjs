@@ -22,14 +22,26 @@ export const STARTUP_SCRIPT = path.join(HERE, 'gce-startup.sh');
 export const PROVISION_LIB = path.join(HERE, '..', '..', 'remote-provision.sh');
 export const HOST_KEY_ATTRIBUTE = 'tracegate-remote/host-key';
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
-const PROVISION_KEYS = ['nodeVersion', 'nodeSha256', 'extraPackages', 'gateEnv', 'maxGateMin', 'idleMin', 'autoUpgrades', 'retire'];
+const PROVISION_KEYS = ['nodeVersion', 'nodeSha256', 'extraPackages', 'gateEnv', 'maxGateMin', 'idleMin', 'autoUpgrades', 'retire', 'setup'];
 
-/** The client's PUBLIC key line ("ssh-ed25519 AAAA…"), from a .pub file. */
-export function readClientKey(file) {
-  const text = fs.readFileSync(file, 'utf8').trim();
-  const m = /^(ssh-ed25519 [A-Za-z0-9+/]+=*)(?:\s|$)/.exec(text);
-  if (!m || text.includes('\n')) throw new Error(`${file}: one ssh-ed25519 public key expected`);
-  return m[1];
+/** Client PUBLIC keys, one per line ("ssh-ed25519 AAAA… [comment]"): one per machine
+ * that may gate here. Any other line refuses the whole text. `from` names it in errors. */
+export function parseClientKeys(text, from) {
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) throw new Error(`${from}: no client key`);
+  for (const l of lines) if (!/^ssh-ed25519 [A-Za-z0-9+/]+=*(?: [^"\x00-\x1f\x7f]*)?$/.test(l)) throw new Error(`${from}: ssh-ed25519 public keys expected, one per line`);
+  return lines;
+}
+const keyBody = (line) => line.split(' ')[1];
+const keyName = (line) => line.split(' ').slice(2).join(' ') || `${keyBody(line).slice(-12)} (no comment)`;
+
+/** The keys to write. `--client-key <file>` is exactly that file's keys (the way to
+ * remove a machine). Without it, this machine's own key is ADDED to the keys the
+ * instance already has, so provisioning from one machine never locks another out. */
+export function clientKeys({ explicit, own, existing }) {
+  if (explicit) return explicit;
+  const have = existing ?? [];
+  return [...have, ...own.filter((k) => !have.some((h) => keyBody(h) === keyBody(k)))];
 }
 
 /** Every metadata value provision-gce writes, from the remote config. Pure apart
@@ -39,6 +51,9 @@ export function gceMetadata({ cfg, options, clientKey }) {
   for (const k of Object.keys(p)) if (!PROVISION_KEYS.includes(k)) throw new Error(`gce provider: unknown provision option "${k}" (known: ${PROVISION_KEYS.join(', ')})`);
   const tgz = buildPayloadFromDir();
   const lib = fs.readFileSync(PROVISION_LIB);
+  // The project's own setup script: relative to the checkout that holds the config.
+  if (p.setup !== undefined && (typeof p.setup !== 'string' || !p.setup)) throw new Error('provision.setup: a path to a bash script');
+  const setup = p.setup ? fs.readFileSync(path.resolve(cfg.root, p.setup)) : null;
   const md = {
     'startup-script': fs.readFileSync(STARTUP_SCRIPT, 'utf8'),
     'enable-guest-attributes': 'TRUE',
@@ -57,6 +72,8 @@ export function gceMetadata({ cfg, options, clientKey }) {
     'tracegate-remote-extra-packages': (p.extraPackages ?? []).join(' '),
     'tracegate-remote-node-version': p.nodeVersion ?? '',
     'tracegate-remote-node-sha256': p.nodeSha256 ?? '',
+    'tracegate-remote-setup-b64': setup ? setup.toString('base64') : '',
+    'tracegate-remote-setup-sha': setup ? sha256(setup) : '',
     'tracegate-remote-retire': (p.retire ?? []).join(' '),
   };
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(cfg.runnerId)) throw new Error('runnerId: letters, digits, . _ - (max 64)');
@@ -112,14 +129,25 @@ export async function provisionGce(o, { log = (m) => console.log(m) } = {}) {
   if (cfg.provider !== 'gce') throw new Error('provision-gce: the remote config\'s "provider" is not "gce" (docs/remote-gate.md)');
   const flags = Object.fromEntries(['project', 'zone', 'instance'].filter((k) => typeof o[k] === 'string').map((k) => [k, o[k]]));
   const options = gceOptions({ ...cfg.providerOptions, ...flags });
-  const keyFile = typeof o['client-key'] === 'string' ? o['client-key'] : `${cfg.identityFile}.pub`;
-  const metadata = gceMetadata({ cfg, options, clientKey: readClientKey(keyFile) });
   const where = [`--project=${options.project}`, `--zone=${options.zone}`];
   const g = (args) => gcloudJson(options.gcloud, args, { timeoutMs: 10 * 60_000 });
 
   const instance = await g(['compute', 'instances', 'describe', options.instance, ...where]);
+  const keyFile = typeof o['client-key'] === 'string' ? o['client-key'] : null;
+  const now = (instance.metadata?.items ?? []).find((i) => i.key === 'tracegate-remote-client-key')?.value;
+  let existing = null;
+  try { if (now) existing = parseClientKeys(String(now), 'the instance\'s tracegate-remote-client-key'); } catch (error) {
+    if (!keyFile) throw new Error(`${error.message}. Give the whole list with --client-key <file>`);
+    log(`${error.message}: replaced by ${keyFile}`);
+  }
+  const fromFile = (f) => parseClientKeys(fs.readFileSync(f, 'utf8'), f);
+  const keys = clientKeys({ explicit: keyFile && fromFile(keyFile), own: keyFile ? [] : fromFile(`${cfg.identityFile}.pub`), existing });
+  const metadata = gceMetadata({ cfg, options, clientKey: keys.join('\n') });
   const plan = describePlan({ options, instance, metadata });
   for (const l of plan.lines) log(l);
+  log(`client keys (${keys.length}): ${keys.map(keyName).join(', ')}`);
+  const gone = (existing ?? []).filter((h) => !keys.some((k) => keyBody(k) === keyBody(h)));
+  if (gone.length) log(`REMOVES ${gone.length} client key(s): ${gone.map(keyName).join(', ')}. Those machines can no longer gate here.`);
   if (o.yes !== true) {
     log(`\nnothing changed: ${plan.changes} metadata key(s) to write${plan.restart === 'none' ? '' : `, then ${plan.restart}`}. Run again with --yes to apply.`);
     return 0;

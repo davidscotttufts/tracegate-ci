@@ -40,6 +40,21 @@ function fixture(t) {
   return f;
 }
 
+test('a partial clone with missing objects is refused at once with the remedy; one whose objects are all present is sent', t => {
+  const f = fixture(t);
+  f.git('config', 'uploadpack.allowFilter', 'true'); f.git('config', 'uploadpack.allowAnySHA1InWant', 'true');
+  writeFileSync(join(f.repo, 'candidate.txt'), 'a later version\n'); f.git('commit', '-qam', 'later');
+  const clone = join(f.root, 'partial'); const out = join(f.root, 'out'); mkdirSync(out, { mode: 0o700 });
+  f.git('clone', '-q', '--filter=blob:none', `file://${f.repo}`, clone);
+  const head = f.git('rev-parse', 'HEAD');
+  const prepare = () => prepareRemoteGateSource({ repo: clone, outputRoot: out, commit: head, base: head, trust: f.trust });
+  assert.throws(prepare, e => e.code === 'PARTIAL_CLONE' && /partial clone .* submit from a full clone/.test(e.message));
+  assert.deepEqual(readdirSync(out), [], 'nothing is left behind');
+  // Still configured as partial, but every object is here now.
+  for (const oid of f.git('-C', clone, 'rev-list', '--objects', '--all', '--missing=print').split('\n').filter(l => l.startsWith('?'))) f.git('-C', clone, 'cat-file', '-e', oid.slice(1));
+  assert(existsSync(prepare().bundlePath));
+});
+
 test('reconstructs exact clean candidate, annotated tags and peer-only ADR history', t => {
   const f = fixture(t); const result = f.run();
   assert.equal(readFileSync(join(result.repo, 'candidate.txt'), 'utf8'), 'exact candidate\n');

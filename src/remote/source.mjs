@@ -109,12 +109,20 @@ export function prepareRemoteGateSource({ repo, outputRoot, commit, base, baseRe
     // `worktrees/<name>/HEAD`, which is not a ref. A ref deleted mid-bundle retries.
     const bundlePath = join(work, 'source.bundle');
     let refsBytes; let refs;
+    // A partial clone (`--filter=blob:none`, and every linked worktree of one) leaves
+    // objects on its remote. Git would fetch them here, which this snapshot refuses
+    // (protocol.allow=never), so the bundle fails with "could not fetch <oid> from
+    // promisor remote". Say what to do instead, and do not retry: nothing will change.
+    const promisor = (() => { try { return git(['config', '--get-regexp', '^(remote\\..*\\.(promisor|partialclonefilter)|extensions\\.partialclone)$']).trim() !== ''; } catch { return false; } })();
     for (let attempt = 1; ; attempt++) {
       const names = git(['for-each-ref', '--format=%(refname)']).trim().split('\n').filter(Boolean);
       rmSync(bundlePath, { force: true });
       try {
         git(['-c', 'pack.threads=1', 'bundle', 'create', bundlePath, '--stdin'], `${[...names, 'HEAD'].join('\n')}\n`);
-      } catch (error) { if (attempt < 3) continue; throw error; }
+      } catch (error) {
+        if (promisor) throw Object.assign(new Error('this checkout is a partial clone with objects missing, so its history cannot be sent: submit from a full clone (`git clone` with no --filter)'), { code: 'PARTIAL_CLONE' });
+        if (attempt < 3) continue; throw error;
+      }
       const heads = git(['bundle', 'list-heads', bundlePath]).trim().split('\n');
       assert.equal(heads.filter(l => l.endsWith(' HEAD')).join('\n'), `${commit} HEAD`, 'snapshot HEAD differs from candidate');
       const lines = heads.filter(l => !l.endsWith(' HEAD'))

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import test from 'node:test';
 import { remoteGateControlResponse } from '../src/remote/control.mjs';
+import { remoteGateControl } from '../src/remote/controller.mjs';
 import { remoteGateFrame, receiveRemoteGateFrame } from '../src/remote/frame.mjs';
 import { admitRemoteGateJob, readRemoteGateJob, transitionRemoteGateJob } from '../src/remote/job.mjs';
 import { sha256 } from '../src/remote/result.mjs';
@@ -189,4 +190,25 @@ test('start without an installed launcher is refused for an accepted job', async
   const f = fixture(t); admitRemoteGateJob(f.input);
   await assert.rejects(f.response(f.framed({ version: 1, operation: 'start' }), 'status'), /no launcher configured/);
   assert.equal(readRemoteGateJob(f.input).state, 'accepted'); f.untouchedSpool();
+});
+
+test('controller: a worker that exits mid-upload is reported, not waited on forever', async t => {
+  const spool = mkdtempSync(join(tmpdir(), 'remote-gate-controller-'));
+  t.after(() => rmSync(spool, { recursive: true, force: true }));
+  // A pipe that takes one small write and then closes, as ssh's stdin does when the
+  // worker exits early; 'drain' never fires.
+  let taken = 0; let close;
+  const stdin = new Writable({ highWaterMark: 16, write(chunk, _e, cb) { taken += chunk.length; if (taken > 16) { close(); return; } cb(); } });
+  const stdout = new PassThrough();
+  const exit = new Promise(resolve => { close = () => { stdin.destroy(); stdout.end(); resolve(65); }; });
+  const connect = () => ({ stdin, stdout, exit, authenticatedHostKey: exit.then(() => 'k'), stderr: () => 'refused: frame magic differs' });
+  let timer;
+  const result = await Promise.race([
+    remoteGateControl({ connect, operation: 'status', spoolRoot: spool, requestBytes: Buffer.alloc(256 * 1024, 1) }),
+    new Promise(resolve => { timer = setTimeout(() => resolve('HUNG'), 5_000); }),
+  ]);
+  clearTimeout(timer);
+  assert.notEqual(result, 'HUNG', 'the controller waited on a pipe that had closed');
+  assert.equal(result.code, 65);
+  assert.match(result.reason, /exit 65.*frame magic differs/);
 });

@@ -46,14 +46,27 @@ export function sshConnector({ trust, privateDir }) {
 async function exchange(connect, chunks, kind, spoolRoot, { idleTimeoutMs = 15_000 } = {}) {
   const conn = connect();
   conn.stdin.on('error', () => {}); // a worker that exits early closes the pipe
+  // A worker or ssh that exits mid-upload closes the pipe, and 'drain' then never
+  // fires: wait for drain OR close OR error, so an early exit's code and stderr are
+  // reported (the time limit only starts once a job is accepted, so it cannot end this wait).
+  const writable = () => !conn.stdin.destroyed && !conn.stdin.writableEnded;
   const pump = (async () => {
-    for (const chunk of chunks) if (!conn.stdin.write(chunk)) await new Promise(r => conn.stdin.once('drain', r));
-    conn.stdin.end();
+    for (const chunk of chunks) {
+      if (!writable()) return;
+      if (!conn.stdin.write(chunk)) {
+        await new Promise(r => {
+          const done = () => { for (const e of ['drain', 'close', 'error']) conn.stdin.off(e, done); r(); };
+          for (const e of ['drain', 'close', 'error']) conn.stdin.once(e, done);
+        });
+      }
+    }
+    if (writable()) conn.stdin.end();
   })().catch(() => {});
   let frame = null; let receiveError = null;
   const receive = receiveRemoteGateFrame(conn.stdout, { kind, root: spoolRoot, idleTimeoutMs, totalTimeoutMs: 600_000 })
     .then(f => { frame = f; }, e => { receiveError = e; });
-  const [code] = await Promise.all([conn.exit, pump, receive]);
+  // The exit settles the pump too: nothing more can be written once the worker is gone.
+  const [code] = await Promise.all([conn.exit, Promise.race([pump, conn.exit]), receive]);
   const hostKey = await conn.authenticatedHostKey;
   if (code !== WORKER_EXIT.ok || receiveError) {
     if (frame) rmSync(frame.work, { recursive: true, force: true });
@@ -95,7 +108,7 @@ export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, 
   const spoolRoot = privateRoot(workRoot);
   let prepared;
   try { prepared = prepareRemoteGateSource({ repo, outputRoot: spoolRoot, commit, base, baseRef, trust }); }
-  catch (error) { return fallback('candidate not snapshot-able', { detail: String(error.message) }); }
+  catch (error) { return fallback(error.code === 'PARTIAL_CLONE' ? `candidate not snapshot-able: ${error.message}` : 'candidate not snapshot-able', { detail: String(error.message) }); }
   const { requestBytes } = prepared;
   const id = JSON.parse(requestBytes.toString('utf8')).id;
   try { onRequest(requestBytes); } catch { /* bookkeeping only */ }

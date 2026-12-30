@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.16.0 (2026-12-30)
+
+- **`tracegate remote run` ends when the worker or ssh exits during the source upload.** The
+  controller waits for the pipe to drain or to close, then reports the exit code and the
+  reason, which is a fallback.
+- **Several controllers can share one remote worker**, each with its own key. `CLIENT_KEY` and
+  `tracegate-remote-client-key` take one ed25519 public key per line, and `provision-gce` adds this
+  machine's key to the ones already there (`--client-key <file>` sets the exact list). Each key
+  gets the forced command and the source range. A line that is not one ed25519 public key refuses
+  the whole value.
+- **`provision.setup` for GCE workers:** the project's own root setup script, checked by sha256,
+  run once per configuration.
+- **`tracegate remote run` from a partial clone with objects missing names the cause and the
+  remedy** (submit from a full clone), and does not retry. It stays a fallback.
 - **Deploy targets: which devices may deploy which project.** A pool record in the role store
   lists the devices (laptops, Linux boxes, cloud runners) with their capabilities (`gate`,
   `deploy`), and for each project the ordered list of devices allowed to deploy it, or `any`

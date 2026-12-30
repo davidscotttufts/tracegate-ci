@@ -39,7 +39,7 @@ const argv = process.argv.slice(2);
 fs.appendFileSync(callsFile, JSON.stringify(argv) + '\\n');
 const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
 const save = () => fs.writeFileSync(stateFile, JSON.stringify(st));
-const out = (v) => { process.stdout.write(JSON.stringify(v)); process.exit(0); };
+const out = (v) => { fs.writeFileSync(1, JSON.stringify(v)); process.exit(0); }; // sync: metadata is over a pipe's 64 KiB
 const [g, r, verb] = argv;
 if (g !== 'compute') { process.stderr.write('ERROR: unexpected'); process.exit(2); }
 if (r === 'start-iap-tunnel') {
@@ -80,6 +80,7 @@ function fakeGcloud(state) {
     calls: () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
     verbs: () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).map((a) => a[1] === 'instances' ? a[2] : a[1]) : []),
     state: () => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')),
+    set: (s) => writeFileSync(join(dir, 'state.json'), JSON.stringify(s)),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -208,6 +209,8 @@ test('start is bounded: an instance that never comes up, a stockout, or a flag s
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// The bound covers a describe and the tunnel, both Node processes here. At 2.5 s a busy
+// machine reached it before the tunnel process had started, and no tunnel was recorded.
 test('through the relay, a host that never speaks SSH is a bounded fallback, and the tunnels are closed', async () => {
   const dir = privateTmp('tg-gce-run-');
   const sockets = new Set();
@@ -216,10 +219,10 @@ test('through the relay, a host that never speaks SSH is a bounded fallback, and
   const g = fakeGcloud({ status: 'RUNNING', tunnelPort: silent.address().port });
   try {
     const t0 = performance.now();
-    const out = await runRemoteGateOnHost({ config: baseConfig(dir), provider: createProvider({ ...OPTS, gcloud: g.bin, startBoundMs: 2500 }), workRoot: dir });
+    const out = await runRemoteGateOnHost({ config: baseConfig(dir), provider: createProvider({ ...OPTS, gcloud: g.bin, startBoundMs: 8000 }), workRoot: dir });
     assert.equal(out.verdict, 'fallback');
     assert.match(out.reason, /did not answer SSH in time \(127\.0\.0\.1:\d+\)/);
-    assert(performance.now() - t0 < 6000);
+    assert(performance.now() - t0 < 11_500, 'the bound holds');
     assert(g.verbs().includes('start-iap-tunnel'), 'ssh reached the relay, and the relay opened a tunnel');
     for (let i = 0; i < 60 && sockets.size; i++) await delay(50);
     assert.equal(sockets.size, 0, 'the tunnel processes were ended with the relay');
@@ -295,7 +298,7 @@ test('provision-gce: prints the change and writes nothing without --yes; --yes w
     assert.deepEqual(lib, readFileSync(join(ROOT, 'src/remote-provision.sh')));
     assert.equal(md['tracegate-remote-provision-sha'], createHash('sha256').update(lib).digest('hex'));
     assert.deepEqual(JSON.parse(md['tracegate-remote-gate-spec']), normalizeGateSpec({ install: ['npm ci'], command: 'npm test' }));
-    assert.equal(md['tracegate-remote-client-key'], edKey(9));
+    assert.equal(md['tracegate-remote-client-key'], `${edKey(9)} tracegate-remote`);
     assert.equal(md['tracegate-remote-runner-id'], 'gce-gate');
     assert.deepEqual([md['tracegate-remote-node-version'], md['tracegate-remote-idle-min'], md['tracegate-remote-retire']], ['22.13.1', '20', 'old-idle.timer']);
     assert.match(r.stdout, new RegExp(`"publicHostKey": "${edKey(5).replace(/[+/]/g, (c) => `\\${c}`)}"`));
@@ -317,5 +320,35 @@ test('provision-gce never starts a flagged VM and never clears the flag; a non-g
     const s = cli(f, ['provision-gce', '--yes'], { ...remote, provider: undefined, host: 'ci@gate.example.test' });
     assert.notEqual(s.status, 0);
     assert.match(s.stderr, /"provider" is not "gce"/);
+  } finally { g.cleanup(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('provision-gce: this machine\'s key joins the keys already there; --client-key is exactly that file, and names what it removes', () => {
+  const f = cliRepo(); const other = `${edKey(3)} other-mac`;
+  const g = fakeGcloud({ status: 'TERMINATED', items: [{ key: 'tracegate-remote-client-key', value: other }] });
+  try {
+    const remote = { runnerId: 'gce-gate', identityFile: join(f.dir, 'id'), provider: 'gce', gate: 'npm test', providerOptions: { ...OPTS, gcloud: g.bin } };
+    const keys = () => g.state().items.find((i) => i.key === 'tracegate-remote-client-key').value;
+    let r = cli(f, ['provision-gce', '--wait-min', '0', '--yes'], remote);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(keys(), `${other}\n${edKey(9)} tracegate-remote`);
+    assert.match(r.stdout, /client keys \(2\): other-mac, tracegate-remote/);
+    assert.doesNotMatch(r.stdout, /REMOVES/);
+    r = cli(f, ['provision-gce', '--wait-min', '0', '--yes'], remote);
+    assert.equal(keys(), `${other}\n${edKey(9)} tracegate-remote`, 'a second run adds nothing');
+    r = cli(f, ['provision-gce', '--wait-min', '0', '--yes', '--client-key', join(f.dir, 'id.pub')], remote);
+    assert.equal(keys(), `${edKey(9)} tracegate-remote`);
+    assert.match(r.stdout, /REMOVES 1 client key\(s\): other-mac/);
+    writeFileSync(join(f.dir, 'bad.pub'), `${edKey(9)} a\nssh-rsa AAAA b\n`);
+    r = cli(f, ['provision-gce', '--yes', '--client-key', join(f.dir, 'bad.pub')], remote);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /one per line/);
+    assert.equal(keys(), `${edKey(9)} tracegate-remote`, 'a refused file writes nothing');
+    const s = g.state(); s.items.find((i) => i.key === 'tracegate-remote-client-key').value = 'not a key'; g.set(s);
+    {
+      r = cli(f, ['provision-gce', '--wait-min', '0', '--yes'], remote);
+      assert.notEqual(r.status, 0); assert.match(r.stderr, /--client-key <file>/); assert.equal(keys(), 'not a key');
+      r = cli(f, ['provision-gce', '--wait-min', '0', '--yes', '--client-key', join(f.dir, 'id.pub')], remote);
+      assert.equal(r.status, 0, r.stderr); assert.equal(keys(), `${edKey(9)} tracegate-remote`, 'the exact list repairs a value that does not parse');
+    }
   } finally { g.cleanup(); rmSync(f.dir, { recursive: true, force: true }); }
 });
