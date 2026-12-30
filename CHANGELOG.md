@@ -12,6 +12,8 @@
   the whole value.
 - **`provision.setup` for GCE workers:** the project's own root setup script, checked by sha256,
   run once per configuration.
+- **`tracegate remote run` from a partial clone with objects missing names the cause and the
+  remedy** (submit from a full clone), and does not retry. It stays a fallback.
 
 ## 0.15.0 (2026-12-30)
 

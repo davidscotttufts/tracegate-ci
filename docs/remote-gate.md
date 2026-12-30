@@ -784,7 +784,8 @@ provision from instance metadata instead of a config file.
 
 ## How a job runs
 
-1. **Snapshot** (your machine): HEAD and the base ref must be unchanged around a git
+1. **Snapshot** (your machine): submit from a full clone; a shallow clone, or a partial one
+   (`--filter=blob:none`) with objects missing, is refused as a fallback. HEAD and the base ref must be unchanged around a git
    bundle of every ref, and the checkout must be clean, including untracked files.
 2. **Admit** (worker): the frame is received in full (bounded sizes, digests, an end
    marker, then EOF) before anything happens. The source is rebuilt and verified, and

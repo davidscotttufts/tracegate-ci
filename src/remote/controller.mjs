@@ -108,7 +108,7 @@ export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, 
   const spoolRoot = privateRoot(workRoot);
   let prepared;
   try { prepared = prepareRemoteGateSource({ repo, outputRoot: spoolRoot, commit, base, baseRef, trust }); }
-  catch (error) { return fallback('candidate not snapshot-able', { detail: String(error.message) }); }
+  catch (error) { return fallback(error.code === 'PARTIAL_CLONE' ? `candidate not snapshot-able: ${error.message}` : 'candidate not snapshot-able', { detail: String(error.message) }); }
   const { requestBytes } = prepared;
   const id = JSON.parse(requestBytes.toString('utf8')).id;
   try { onRequest(requestBytes); } catch { /* bookkeeping only */ }
