@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.0 (2026-12-30)
+
 - **A runner for plain Node tests.** `"runner": "node"` runs a lane's test scripts as `node <file>`,
   one process per file, passing on exit 0, with `tests` / `testsExclude` globs. It records each
   file's footprint itself (no setup file), including a test that ends with `process.exit()`, so
