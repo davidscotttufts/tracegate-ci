@@ -136,7 +136,7 @@ Always global: in each lane `package.json`, lockfiles, `vitest.config.*`,
 | `bus` | — | The [release bus](#release-bus) store. |
 | `daemon` | — | [Daemon](#daemon) settings. |
 | `pr` | — | The [per-PR bar](../README.md#per-pr-bar-tracegate-pr): `base`, `alwaysRun`, `commands`, `mustRun`. |
-| `roles` | — | The [role](../README.md#roles) store and per-role settings. |
+| `roles` | — | The [role](../README.md#roles) store and per-role settings. The [pool and deploy targets](#deploy-targets) live in the same store. |
 | `prune` | `{ "auto": true, "maxMB": 1024, "graceMinutes": 60, "everyHours": 6 }` | [Pruning](#pruning-the-cache) the ledger's cache. `keepHours` defaults to `maxAgeHours`. |
 | `broker`, `red`, `conductor`, `silence`, `deps` | — | See each section. |
 
@@ -1055,6 +1055,50 @@ described in the README: [Per-PR bar](../README.md#per-pr-bar-tracegate-pr) and
 [Roles](../README.md#roles), with the design in [design/roles.md](design/roles.md).
 `tracegate version` (or `--version`) prints the installed version, and `tracegate --help`
 lists every command and flag.
+
+## Deploy targets
+
+A pool of machines (laptops, Linux boxes, cloud runners) shares one [role
+store](../README.md#roles). The pool record in that store says what each **device** may
+do, and which devices may **deploy** each project. Every machine reads the same answer,
+every change is a compare-and-swap, and the last 200 changes are kept with the device,
+user, time and reason.
+
+```sh
+tracegate pool join --capabilities gate,deploy           # on each machine, under its own name
+tracegate pool device set ci-runner-1 --capabilities deploy --kind cloud   # a device that runs no CLI here yet
+tracegate pool show
+
+tracegate deploy-target set webapp mac-b mac-a --reason "mac-b is the release machine"
+tracegate deploy-target set '*' any                       # the default: any deploy-capable device
+tracegate deploy-target show [webapp] [--json]            # targets, who holds each deployer role now
+tracegate deploy-target clear webapp
+```
+
+- **A device** is a name tracegate resolves on that machine (`TRACEGATE_HOST`, `hostEnv`,
+  a Mac's LocalHostName, else the host name). Its capabilities are `gate` and `deploy`.
+  Nothing is cloud-specific: a cloud deploy runner is a device with `deploy`.
+- **A project's target** is an ordered list of devices, or `any` (every device with
+  `deploy`). `*` is the default for projects with no entry. The first device listed is the
+  primary; it is a preference shown to people and tools. Any listed device may deploy, and
+  the role lease keeps two of them from deploying at once.
+- **Enforced at the role.** A device the target does not allow cannot `claim` or `take`
+  `deployer:<project>` (exit 7, before any preflight), cannot `renew` it, and cannot be
+  offered it in a handover. The global `deployer` role follows `*`.
+- **Changing the target mid-deploy is safe.** Nothing is killed. The old holder can no
+  longer renew, its next `role check --epoch N` fails (exit 4), so it stops before its
+  traffic shift; a device in the new list may claim the role from it at once.
+- **No target** keeps the old behaviour: any device may hold the role, except one the pool
+  records without `deploy`.
+- **Who may change it:** any machine that can write the role store. That access is the
+  pool's membership; each change records which device and user made it.
+- **Changing it is never an approval** to deploy, as holding a role is not.
+- **Agents:** the MCP server's `deploy_targets` reads all of it; `deploy_target_set` (with
+  `--allow-write`) changes a target.
+
+A deploy script uses it in three steps: `tracegate role claim deployer:<project>` (exit 3
+or 7 means another device deploys it: skip), export the epoch, and run `tracegate role
+check deployer:<project> --epoch N` right before the irreversible step.
 
 ## Fleet
 
