@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Deploy devices: `tracegate deploy`.** `deploy run <project>` deploys ON the machine it runs
+  on (the tower of a release line): it fetches the project's base from its real remote, checks the
+  tip out clean and detached, runs the install steps and the command from that machine's own
+  `deploy.json`, and checks the tip again before the command. Arguments are an exact allowlist;
+  `--no-canary`, `--allow-unverified-live` and `--skip-certify` are always refused. It claims
+  `deployer:<project>` (exit 3 or 7: skipped), runs the command with `TRACEGATE_ROLE_EPOCH` for its
+  own `role check`, and posts start and end to the bus.
+- **Deploy policy per project:** `off` (the default), `ask` or `auto`, in the role store beside
+  the deploy targets. `deploy policy set` and `deploy approve <project> <sha>` sign with
+  `ssh-keygen -Y sign`; the device verifies against its own allowed signers, security-key (`sk-`)
+  signers only by default. An approval names one commit, expires, and is used once: if main moves
+  after it, the run stops. Without a security key, approval is a convention, not a control.
+- **`deploy listen`** serves `deploy request <project> --to <device>` notes from the bus (a request
+  names a project and nothing else, and is never an approval); `--print-unit` writes its systemd
+  unit. **`deploy doctor`** checks the remote, the command, Node, the bus, the role store, the
+  signers and the cloud identity.
+- **A deploy device never gates:** `deploy run` and `deploy listen` refuse on a device the pool
+  registers with `gate` (docs/design/deploy-device.md). `src/remote/` is unchanged (same policy pin).
+- The Claude Code hook blocks agents from `deploy policy set` and `deploy approve`.
+- The bus names this machine by its host name outside a repository too (it said `host`).
+
 ## 0.17.0 (2026-12-31)
 
 - **`tracegate remote` sends only what the worker is missing.** It first asks whether the worker is

@@ -115,6 +115,18 @@ const USAGE = `usage: tracegate <command> [options]
                                        | "file:///dir"}. Exit 3 held, 4 fenced, 5 preflight, 6 store,
                                        7 not a deploy target. Holding a role is never an approval
                                        (docs/design/roles.md)
+  deploy  run <project> [--sha s] [--wait-min n] [--json] [-- <allowed args>]
+          | listen [--once] [--catch-up] [--print-unit] | doctor [<project>] [--json]
+          | request <project> --to <device> | approvals [--json]
+          | policy show [<project>] | policy set <project> auto|ask|off [--key f] [--reason r]
+          | approve <project> <sha> [--ttl 2h] [--key f]
+                                       deploy ON this machine (a deploy device, never a gate
+                                       worker): the fetched tip of the project's base, its
+                                       configured command and allowed args only, holding
+                                       deployer:<project>. Policy off (default) | ask | auto;
+                                       policy and approvals are signed by a person's security
+                                       key and verified on the device. A bus request is never
+                                       an approval (docs/design/deploy-device.md)
   deploy-target show [<project>] [--json] | set <project> <device…>|any [--reason r]
           | clear <project>            which devices may deploy each project, in the role store
                                        ("*" is the default). Only a listed device can claim
@@ -257,6 +269,7 @@ try {
   else if (cmd === 'conductor') (await import('./conductor.mjs')).conductor(process.argv[3], o);
   else if (cmd === 'run') process.exitCode = runLane(o, rest);
   else if (cmd === 'pr') process.exitCode = (await import('./pr.mjs')).prCli(o, process.argv.slice(3));
+  else if (cmd === 'deploy') process.exitCode = await (await import('./deploy/cli.mjs')).deployCli(process.argv.slice(3), o, rest);
   else if (cmd === 'deploy-target') process.exitCode = (await import('./role/pool-cli.mjs')).deployTargetCli(process.argv[3], process.argv.slice(3), o);
   else if (cmd === 'pool') process.exitCode = (await import('./role/pool-cmd.mjs')).poolCli(process.argv[3], process.argv.slice(3), o);
   else if (cmd === 'role') { const n = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = await (await import('./role/index.mjs')).roleCli(process.argv[3], n, o); }

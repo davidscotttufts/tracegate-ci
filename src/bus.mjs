@@ -27,7 +27,7 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ctx } from './config.mjs';
+import { ctx, resolveHost } from './config.mjs';
 
 export const KINDS = ['gate', 'train', 'deploy', 'release', 'note'];
 // About twice each kind's typical length, so a slow run is not read as stale.
@@ -49,7 +49,8 @@ export function busUrl() {
 }
 
 const timeoutMs = () => Number(process.env.TRACEGATE_BUS_TIMEOUT_MS) || 10_000;
-const hostName = () => { try { return ctx().host; } catch { return 'host'; } };
+// Outside a repository (a deploy device's listener), the host is still this machine's name.
+const hostName = () => { try { return ctx().host; } catch { return resolveHost(process.env).host; } };
 const session = () => process.env.TRACEGATE_SESSION || process.env.CLAUDE_CODE_SESSION_ID || '';
 const stamp = (t = new Date()) => t.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 const eventName = () => `${stamp()}-${hostName()}-${crypto.randomBytes(3).toString('hex')}.json`;

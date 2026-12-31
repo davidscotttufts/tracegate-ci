@@ -6,7 +6,7 @@
 // the command to use instead, so it queues with everything else.
 //
 // It also blocks the commands that record a PERSON's decision: `tracegate silence
-// allow` and `tracegate triage`.
+// allow`, `tracegate triage`, `tracegate deploy policy set` and `tracegate deploy approve`.
 //
 // It blocks nothing else: commands that already go through `tracegate`, a run
 // inside a lease (TRACEGATE_LEASE is set), repositories without Tracegate, and
@@ -20,15 +20,17 @@ import path from 'node:path';
 // or exec), or a package manager's `test` script.
 const TEST_CMD = /(^|[;&|(]\s*|\benv\s+(?:\w+=\S*\s+)*|^\s*(?:\w+=\S*\s+)+)(?:(?:npx|bunx|pnpm\s+(?:exec|dlx)|yarn(?:\s+exec)?|bun\s+x)\s+(?:--\S+\s+)*)?vitest\b|(^|[;&|(]\s*)(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b/;
 
-// Decisions only a person may make: allowing a silenced test (src/silence.mjs) and
-// triaging a miss. An agent may record an opinion (`red annotate`), never these.
-const PERSON_ONLY = /\btracegate\s+(?:silence\s+allow|triage)\b/;
+// Decisions only a person may make: allowing a silenced test (src/silence.mjs),
+// triaging a miss, and a project's deploy policy or a deploy approval (src/deploy/).
+// An agent may record an opinion (`red annotate`), never these. For deploys the real
+// control is the security-key signature the deploy device verifies; this only says so early.
+const PERSON_ONLY = /\btracegate\s+(?:silence\s+allow|triage|deploy\s+(?:policy\s+set|approve))\b/;
 
 /** The reason to block a command, or null to let it run. */
 export function verdict(command, { cwd, env = process.env, hasTracegate } = {}) {
   if (env.TRACEGATE_HOOK === 'off') return null;
   if (typeof command === 'string' && PERSON_ONLY.test(command)) {
-    return `\`${command.trim()}\` records a person's decision (allowing a test to stop running, or triaging a miss), so an agent must not run it.
+    return `\`${command.trim()}\` records a person's decision (allowing a test to stop running, triaging a miss, a deploy policy or a deploy approval), so an agent must not run it.
 Tell the user what you found and ask them to run it themselves if they agree. If you think a red is a flake, record that as an opinion instead:
   npx tracegate red annotate <packet id> --verdict flake-suspect --escalate false --confidence … --reasons "…"`;
   }
