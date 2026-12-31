@@ -56,6 +56,18 @@ jobs:
     steps:
       - run: test "${{ needs.test.result }}" = success
 
+  # Windows: only what is supported there so far, starting gcloud (a .cmd file) and the shared bus.
+  windows-gcloud:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: node test/gcloud.mjs
+
   # Sabotage and the end-to-end run once per platform, beside the shards.
   e2e:
     strategy:

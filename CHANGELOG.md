@@ -35,6 +35,12 @@
 - The Claude Code hook blocks agents from `deploy policy set` and `deploy approve`.
 - The bus names this machine by its host name outside a repository too (it said `host`).
 
+## 0.17.1 (2026-12-31)
+
+- **The shared bus, roles and `tracegate sync` can start gcloud on Windows**, where it is
+  `gcloud.cmd`. They said "gcloud not found". `tracegate remote` and the broker still need
+  macOS, Linux or WSL2.
+
 ## 0.17.0 (2026-12-31)
 
 - **`tracegate remote` sends only what the worker is missing.** It first asks whether the worker is

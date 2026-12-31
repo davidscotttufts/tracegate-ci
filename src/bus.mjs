@@ -23,11 +23,11 @@
 //                                   (TRACEGATE_GCLOUD names another binary)
 //   "bus": "/shared/dir"            a directory: a shared disk, and every test
 //   TRACEGATE_BUS=<url>|off         overrides the config
-import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ctx, resolveHost } from './config.mjs';
+import { gcloudSync } from './gcloud.mjs';
 
 export const KINDS = ['gate', 'train', 'deploy', 'release', 'note'];
 // About twice each kind's typical length, so a slow run is not read as stale.
@@ -105,7 +105,7 @@ function gcsStore(url, deadline) {
   const g = (args, input) => {
     const left = deadline - Date.now();
     if (left <= 0) throw new Error('timed out');
-    const r = spawnSync(bin, args, { input, encoding: 'utf8', timeout: left, stdio: ['pipe', 'pipe', 'pipe'] });
+    const r = gcloudSync(args, { input, encoding: 'utf8', timeout: left, stdio: ['pipe', 'pipe', 'pipe'] });
     if (r.error) throw new Error(r.error.code === 'ENOENT' ? `${bin} not found` : r.error.code === 'ETIMEDOUT' ? 'timed out' : r.error.message);
     return r;
   };

@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 // The order is the old chain's: fast unit files first, the slow end-to-end ones last.
 const FILES = ['selftest', 'broker', 'adaptive', 'red', 'recheck', 'fullrun', 'host', 'deps', 'conductor', 'jobserver',
-  'onboarding', 'evidence', 'train', 'bus', 'daemon', 'silence', 'attest', 'jest', 'role', 'pr', 'docs', 'prune', 'exports',
+  'onboarding', 'evidence', 'train', 'bus', 'gcloud', 'daemon', 'silence', 'attest', 'jest', 'role', 'pr', 'docs', 'prune', 'exports',
   'broker-service', 'startup', 'landall', 'fleet', 'node-runner',
   'remote-frame', 'remote-job', 'remote-source', 'remote-ssh', 'remote-result', 'remote-accept', 'remote-control',
   'remote-cancel', 'remote-status', 'remote-publish', 'remote-supervisor', 'remote-static', 'remote-e2e', 'remote-train',

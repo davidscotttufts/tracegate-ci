@@ -914,12 +914,16 @@ const WITNESSES = [
   ['ingest-records-platform', 'src/predictor.mjs',
     'platform: raw.platform ?? process.platform, arch: raw.arch ?? process.arch,', '',
     'platform: ingest records platform and arch'],
+  // gcloud on Windows is a .cmd file (test/gcloud.mjs).
+  ['gcloud-cmd-through-cmd-exe', 'src/gcloud.mjs',
+    "if (!/\\.(cmd|bat)$/i.test(file)) return", 'if (true) return',
+    'Windows: gcloud.cmd is found on PATH and run by cmd.exe, quoted', 'gcloud.mjs'],
   // One sync at a time, bounded (test/bus.mjs).
   ['sync-lock', 'src/sync.mjs',
     'return withSyncLock(L, host, () => syncLocked(remote, L, host));', 'return syncLocked(remote, L, host);',
     'sync: a live sync of the same ledger is not joined', 'bus.mjs'],
   ['sync-timeout', 'src/sync.mjs',
-    "const p = spawnSync(bin, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs() });", "const p = spawnSync(bin, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });",
+    "const p = gcloudSync(a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs() });", "const p = gcloudSync(a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });",
     'sync: a hung gcloud is cut off by TRACEGATE_SYNC_TIMEOUT_S', 'bus.mjs'],
   // Linux and WSL2 install (test/daemon.mjs).
   ['no-systemd-refuses', 'src/daemon.mjs',
