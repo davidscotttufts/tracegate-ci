@@ -25,6 +25,9 @@ export const REMOTE_GATE_RESULT_FILES = Object.freeze({
 });
 const KINDS = Object.freeze({
   source: Object.freeze({ 'request.json': MiB, 'refs.manifest': 8 * MiB, 'source.bundle': 1024 * MiB }),
+  // Asked before anything is built or sent: is the worker free, and what does it have?
+  offer: Object.freeze({ 'offer.json': 4096 }),
+  answer: Object.freeze({ 'answer.json': 256 * 1024 }),
   result: REMOTE_GATE_RESULT_FILES,
   control: Object.freeze({ 'request.json': MiB, 'operation.json': 4096 }),
   status: Object.freeze({ 'status.json': 4096 }),

@@ -5,7 +5,7 @@
  * Installed configuration (never submitted), worker.json:
  *   { root, spoolRoot, runnerRoot, logRoot, trust: {runnerId, policySha256},
  *     node, installDir, env, launcher: 'systemd-run' | 'detach', timing?,
- *     gate: { install: [step…], command: step, evidenceFile? } }
+ *     cacheRoot?, gate: { install: [step…], command: step, evidenceFile?, jobs? } }
  * `env` is the gate's whole environment; HOME is set to the job's private home.
  * `configPath` is that file's path: the gate command (gate.mjs) reads `gate` from it.
  */
@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { readRemoteGateJob, requestRemoteGateCancellation } from './job.mjs';
 import { processTableFor } from './process.mjs';
 import { retiredRemoteGateJob } from './worker.mjs';
+import { jobSpec } from './result.mjs';
 import { privateRoot } from './source.mjs';
 import { recoverRemoteGateJob, runRemoteGateJob } from './supervisor.mjs';
 
@@ -41,6 +42,15 @@ function keepLog(config, id, path) {
   for (const [n] of old) rmSync(join(logs, n), { force: true });
 }
 
+/** A small job has its own, shorter limit; it can never extend the worker's. */
+function timingFor(config, requestBytes) {
+  const timing = config.timing ?? {};
+  const { job } = JSON.parse(requestBytes.toString('utf8'));
+  if (!job) return timing;
+  const maxMs = Math.round(jobSpec(config.gate, job).maxMin * 60_000);
+  return { ...timing, maxMs: Math.min(maxMs, timing.maxMs ?? maxMs) };
+}
+
 /** Run ONE admitted job to a terminal state. Never relaunches: a job that is not
  * `accepted` is left to recovery by runRemoteGateJob itself. */
 export async function runInstalledJob({ config, configPath, id, table = processTableFor() }) {
@@ -56,7 +66,7 @@ export async function runInstalledJob({ config, configPath, id, table = processT
       command: config.node,
       args: [join(config.installDir, 'gate.mjs'), configPath, join(input.root, id, 'request.json'), repo, artifactsDirectory],
       env: { ...config.env, HOME: join(work, 'home') },
-      timing: config.timing ?? {},
+      timing: timingFor(config, input.requestBytes),
     });
   } finally {
     keepLog(config, id, join(artifactsDirectory, 'gate.log.gz'));
