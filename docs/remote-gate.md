@@ -35,6 +35,7 @@ chance.
 - [Azure](#azure)
 - [Configuration](#configuration)
 - [Commands](#commands)
+- [Small jobs](#small-jobs)
 - [Merge train](#merge-train)
 - [Providers](#providers)
 - [How a job runs](#how-a-job-runs)
@@ -700,6 +701,7 @@ variables. Unknown keys are an error.
 | `install` | | `[]` | Install steps: a string run with `sh -c` at the checkout root, or `{ "run", "cwd" }`. |
 | `gate` | | (required) | The ONE gate command (same forms). |
 | `evidenceFile` | | none | A file the gate writes (relative to the checkout), returned as `evidence.json`. A missing file fails the gate. |
+| `jobs` | | none | Small jobs beside the gate, by name. See [Small jobs](#small-jobs). |
 | `evidenceValidator` | | none | A module in THIS checkout exporting `validateEvidence({ evidence, request, result })`. It throws to refuse. It is never loaded from a candidate. |
 | `requireNode` | | none | A regular expression the worker's Node version must match. |
 | `baseRef` | | `refs/remotes/origin/main` | The ref the candidate's base must be. The train passes its target branch. |
@@ -724,6 +726,38 @@ never raise it.
 | `tracegate remote install-worker --config f [--force]` | Provision this Linux host (root). |
 | `tracegate remote provision-gce [--project p] [--zone z] [--instance i] [--client-key f.pub] [--wait-min n] [--yes]` | Write a GCE worker's configuration into an existing instance's metadata and restart it. It prints the change and does nothing without `--yes`. See [Google Compute Engine](#google-compute-engine). |
 | `tracegate remote worker` / `runner <id>` / `recover` | The worker host's installed entry points. You do not run these yourself. |
+
+## Small jobs
+
+A full gate is the wrong size for "does this one test file pass on Linux". A small job runs
+one of your configured commands on the files you list:
+
+```json
+"jobs": {
+  "tests": {
+    "install": ["npm ci"],
+    "command": "npx vitest run \"$@\"",
+    "files": { "pattern": "test/.*\\.test\\.ts", "max": 40 },
+    "maxMin": 15
+  }
+}
+```
+
+```sh
+npx tracegate remote job tests test/a.test.ts test/b.test.ts   # exit 0 passed, 1 failed, 3 fallback
+```
+
+- **It is not a gate.** The verdict is `passed` or `failed`, never green or red. No acceptance
+  record is written, and the acceptance check refuses a small job's result as a gate's.
+- **A request picks a command; it cannot supply one.** The worker runs the command from its own
+  configuration and hands it the file names as separate arguments (`"$@"`), never as shell text. Each
+  name must match the whole `files.pattern`, exist in the commit under the command's `cwd`, and be a
+  plain relative path. Both sides check.
+- `files.max` is 40 by default (at most 200), and `maxMin` is 15 (at most 60). `maxMin` cannot
+  extend the worker's own limit.
+- Only the base ref and the candidate are sent, so a command that reads other branches will not find
+  them. The worker still runs one job at a time.
+- The worker holds `jobs` in its configuration, so provision it again after changing them.
 
 ## Merge train
 
@@ -784,25 +818,32 @@ provision from instance metadata instead of a config file.
 
 ## How a job runs
 
-1. **Snapshot** (your machine): submit from a full clone; a shallow clone, or a partial one
+1. **Ask** (your machine): is the worker free, and which commits does it already have? A busy
+   worker answers here, before anything is built or sent.
+2. **Snapshot** (your machine): submit from a full clone; a shallow clone, or a partial one
    (`--filter=blob:none`) with objects missing, is refused as a fallback. HEAD and the base ref must be unchanged around a git
-   bundle of every ref, and the checkout must be clean, including untracked files.
-2. **Admit** (worker): the frame is received in full (bounded sizes, digests, an end
+   bundle of every ref, and the checkout must be clean, including untracked files. The bundle
+   leaves out what the worker has, so only the first submission carries the whole history.
+3. **Admit** (worker): the frame is received in full (bounded sizes, digests, an end
    marker, then EOF) before anything happens. The source is rebuilt and verified, and
    the job is journaled as `accepted`. Nothing runs yet. A worker with an unfinished job
    answers busy. An admitted job nobody starts within 5 minutes is cancelled at the next
    admission.
-3. **Start**: only after your machine has seen the job's status and asked for it, so you
+4. **Start**: only after your machine has seen the job's status and asked for it, so you
    always hold the request bytes that can cancel it. The runner starts outside the SSH
    session (`systemd-run --user`), so a dropped connection cannot stop or orphan a gate.
-4. **Supervise**: the gate runs under a holder that leads a new process group. On Linux
+5. **Supervise**: the gate runs under a holder that leads a new process group. On Linux
    the holder is a child subreaper, signals go through a pidfd, and identity is the boot
    id plus `/proc` start time. Cleanup is `verified` only on positive evidence.
    Otherwise the job is `interrupted`, with closed reasons, and can never be fetched.
-5. **Publish**: the three artifacts (`result.json`, `evidence.json`, `gate.log.gz`) are
+6. **Publish**: the three artifacts (`result.json`, `evidence.json`, `gate.log.gz`) are
    copied into the job directory, then the journal moves to `completed` by
    compare-and-swap. A cancellation that wins keeps its verdict.
-6. **Fetch and accept** (your machine): see [Trust model](#trust-model).
+7. **Fetch and accept** (your machine): see [Trust model](#trust-model).
+
+The worker keeps the packs of the last source it verified in `cacheRoot`. They are not trusted:
+each rebuild copies them into a new repository, where `git fsck --full` hashes every object
+again. If a rebuild on them fails, the worker drops them and your machine sends everything once.
 
 The job journal is append-only: one immutable, fsynced record per state, each chained
 to the previous record's hash. A crash in `starting` is unresolved work, never

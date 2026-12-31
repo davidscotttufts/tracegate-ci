@@ -51,7 +51,64 @@ export function normalizeGateSpec(spec) {
   const evidenceFile = spec.evidenceFile ?? null;
   assert(evidenceFile === null || (typeof evidenceFile === 'string' && evidenceFile.length <= 512
     && !evidenceFile.startsWith('/') && !evidenceFile.split('/').some((p) => p === '..' || p === '')), 'gate evidenceFile');
-  return { install: install.map((s, i) => step(s, `gate install[${i}]`)), command: step(spec.command, 'gate command'), evidenceFile };
+  const out = { install: install.map((s, i) => step(s, `gate install[${i}]`)), command: step(spec.command, 'gate command'), evidenceFile };
+  if (spec.jobs === undefined || spec.jobs === null) return out;
+  object(spec.jobs, 'gate jobs');
+  const names = Object.keys(spec.jobs);
+  assert(names.length <= 16, 'gate jobs');
+  const jobs = {};
+  for (const name of names) {
+    assert.match(name, JOB_NAME, 'gate job name');
+    const j = spec.jobs[name];
+    object(j, `gate job ${name}`);
+    for (const k of Object.keys(j)) assert(['install', 'command', 'evidenceFile', 'files', 'maxMin'].includes(k), `gate job ${name}: unknown key ${k}`);
+    object(j.files, `gate job ${name} files`);
+    assert(typeof j.files.pattern === 'string' && j.files.pattern.length > 0 && j.files.pattern.length <= 512, `gate job ${name} files.pattern`);
+    new RegExp(`^(?:${j.files.pattern})$`);
+    const max = j.files.max ?? 40; const maxMin = j.maxMin ?? 15;
+    assert(Number.isSafeInteger(max) && max >= 1 && max <= 200, `gate job ${name} files.max`);
+    assert(Number.isFinite(maxMin) && maxMin > 0 && maxMin <= 60, `gate job ${name} maxMin`);
+    jobs[name] = { ...normalizeGateSpec({ install: j.install, command: j.command, evidenceFile: j.evidenceFile }),
+      files: { pattern: j.files.pattern, max }, maxMin };
+  }
+  return { ...out, jobs };
+}
+
+/** The full gate alone, without the small jobs configured beside it. */
+export function gateOnly(spec) {
+  const { jobs, ...gate } = normalizeGateSpec(spec);
+  return gate;
+}
+
+const JOB_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+// A file name reaches the job's command as a separate argument ("$@"), never as shell
+// text. It cannot start with a dash (an option), be absolute, or climb out.
+const JOB_FILE = /^[A-Za-z0-9_@][A-Za-z0-9._@+/-]{0,255}$/;
+
+/** A small job a request asks for: { name, files }. It picks one of the operator's
+ * configured commands by name and lists files for it; it can never supply a command. */
+function parseJob(job) {
+  object(job, 'request job');
+  assert.deepEqual(Object.keys(job).sort(), ['files', 'name'], 'request job fields');
+  assert(typeof job.name === 'string' && JOB_NAME.test(job.name), 'request job name');
+  assert(Array.isArray(job.files) && job.files.length >= 1 && job.files.length <= 200, 'request job files');
+  for (const f of job.files) {
+    assert(typeof f === 'string' && JOB_FILE.test(f) && !f.split('/').some((p) => p === '' || p === '.' || p === '..'), 'request job file name');
+  }
+  assert.equal(new Set(job.files).size, job.files.length, 'request job repeats a file');
+  return job;
+}
+
+/** The configured spec for a request's job, or a refusal. Both sides call this. */
+export function jobSpec(spec, job) {
+  const { jobs = {} } = normalizeGateSpec(spec);
+  parseJob(job);
+  assert(Object.hasOwn(jobs, job.name), `no job named ${job.name} is configured (known: ${Object.keys(jobs).join(', ') || 'none'})`);
+  const found = jobs[job.name];
+  assert(job.files.length <= found.files.max, `job ${job.name} takes at most ${found.files.max} files`);
+  const allowed = new RegExp(`^(?:${found.files.pattern})$`);
+  for (const f of job.files) assert(allowed.test(f), `job ${job.name} does not take ${f}`);
+  return found;
 }
 
 /** Shared pre-execution contract. The trust object is local runner policy, not
@@ -62,8 +119,13 @@ export function parseRemoteGateRequest(requestBytes, trust, now = Date.now()) {
   assert.match(trust.runnerId, /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, 'runner identity');
   sha(trust.policySha256, 'locally approved runner policy');
   const request = json(requestBytes, 'request');
+  // `incremental` (the bundle builds on what the worker already has) and `job` (a small
+  // job, not the gate) are present only when used.
+  const optional = ['incremental', 'job'].filter((k) => Object.hasOwn(request, k));
   assert.deepEqual(Object.keys(request).sort(), ['version', 'id', 'createdAt', 'expiresAt',
-    'commit', 'tree', 'base', 'baseRef', 'refsSha256', 'bundleSha256', 'runnerId', 'policySha256'].sort(), 'request fields');
+    'commit', 'tree', 'base', 'baseRef', 'refsSha256', 'bundleSha256', 'runnerId', 'policySha256', ...optional].sort(), 'request fields');
+  if (optional.includes('incremental')) assert.equal(request.incremental, true, 'request incremental');
+  if (optional.includes('job')) parseJob(request.job);
   assert.equal(request.version, 1, 'request version');
   sha(request.id, 'fresh request ID', 32);
   for (const key of ['commit', 'tree', 'base']) sha(request[key], key, 40);
@@ -84,21 +146,25 @@ export function parseRemoteGateRequest(requestBytes, trust, now = Date.now()) {
  * `requireNode` (a RegExp or source string) pins the worker's Node version when set.
  * `validateEvidence({ evidence, request, result })` is the project's own LOCAL check
  * of its evidence file (it throws to refuse); without it evidence is only bound by hash.
+ * `job` is the small job this side asked for. Without it the request must be for the full
+ * gate, so a small job's result can never be accepted as one.
  */
 export function validateRemoteGateResult({ requestBytes, resultBytes, gateLog,
-  evidenceBytes, trust, gate, authenticatedHostKey, requireNode = null, validateEvidence = null, now = Date.now() }) {
+  evidenceBytes, trust, gate, job = null, authenticatedHostKey, requireNode = null, validateEvidence = null, now = Date.now() }) {
   object(trust, 'local runner trust is required');
   assert.match(trust.hostKey, /^SHA256:[A-Za-z0-9+/]{43}$/, 'pinned SSH host key');
   assert.equal(authenticatedHostKey, trust.hostKey, 'SSH host identity differs');
   assert.match(trust.runnerId, /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, 'runner identity');
   sha(trust.policySha256, 'locally approved runner policy');
-  const expectedGate = normalizeGateSpec(gate);
   const request = parseRemoteGateRequest(requestBytes, trust, now);
+  assert.deepEqual(request.job ?? null, job, 'the request was for other work than this side asked for');
+  const expectedGate = job ? jobSpec(gate, job) : gateOnly(gate);
   const result = json(resultBytes, 'result');
   assert.equal(result.version, 1, 'result version');
   const issued = instant(request.createdAt, 'request creation time');
   assert.equal(result.id, request.id, 'result belongs to another request');
   assert.equal(result.requestSha256, sha256(requestBytes), 'request bytes changed');
+  assert.deepEqual(result.job ?? null, job, 'worker did other work than this side asked for');
   for (const key of ['runnerId', 'policySha256', 'commit', 'base', 'baseRef', 'refsSha256', 'bundleSha256']) {
     assert.equal(result[key], request[key], `result ${key} differs`);
   }
@@ -124,7 +190,7 @@ export function validateRemoteGateResult({ requestBytes, resultBytes, gateLog,
     assert.equal(sha256(bytes), result.artifacts[name], `${name} bytes differ`);
   }
   const evidence = json(evidenceBytes, 'evidence', 8 * 1024 * 1024);
-  if (expectedGate.evidenceFile && validateEvidence) validateEvidence({ evidence, request, result });
+  if (!job && expectedGate.evidenceFile && validateEvidence) validateEvidence({ evidence, request, result });
   else if (expectedGate.evidenceFile) assert(Object.keys(evidence).length > 0, 'evidence file missing');
   return { commit: request.commit, tree: request.tree, base: request.base, requestId: request.id,
     runnerId: trust.runnerId, gateDurationMs: result.gateDurationMs, nodeVersion: result.nodeVersion,

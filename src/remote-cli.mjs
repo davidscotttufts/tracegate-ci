@@ -5,6 +5,10 @@
 //   run     [--repo d] [--base sha] [--base-ref ref] [--max-min n] [--accept-out f] [--json]
 //           snapshot the clean candidate, gate it remotely, validate the result locally.
 //           Prints one JSON outcome; exit 0 green, 1 red, 3 fallback ("gate locally").
+//   job     <name> <file>… [--repo d] [--max-min n] [--json]
+//           run one of the config's small jobs (remote.jobs) on the listed files of the
+//           clean candidate. Exit 0 passed, 1 failed, 3 fallback. Never a gate: the
+//           verdict is not "green" and no acceptance record is written.
 //   status  [--id <request id>]   without --id: the requests this machine sent; with it:
 //                                 the worker's journal state for that request
 //   fetch   --id <request id> [--out dir]   bring a finished job's gate log home
@@ -115,7 +119,7 @@ export async function run(o, { log = (m) => console.error(`tracegate remote: ${m
     const logDir = privateDir(path.join(cacheDir(), 'logs'));
     const outcome = await runRemoteGateOnHost({ config: cfg, provider, reachMs: reachBoundMs(), log,
       repo, home, commit, base, baseRef, workRoot: work, logDir, gate: cfg.gate, requireNode: cfg.requireNode,
-      validateEvidence, onRequest: saveRequest, pollMs: cfg.pollSec * 1000, maxMs: Math.round(maxMin * 60_000) });
+      validateEvidence, job: o.job ?? null, onRequest: saveRequest, pollMs: cfg.pollSec * 1000, maxMs: Math.round(maxMin * 60_000) });
     if (outcome.verdict === 'green' && o['accept-out'] && o['accept-out'] !== true) {
       const a = outcome.accepted;
       fs.writeFileSync(o['accept-out'], JSON.stringify({ version: 1, requestId: a.requestId, commit: a.commit, tree: a.tree, base,
@@ -126,7 +130,7 @@ export async function run(o, { log = (m) => console.error(`tracegate remote: ${m
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }
 
-export const exitFor = (outcome) => (outcome.verdict === 'green' ? 0 : outcome.verdict === 'red' ? 1 : 3);
+export const exitFor = (outcome) => (['green', 'passed'].includes(outcome.verdict) ? 0 : ['red', 'failed'].includes(outcome.verdict) ? 1 : 3);
 
 async function control(o, operation) {
   const { cfg } = await config(o);
@@ -150,6 +154,16 @@ async function control(o, operation) {
   } finally { host?.close(); fs.rmSync(work, { recursive: true, force: true }); }
 }
 
+/** Arguments that are neither a flag nor the value of one of `valued`. */
+function positionals(argv, valued) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (!argv[i].startsWith('--')) out.push(argv[i]);
+    else if (valued.includes(argv[i].slice(2))) i++;
+  }
+  return out;
+}
+
 export async function remote(sub, o, argv) {
   if (['worker', 'runner', 'recover'].includes(sub)) return (await import('./remote/main.mjs')).workerMain(argv);
   if (sub === 'payload') {
@@ -164,8 +178,15 @@ export async function remote(sub, o, argv) {
     return spawnSync('bash', args, { stdio: 'inherit', env: { ...process.env, TRACEGATE_REMOTE_PAYLOAD_DIR: path.join(HERE, 'remote'), TRACEGATE_NODE: process.execPath } }).status ?? 1;
   }
   if (sub === 'provision-gce') return (await import('./remote/providers/gce-provision.mjs')).provisionGce(o);
-  if (sub === 'run') {
-    const outcome = await run(o);
+  if (sub === 'run' || sub === 'job') {
+    let job = null;
+    if (sub === 'job') {
+      if (o['accept-out']) throw new Error('remote job: a small job is not a gate, so it has no --accept-out');
+      const [name, ...files] = positionals(argv.slice(1), ['repo', 'base', 'base-ref', 'max-min']);
+      if (!name || !files.length) throw new Error('remote job: give a job name and at least one file: tracegate remote job <name> <file>…');
+      job = { name, files };
+    }
+    const outcome = await run({ ...o, job });
     console.log(o.json ? JSON.stringify(outcome, null, 2) : JSON.stringify(outcome));
     return exitFor(outcome);
   }
@@ -184,5 +205,5 @@ export async function remote(sub, o, argv) {
     console.log(JSON.stringify(out, null, o.json ? 2 : 0));
     return 0;
   }
-  throw new Error('remote: run | status [--id i] | fetch --id i | cancel --id i | payload | worker | runner <id> | recover | install-worker --config f | provision-gce [--yes]');
+  throw new Error('remote: run | job <name> <file>… | status [--id i] | fetch --id i | cancel --id i | payload | worker | runner <id> | recover | install-worker --config f | provision-gce [--yes]');
 }

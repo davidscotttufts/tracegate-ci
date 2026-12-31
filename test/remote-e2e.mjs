@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,6 +11,7 @@ import { gunzipSync } from 'node:zlib';
 import { remoteGateControl, runRemoteGate } from '../src/remote/controller.mjs';
 import { admitRemoteGateJob, readRemoteGateJob } from '../src/remote/job.mjs';
 import { remoteGateFrame } from '../src/remote/frame.mjs';
+import { validateRemoteGateResult } from '../src/remote/result.mjs';
 import { prepareRemoteGateSource } from '../src/remote/source.mjs';
 
 // The real worker entry (main.mjs worker), runner, supervisor, gate command and
@@ -209,4 +211,112 @@ test('a worker with no valid gate configured refuses every submission: fallback'
   const outcome = await runRemoteGate(f.local);
   assert.deepEqual([outcome.verdict, outcome.reason], ['fallback', 'worker refused']);
   assert.equal(f.jobs().length, 0);
+});
+
+// ---- small jobs, and sending only what the worker is missing --------------------
+
+const JOBS = { tests: { install: ['fixture-install'], command: 'fixture-job "$@"', files: { pattern: 'test/.*\\.test\\.js', max: 3 }, maxMin: 5 } };
+function smallJobs(t, options = {}) {
+  const gate = { ...GATE, jobs: JOBS };
+  const f = fixture(t, { workerGate: gate, ...options });
+  f.config.cacheRoot = join(f.dir, 'cache');
+  writeFileSync(join(f.dir, 'worker.json'), JSON.stringify(f.config));
+  const job = join(f.dir, 'bin', 'fixture-job');
+  // Prints its arguments one per line; a file that says "fail" fails the job.
+  writeFileSync(job, '#!/bin/sh\nfor f in "$@"; do echo "arg:$f"; if grep -q fail "$f"; then exit 4; fi; done\nexit 0\n');
+  chmodSync(job, 0o755);
+  const { repo } = f.local;
+  mkdirSync(join(repo, 'test'));
+  writeFileSync(join(repo, 'test', 'a.test.js'), 'pass\n'); writeFileSync(join(repo, 'test', 'b.test.js'), 'fail\n');
+  writeFileSync(join(repo, 'big.bin'), randomBytes(400_000));
+  const lines = []; const local = { ...f.local, gate, log: m => lines.push(m) };
+  const commit = message => { git(repo, 'add', '.'); git(repo, 'commit', '-q', '-m', message); local.commit = git(repo, 'rev-parse', 'HEAD').trim(); };
+  commit('tests');
+  const sentMB = () => lines.filter(l => l.startsWith('sending ')).map(l => Number(l.split(' ')[1]));
+  return { ...f, local, repo, commit, lines, sentMB };
+}
+
+test('a small job runs only the files asked for, and passed is never green', supported, async t => {
+  const f = smallJobs(t);
+  const logDir = privateDir(f.dir, 'kept-logs');
+  const ok = await runRemoteGate({ ...f.local, logDir, job: { name: 'tests', files: ['test/a.test.js'] } });
+  assert.equal(ok.verdict, 'passed', JSON.stringify(ok));
+  const log = gunzipSync(readFileSync(ok.log)).toString('utf8');
+  assert.match(log, /arg:test\/a\.test\.js/); assert.doesNotMatch(log, /arg:test\/b\.test\.js/);
+  assert.doesNotMatch(log, /fixture-gate/, 'the full gate did not run');
+  const bad = await runRemoteGate({ ...f.local, job: { name: 'tests', files: ['test/a.test.js', 'test/b.test.js'] } });
+  assert.deepEqual([bad.verdict, bad.status.exitCode], ['failed', 4]);
+});
+
+test('a finished small job is refused as a gate by the acceptance check', supported, async t => {
+  const f = smallJobs(t);
+  let requestBytes;
+  const outcome = await runRemoteGate({ ...f.local, job: { name: 'tests', files: ['test/a.test.js'] }, onRequest: b => { requestBytes = b; } });
+  assert.equal(outcome.verdict, 'passed');
+  const dir = join(f.config.root, outcome.id, 'artifacts');
+  const input = { requestBytes, resultBytes: readFileSync(join(dir, 'result.json')), gateLog: readFileSync(join(dir, 'gate.log.gz')),
+    evidenceBytes: readFileSync(join(dir, 'evidence.json')), trust: f.local.trust, authenticatedHostKey: HOST_KEY };
+  assert.throws(() => validateRemoteGateResult({ ...input, gate: f.local.gate }), /other work/);
+  // Even a gate configured exactly like the job does not make it one.
+  const { files, maxMin, ...same } = JOBS.tests;
+  assert.throws(() => validateRemoteGateResult({ ...input, gate: same }), /other work/);
+});
+
+test('a job, a file or a file name the operator did not allow never reaches the worker', supported, async t => {
+  const f = smallJobs(t);
+  for (const job of [{ name: 'deploy', files: ['test/a.test.js'] }, { name: 'tests', files: ['README.md'] },
+    { name: 'tests', files: ['test/../../x.test.js'] }, { name: 'tests', files: ['--config=x.test.js'] },
+    { name: 'tests', files: ['test/$(id).test.js'] }, { name: 'tests', files: ['test/missing.test.js'] },
+    { name: 'tests', files: [] }, { name: 'tests', files: ['test/a.test.js'], run: 'id' }]) {
+    const outcome = await runRemoteGate({ ...f.local, job });
+    assert.equal(outcome.verdict, 'fallback', JSON.stringify(job)); assert.match(outcome.reason, /^job refused/);
+  }
+  assert.equal(f.jobs().length, 0);
+});
+
+test('the worker itself refuses a job it does not have, whatever the submitter allows', supported, async t => {
+  const f = smallJobs(t);
+  const gate = { ...GATE, jobs: { other: JOBS.tests } };
+  const outcome = await runRemoteGate({ ...f.local, gate, maxMs: 8000, job: { name: 'other', files: ['test/a.test.js'] } });
+  assert.deepEqual([outcome.verdict, outcome.reason], ['fallback', 'worker refused']);
+  assert.match(outcome.detail, /no job named other/); assert.equal(f.jobs().length, 0);
+});
+
+test('the second submission sends only what is new, and still gates the exact tree', supported, async t => {
+  const f = smallJobs(t);
+  assert.equal((await runRemoteGate(f.local)).verdict, 'green');
+  writeFileSync(join(f.repo, 'change.txt'), 'a second change\n'); f.commit('second');
+  const second = await runRemoteGate(f.local);
+  assert.equal(second.verdict, 'green', JSON.stringify(second));
+  assert.equal(second.accepted.commit, f.local.commit);
+  const again = await runRemoteGate(f.local);
+  assert.equal(again.verdict, 'green', 'the same commit twice still works');
+  const [first, small] = f.sentMB();
+  assert(first >= 0.4 && small < 0.1, `first ${first} MB, second ${small} MB`);
+  assert(!f.lines.some(l => /sending everything/.test(l)));
+});
+
+test('a damaged cache costs a full upload, never a verdict', supported, async t => {
+  const f = smallJobs(t);
+  assert.equal((await runRemoteGate(f.local)).verdict, 'green');
+  const packs = join(f.config.cacheRoot, 'current', 'pack');
+  const pack = join(packs, readdirSync(packs).find(n => n.endsWith('.pack')));
+  const bytes = readFileSync(pack); bytes[Math.floor(bytes.length / 2)] ^= 0xff;
+  chmodSync(pack, 0o600); writeFileSync(pack, bytes);
+  writeFileSync(join(f.repo, 'change.txt'), 'after the damage\n'); f.commit('third');
+  const outcome = await runRemoteGate(f.local);
+  assert.equal(outcome.verdict, 'green', JSON.stringify(outcome));
+  assert(f.lines.some(l => /sending everything/.test(l)), 'the damage was noticed');
+  assert(f.sentMB().at(-1) >= 0.4, 'and everything was sent again');
+});
+
+test('a busy worker answers before anything is sent', supported, async t => {
+  const f = smallJobs(t);
+  const now = Date.now();
+  admitRemoteGateJob({ root: f.config.root, trust: f.config.trust, now, requestBytes: Buffer.from(JSON.stringify({ version: 1, id: '7'.repeat(32),
+    createdAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString(), commit: 'b'.repeat(40), tree: 'c'.repeat(40),
+    base: 'd'.repeat(40), baseRef: 'refs/remotes/origin/main', refsSha256: 'e'.repeat(64), bundleSha256: 'f'.repeat(64), ...f.config.trust })) });
+  const outcome = await runRemoteGate(f.local);
+  assert.deepEqual([outcome.verdict, outcome.reason], ['fallback', 'worker busy']);
+  assert.deepEqual(f.sentMB(), [], 'no upload');
 });

@@ -3,6 +3,8 @@
  *
  *   source  -> rebuild the candidate and admit the job (`accepted`), reply with
  *              its status. Nothing runs yet. Refused while another job is unfinished.
+ *   offer   -> is the worker free, and which commits does it already have? Admits
+ *              nothing and changes no job's work.
  *   control -> status / cancel / fetch / log / start, through remoteGateControlResponse.
  *              `start` launches an `accepted` job's runner, once.
  *
@@ -26,6 +28,8 @@ import { MAGIC, receiveRemoteGateFrame, remoteGateFrame } from './frame.mjs';
 import { admitRemoteGateJob, readRemoteGateJob, requestRemoteGateCancellation } from './job.mjs';
 import { remoteGateControlResponse } from './control.mjs';
 import { privateRoot, reconstructRemoteGateSource } from './source.mjs';
+import { cachedTips, dropCache } from './cache.mjs';
+import { jobSpec, parseRemoteGateRequest } from './result.mjs';
 import { remoteGateJobStatus } from './status.mjs';
 
 const HEADER_MAX = 4096;
@@ -34,7 +38,7 @@ const LOCK_STALE_MS = 120_000;
 const ACCEPTED_START_GRACE_MS = 5 * 60_000;
 const startMarker = (runnerRoot, id) => join(privateRoot(runnerRoot), `started-${id}`);
 /** Closed exit codes the controller reads (sysexits): never a gate verdict. */
-export const WORKER_EXIT = Object.freeze({ ok: 0, refused: 65, busy: 75 });
+export const WORKER_EXIT = Object.freeze({ ok: 0, refused: 65, stale: 66, busy: 75 });
 
 /** Read the frame prefix to learn its kind, then hand the receiver a stream that
  * replays those bytes. The receiver validates the whole frame again. */
@@ -60,7 +64,7 @@ async function peekKind(input, { timeoutMs = 15_000 } = {}) {
   assert(length > 0 && length <= HEADER_MAX, 'frame header size exceeds bound');
   bytes = await need(MAGIC.length + 4 + length);
   const kind = JSON.parse(bytes.subarray(MAGIC.length + 4, MAGIC.length + 4 + length).toString('utf8'))?.kind;
-  assert(kind === 'source' || kind === 'control', 'unknown frame kind');
+  assert(kind === 'source' || kind === 'control' || kind === 'offer', 'unknown frame kind');
   async function* replay() {
     yield bytes;
     for (;;) { const part = await iterator.next(); if (part.done) return; yield part.value; }
@@ -156,6 +160,22 @@ export async function handleRemoteGateConnection(input, output, { config, launch
     await write(remoteGateControlResponse(stream, { root, spoolRoot, trust, logRoot: config.logRoot, start, now: now() }));
     return WORKER_EXIT.ok;
   }
+  const expireUnstarted = () => withAdmissionLock(root, () => expireUnstartedRemoteGateJobs({ root, runnerRoot, trust, graceMs, now: now() }), now());
+  if (kind === 'offer') {
+    // Admits nothing. It saves a busy worker's submitter the whole upload, and a free
+    // one's everything the worker already has.
+    const frame = await receiveRemoteGateFrame(stream, { kind: 'offer', root: spoolRoot, idleTimeoutMs: 5000, totalTimeoutMs: 30_000 });
+    try {
+      assert.deepEqual(JSON.parse(readFileSync(frame.paths['offer.json'], 'utf8')),
+        { version: 1, runnerId: trust.runnerId, policySha256: trust.policySha256 }, 'offer is for another runner or policy');
+      expireUnstarted();
+      const busy = unfinishedRemoteGateJobs({ root, trust, now: now() }).length > 0;
+      const path = join(frame.work, 'answer.json');
+      writeFileSync(path, JSON.stringify({ version: 1, busy, haves: busy ? [] : cachedTips(config.cacheRoot) }), { flag: 'wx', mode: 0o600 });
+      await write(remoteGateFrame('answer', { 'answer.json': path }));
+      return WORKER_EXIT.ok;
+    } finally { rmSync(frame.work, { recursive: true, force: true }); }
+  }
   const frame = await receiveRemoteGateFrame(stream, { kind: 'source', root: spoolRoot, totalTimeoutMs: 600_000 });
   let sourceWork;
   try {
@@ -168,10 +188,20 @@ export async function handleRemoteGateConnection(input, output, { config, launch
       await write(statusFrame(frame.work, jobInput));
       return WORKER_EXIT.ok;
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    withAdmissionLock(root, () => expireUnstartedRemoteGateJobs({ root, runnerRoot, trust, graceMs, now: now() }), now());
+    expireUnstarted();
     if (unfinishedRemoteGateJobs({ root, trust, now: now() }).length) return WORKER_EXIT.busy;
-    const rebuilt = reconstructRemoteGateSource({ runnerRoot, requestBytes,
-      refsBytes: readFileSync(frame.paths['refs.manifest']), bundlePath: frame.paths['source.bundle'], trust, now: now() });
+    const request = parseRemoteGateRequest(requestBytes, trust, now());
+    if (request.job) jobSpec(config.gate, request.job); // refused before any checkout
+    let rebuilt;
+    try {
+      rebuilt = reconstructRemoteGateSource({ runnerRoot, cacheRoot: config.cacheRoot, requestBytes,
+        refsBytes: readFileSync(frame.paths['refs.manifest']), bundlePath: frame.paths['source.bundle'], trust, now: now() });
+    } catch (error) {
+      if (!request.incremental) throw error;
+      // The cache may be the fault: start it again from the submitter's full upload.
+      dropCache(config.cacheRoot);
+      return WORKER_EXIT.stale;
+    }
     sourceWork = rebuilt.work;
     const admitted = withAdmissionLock(root, () => {
       if (unfinishedRemoteGateJobs({ root, trust, now: now() }).length) return { busy: true };

@@ -24,7 +24,7 @@ import { staticProvider } from './remote/static.mjs';
 export const userRemoteConfigPath = (env = process.env, home = os.homedir()) =>
   env.TRACEGATE_REMOTE_CONFIG || path.join(home, '.config', 'tracegate', 'remote.json');
 
-const KEYS = ['host', 'runnerId', 'publicHostKey', 'identityFile', 'policySha256', 'gate', 'install', 'evidenceFile',
+const KEYS = ['host', 'runnerId', 'publicHostKey', 'identityFile', 'policySha256', 'gate', 'install', 'jobs', 'evidenceFile',
   'evidenceValidator', 'requireNode', 'baseRef', 'maxMin', 'trainMaxMin', 'pollSec', 'provider', 'providerOptions', 'enabled', 'user', 'train'];
 
 function expand(p, home) { return typeof p === 'string' && p.startsWith('~/') ? path.join(home, p.slice(2)) : p; }
@@ -51,7 +51,7 @@ export function remoteConfig({ repo = null, root = process.cwd(), env = process.
     host: merged.host ?? null,
     runnerId: merged.runnerId, publicHostKey: merged.publicHostKey,
     identityFile: expand(merged.identityFile, home), policySha256: merged.policySha256,
-    gate: normalizeGateSpec({ install: merged.install ?? [], command: merged.gate, evidenceFile: merged.evidenceFile ?? null }),
+    gate: normalizeGateSpec({ install: merged.install ?? [], command: merged.gate, evidenceFile: merged.evidenceFile ?? null, jobs: merged.jobs }),
     evidenceValidator: merged.evidenceValidator ? path.resolve(root, expand(merged.evidenceValidator, home)) : null,
     requireNode: merged.requireNode ?? null,
     baseRef: merged.baseRef ?? 'refs/remotes/origin/main',
