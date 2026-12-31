@@ -9,6 +9,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ctx } from './config.mjs';
+import { gcloudSync } from './gcloud.mjs';
 import { ledgerDir } from './ledger.mjs';
 
 // Every log the ledger keeps is in exactly one of these lists (the self-test checks it
@@ -90,7 +91,7 @@ function gcsSync(remote, L, host) {
   const r = remote.replace(/\/+$/, '');
   const empty = (e) => /matched no objects|No URLs matched|not ?found|404/i.test(e);
   const gc = (...a) => {
-    const p = spawnSync(bin, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs() });
+    const p = gcloudSync(a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs() });
     if (p.error) { console.error(`tracegate sync: ${p.error.code === 'ENOENT' ? `${bin} not found` : p.error.message}`); return null; }
     if (p.status !== 0 && !empty(p.stderr || '')) { console.error(`tracegate sync: ${(p.stderr || '').trim().split('\n').pop()}`); return null; }
     return p.stdout ?? '';

@@ -25,6 +25,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { gcloudSync } from '../gcloud.mjs';
 
 /** A role name as one path segment, object name or ref component. */
 export const encodeRole = (role) => encodeURIComponent(role).replace(/\./g, '%2E');
@@ -61,7 +62,7 @@ export function gcloudRunner(deadline) {
   return (args, input) => {
     const left = deadline - Date.now();
     if (left <= 0) throw new Error('timed out');
-    const r = spawnSync(bin, args, { input, encoding: 'utf8', timeout: left, stdio: ['pipe', 'pipe', 'pipe'] });
+    const r = gcloudSync(args, { input, encoding: 'utf8', timeout: left, stdio: ['pipe', 'pipe', 'pipe'] });
     if (r.error) throw new Error(r.error.code === 'ENOENT' ? `${bin} not found` : r.error.code === 'ETIMEDOUT' ? 'timed out' : r.error.message);
     return r;
   };
