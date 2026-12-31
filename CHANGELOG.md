@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.17.0 (2026-12-31)
+
 - **`tracegate remote` sends only what the worker is missing.** It first asks whether the worker is
   free and which commits it has. A busy worker is now a fallback before any upload, and a later
   submission leaves out the history the worker already verified. Every rebuild is still hashed in
