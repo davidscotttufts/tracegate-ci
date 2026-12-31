@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The shared bus, roles and `tracegate sync` can start gcloud on Windows**, where it is
+  `gcloud.cmd`. They said "gcloud not found". `tracegate remote` and the broker still need
+  macOS, Linux or WSL2.
+
 ## 0.16.1 (2026-12-30)
 
 - **`tracegate remote` waits up to 60 s for one SSH connection** (it was 15 s), and 90 s for the
