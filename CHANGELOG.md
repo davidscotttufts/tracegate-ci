@@ -18,8 +18,20 @@
   names a project and nothing else, and is never an approval); `--print-unit` writes its systemd
   unit. **`deploy doctor`** checks the remote, the command, Node, the bus, the role store, the
   signers and the cloud identity.
-- **A deploy device never gates:** `deploy run` and `deploy listen` refuse on a device the pool
-  registers with `gate` (docs/design/deploy-device.md). `src/remote/` is unchanged (same policy pin).
+- **A deploy device never gates:** `deploy run` and `deploy listen` run only on a device the pool
+  registers with `deploy` and without `gate` (docs/design/deploy-device.md). `src/remote/` is unchanged (same policy pin).
+- **Deploy devices, hardened after review:** the listener reads only bus events it has not seen
+  (one listing per pass, so a large `gs://` bus no longer times it out), merges requests per
+  project and does not redeploy a tip this device already deployed. The device keeps, in its own
+  `stateDir`, the newest policy it accepted (an older one put back is a rollback: off; a vanished
+  one is off) and the approvals it used (deleting `usedAt` does not revive one). `allowed_signers`
+  key types are read by position, so a principal named `sk-…` is not a security key. A stop or
+  the time limit never kills a deploy mid-canary: it runs in its own process group, gets
+  `stopGraceMin` to finish or roll back, and the role is released only after the group exits;
+  the systemd unit's stop timeout covers that. A device must be in the pool with `deploy` and
+  without `gate` (doctor fails otherwise). The command gets `OPENWOP_DEPLOY_ROLE`, doctor fails
+  when `tracegate` is not on its PATH, the policy is checked again right before the command, and
+  `--wait-min` must be a number above 0.
 - The Claude Code hook blocks agents from `deploy policy set` and `deploy approve`.
 - The bus names this machine by its host name outside a repository too (it said `host`).
 

@@ -21,7 +21,7 @@
 // nothing else; the commit, the arguments and the policy all come from this machine.
 import crypto from 'node:crypto';
 import { EX, RoleError, guardStore, me, mutate, settings, storeOf } from '../role/index.mjs';
-import { NAMESPACE, defaultSigningKey, sign, verify } from './sign.mjs';
+import { NAMESPACE, defaultSigningKey, sigHash, sign, verify } from './sign.mjs';
 
 export const POLICY_KEY = '@deploy-policy';
 export const APPROVALS_KEY = '@deploy-approvals';
@@ -107,6 +107,9 @@ export function approvalValid(x, project, sha, trust, now = Date.now()) {
   if (!x || x.project !== project || x.sha !== sha || x.usedAt) return { ok: false, why: 'not for this commit, or used' };
   if (x.payload !== approvalPayload(project, sha, x.expiresAt)) return { ok: false, why: 'malformed' };
   if (!(Date.parse(x.expiresAt) > now)) return { ok: false, why: `expired at ${x.expiresAt}` };
+  // `usedAt` lives outside the signature, so the store alone cannot say an approval is
+  // unused: the device remembers each one it used (state.mjs) and refuses it again.
+  if (trust?.used?.has(sigHash(x.signature))) return { ok: false, why: 'already used for a deploy on this device' };
   return verify(x.payload, x.signature, NAMESPACE.approval, trust);
 }
 

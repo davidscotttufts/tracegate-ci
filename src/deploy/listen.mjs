@@ -7,51 +7,56 @@
 // A note with anything more is ignored. The commit is what this device fetches; the
 // arguments are none; the policy and any approval are read and verified here.
 //
-// Requests already on the bus when the listener starts are not replayed (unless
-// --catch-up). The answer goes back to the requester as a `deploy-result` note.
+// It reads the bus incrementally: one listing of event names per pass, then only the names
+// it has not read before (remembered in stateDir), so a bus with thousands of events stays
+// one cheap call. Several requests for one project in a pass are one deploy, and a tip this
+// device already deployed is not deployed again.
+//
+// Requests already on the bus the first time a listener starts on a device are not
+// replayed (unless --catch-up); a restart answers what came while it was down. The answer goes back to each requester as a `deploy-result` note.
 // Run it under systemd: `tracegate deploy listen --print-unit`.
-import fs from 'node:fs';
-import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as busApi from '../bus.mjs';
 import { settings } from '../role/index.mjs';
 import { applyMachineEnv, loadDeployConfig, PROJECT } from './config.mjs';
-import { gateCapable, runDeploy } from './run.mjs';
+import { poolAllows, runDeploy } from './run.mjs';
+import { seenEvents } from './state.mjs';
 
 export const REQUEST = /^deploy-request ([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/;
-const keyOf = (e) => `${e.at}|${e.host}|${e.text}`;
 
-/** The requests in `events` addressed to `host` (names compare without case), oldest first. */
-export function requestsFor(events, host) {
-  const me = String(host).toLowerCase();
-  return events.filter((e) => e && e.kind === 'note' && String(e.to ?? '').toLowerCase() === me && typeof e.text === 'string' && e.text.startsWith('deploy-request'))
-    .map((e) => { const m = REQUEST.exec(e.text); return { event: e, key: keyOf(e), project: m ? m[1] : null }; });
+/** Is this event a request addressed to `host`? { project } (null when malformed) or null. */
+export function requestFor(e, host) {
+  if (!e || e.kind !== 'note' || String(e.to ?? '').toLowerCase() !== String(host).toLowerCase()) return null;
+  if (typeof e.text !== 'string' || !e.text.startsWith('deploy-request')) return null;
+  const m = REQUEST.exec(e.text);
+  return { project: m ? m[1] : null };
 }
 
-function loadSeen(file) { try { return new Set(JSON.parse(fs.readFileSync(file, 'utf8'))); } catch { return new Set(); } }
-function saveSeen(file, seen) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify([...seen].slice(-2000)), { mode: 0o600 });
-}
-
-/** One pass: run every new request. Returns the outcomes. */
-export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runDeploy }) {
-  const s = busApi.busStatus({ n: 200 });
+/** Read what is new on the bus, then deploy each project asked for once. Returns the outcomes. */
+export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runDeploy, max = 25 }) {
+  const s = busApi.eventsSince(seen, { max });
   if (!s.ok) { log(`bus: ${s.why === 'off' ? 'no bus configured ("bus" in deploy.json, or TRACEGATE_BUS)' : `unavailable (${s.why})`}`); return []; }
-  const outcomes = [];
-  for (const r of requestsFor(s.events, host)) {
-    if (seen.has(r.key)) continue;
-    seen.add(r.key);
-    if (!r.project) { log(`ignored a request from ${r.event.host}: a request names one project and nothing else (${JSON.stringify(r.event.text.slice(0, 80))})`); continue; }
+  const wanted = new Map(); // project → requesters, in order
+  for (const { name, data } of s.events) {
+    seen.add(name);
+    const r = requestFor(data, host);
+    if (!r) continue;
+    if (!r.project) { log(`ignored a request from ${data.host}: a request names one project and nothing else (${JSON.stringify(data.text.slice(0, 80))})`); continue; }
     if (!cfg.projects[r.project]) {
-      log(`ignored a request from ${r.event.host}: this device has no deploy for ${r.project}`);
-      busApi.note({ to: r.event.host, text: `deploy-result ${r.project} - refused: ${host} has no deploy for ${r.project}` });
+      log(`ignored a request from ${data.host}: this device has no deploy for ${r.project}`);
+      busApi.note({ to: data.host, text: `deploy-result ${r.project} - refused: ${host} has no deploy for ${r.project}` });
       continue;
     }
-    log(`request from ${r.event.host}: deploy ${r.project}`);
-    const o = await run(r.project, { cfg, waitMin, requestedBy: r.event.host, log });
-    outcomes.push({ request: r, outcome: o });
-    busApi.note({ to: r.event.host, text: `deploy-result ${r.project} ${o.commit ? o.commit.slice(0, 12) : '-'} ${o.verdict} exit ${o.exitCode}${o.why ? `: ${String(o.why).slice(0, 300)}` : ''}` });
+    if (!wanted.has(r.project)) wanted.set(r.project, []);
+    if (!wanted.get(r.project).includes(data.host)) wanted.get(r.project).push(data.host);
+  }
+  seen.save();
+  const outcomes = [];
+  for (const [project, from] of wanted) {
+    log(`request${from.length > 1 ? 's' : ''} from ${from.join(', ')}: deploy ${project}`);
+    const o = await run(project, { cfg, waitMin, requestedBy: from.join(', '), skipUnchanged: true, log });
+    outcomes.push({ project, from, outcome: o });
+    for (const to of from) busApi.note({ to, text: `deploy-result ${project} ${o.commit ? o.commit.slice(0, 12) : '-'} ${o.verdict} exit ${o.exitCode}${o.why ? `: ${String(o.why).slice(0, 300)}` : ''}` });
   }
   return outcomes;
 }
@@ -61,21 +66,22 @@ export async function listen(o = {}) {
   const cfg = loadDeployConfig();
   applyMachineEnv(cfg);
   const host = settings().host;
-  if (gateCapable(host)) { log(`${host} is registered with the gate capability: it never deploys (docs/design/deploy-device.md)`); return 11; }
-  const file = path.join(cfg.stateDir, 'listen-seen.json');
-  const seen = loadSeen(file);
-  if (!o['catch-up']) {
-    const s = busApi.busStatus({ n: 200 });
-    if (s.ok) for (const r of requestsFor(s.events, host)) seen.add(r.key);
+  const allowed = poolAllows(host);
+  if (!allowed.ok) { log(allowed.why); return 11; }
+  const seen = seenEvents(cfg);
+  if (seen.first && !o['catch-up']) {
+    // The first start on this device: what is on the bus was asked before it existed. Mark
+    // it read, unread. A restart keeps its state and answers what came while it was down.
+    const s = busApi.eventsSince(seen, { max: 0 });
+    if (s.ok) for (const n of s.all) seen.add(n);
   }
-  saveSeen(file, seen);
+  seen.save();
   log(`listening as ${host} for ${Object.keys(cfg.projects).join(', ')} every ${cfg.pollSec} s`);
   let stop = false;
-  for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => { stop = true; });
-  const waitMin = o['wait-min'] === undefined || o['wait-min'] === true ? 0 : Number(o['wait-min']);
+  // A stop while a deploy runs lets that deploy finish (run.mjs); the loop just ends after it.
+  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stop = true; });
   for (;;) {
-    await listenOnce({ cfg, host, seen, log, waitMin });
-    saveSeen(file, seen);
+    await listenOnce({ cfg, host, seen, log, waitMin: o.waitMin ?? 0 });
     if (o.once || stop) return 0;
     await delay(cfg.pollSec * 1000);
     if (stop) return 0;
@@ -91,8 +97,11 @@ export function request(project, o = {}) {
   return r.event;
 }
 
-/** A systemd unit for the listener. */
-export function systemdUnit({ node = process.execPath, cli, user = process.env.USER || 'deploy', config } = {}) {
+/** A systemd unit for the listener. `cfg` sets the stop timeout: the longest deploy plus
+ * its stop grace, so systemd never SIGKILLs a deploy that is finishing its canary. */
+export function systemdUnit({ node = process.execPath, cli, user = process.env.USER || 'deploy', config, cfg } = {}) {
+  const longest = Math.max(90 + 30, ...Object.values(cfg?.projects ?? {}).map((p) => p.maxMin + p.stopGraceMin));
+  const stopSec = Math.ceil(longest * 60 + 300);
   return `[Unit]
 Description=tracegate deploy listener (deploys requested on the release bus)
 After=network-online.target
@@ -104,9 +113,14 @@ User=${user}
 ${config ? `Environment=TRACEGATE_DEPLOY_CONFIG=${config}\n` : ''}ExecStart=${node} ${cli} deploy listen
 Restart=on-failure
 RestartSec=30
-# One deploy at a time; a stop waits for the deploy in flight (its role check fences it anyway).
+# Stopping: systemd sends SIGTERM to the listener only (KillMode=mixed). A deploy in flight
+# runs in its own process group and is NOT killed: it may finish or roll back its canary.
+# Its group is stopped only after the project's stopGraceMin, and the deployer role is
+# released only after the group has exited. TimeoutStopSec is the longest maxMin +
+# stopGraceMin in deploy.json, plus 5 minutes, so systemd's final SIGKILL never comes first.
 KillMode=mixed
-TimeoutStopSec=600
+KillSignal=SIGTERM
+TimeoutStopSec=${stopSec}
 NoNewPrivileges=yes
 
 [Install]

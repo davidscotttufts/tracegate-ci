@@ -21,7 +21,8 @@
 //         "args": ["--preflight-only", "--backend-only", "--frontend-only"],
 //         "keep": ["node_modules", "scripts/deploy.env"],   // untracked paths `git clean` keeps
 //         "env": { "DEPLOY_ENV": "prod" },
-//         "maxMin": 90 } } }
+//         "maxMin": 90,                          // then a stop is asked for (never a kill)...
+//         "stopGraceMin": 30 } } }               // ...and the group is stopped after this (>= the canary)
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,7 +60,7 @@ function step(s, name) {
 export function normalizeProject(name, p) {
   if (!PROJECT.test(name)) fail(`project name ${JSON.stringify(name)}`);
   if (!isObject(p)) fail(`projects.${name}: an object`);
-  const known = ['checkout', 'remote', 'base', 'install', 'command', 'args', 'keep', 'env', 'maxMin'];
+  const known = ['checkout', 'remote', 'base', 'install', 'command', 'args', 'keep', 'env', 'maxMin', 'stopGraceMin'];
   for (const k of Object.keys(p)) if (!known.includes(k)) fail(`projects.${name}: unknown key ${k} (known: ${known.join(', ')})`);
   if (typeof p.checkout !== 'string' || !path.isAbsolute(p.checkout)) fail(`projects.${name}.checkout: an absolute path to a clone on this machine`);
   const remote = p.remote ?? 'origin';
@@ -83,7 +84,11 @@ export function normalizeProject(name, p) {
   }
   const maxMin = p.maxMin ?? 90;
   if (!(Number.isFinite(maxMin) && maxMin > 0 && maxMin <= 360)) fail(`projects.${name}.maxMin: 1..360`);
-  return { name, checkout: p.checkout, remote, base, install, command, args: [...args], keep: [...keep], env: { ...env }, maxMin };
+  // How long a deploy that is told to stop (a stop signal, or maxMin passed) still gets to
+  // finish or roll back before its process group is stopped. At least the canary's length.
+  const stopGraceMin = p.stopGraceMin ?? 30;
+  if (!(Number.isFinite(stopGraceMin) && stopGraceMin > 0 && stopGraceMin <= 240)) fail(`projects.${name}.stopGraceMin: 1..240 (at least as long as the canary)`);
+  return { name, checkout: p.checkout, remote, base, install, command, args: [...args], keep: [...keep], env: { ...env }, maxMin, stopGraceMin };
 }
 
 /** The whole file, checked. Throws DeployConfigError, or returns null when there is none. */

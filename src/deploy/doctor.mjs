@@ -2,11 +2,12 @@
 // Read-only: it fetches nothing into a checkout's branches, claims nothing, writes nothing.
 //
 //   config     deploy.json loads; the device name
-//   pool       this device is not registered with `gate` (a deploy device never gates)
+//   pool       this device is registered with `deploy` and without `gate` (never gates)
 //   node       Node >= 22, and `requireNode` when set
 //   git        each project's checkout is a clone, and its remote answers (`git ls-remote`)
 //   command    each project's deploy command is installed (its program is on PATH, or the
 //              script it names exists at the remote tip)
+//   fence      `tracegate` is on the PATH the deploy command gets, so its `role check` runs
 //   bus        the release bus is reachable (listen and the start/end events need it)
 //   roles      the role store is reachable, and who holds deployer:<project>
 //   policy     each project's mode as this device verifies it (unsigned counts as off)
@@ -19,7 +20,8 @@ import * as busApi from '../bus.mjs';
 import { guardStore, settings, status as roleStatus, storeOf } from '../role/index.mjs';
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, loadDeployConfig } from './config.mjs';
-import { modeOf, readPolicy } from './policy.mjs';
+import { readPolicy } from './policy.mjs';
+import { deviceMode } from './state.mjs';
 import { signerLines } from './sign.mjs';
 
 export function doctor(project, o = {}) {
@@ -41,7 +43,7 @@ export function doctor(project, o = {}) {
     st = storeOf({}, settings());
     const pool = normalizePool(guardStore(() => st.read(POOL_KEY)).data);
     const dev = deviceOf(pool, host);
-    if (!dev) say('warn', 'pool', `${host} is not in the pool: \`tracegate pool join --capabilities deploy\``);
+    if (!dev) say('fail', 'pool', `${host} is not in the pool: \`tracegate pool join --capabilities deploy\` (never gate)`);
     else if (dev.capabilities?.includes('gate')) say('fail', 'pool', `${host} has the gate capability: a deploy device never runs pull-request code (\`tracegate pool device set ${host} --capabilities deploy\`)`);
     else if (!dev.capabilities?.includes('deploy')) say('fail', 'pool', `${host} lacks the deploy capability`);
     else say('ok', 'pool', `${host}: ${dev.capabilities.join(', ')}`);
@@ -66,12 +68,18 @@ export function doctor(project, o = {}) {
     if (!onPath) say('fail', `${n}: command`, `${prog} is not installed`);
     else if (!scriptOk) say('fail', `${n}: command`, `${script} is not in ${tip.slice(0, 12)}`);
     else say('ok', `${n}: command`, `${p.command.run} (args allowed: ${p.args.join(', ') || 'none'})`);
+    // The deploy's own role fence (openwop-app scripts/lib/deploy-role.sh) only WARNS and
+    // carries on when the CLI is missing from its PATH: then nothing fences the shift.
+    const cmdEnv = { ...process.env, ...p.env };
+    const tg = spawnSync('/bin/sh', ['-c', 'command -v tracegate'], { encoding: 'utf8', env: cmdEnv });
+    if (tg.status === 0 && tg.stdout.trim()) say('ok', `${n}: fence`, `the deploy's PATH has the tracegate CLI: ${tg.stdout.trim()}`);
+    else say('fail', `${n}: fence`, `the PATH the deploy command gets has no tracegate CLI (${cmdEnv.PATH ?? ''}): its \`role check\` would be skipped. Install tracegate-ci globally, or set PATH in projects.${n}.env`);
     if (st) {
       try {
         const r = roleStatus(`deployer:${n}`, { store: st });
         say('ok', `${n}: role`, r.record?.holder ? `deployer:${n} held by ${r.record.holder.host} at epoch ${r.record.epoch}${r.live ? '' : ' (expired)'}` : `deployer:${n} is free`);
         if (r.deployTarget?.thisDevice && !r.deployTarget.thisDevice.ok) say('fail', `${n}: target`, r.deployTarget.thisDevice.why);
-        const m = modeOf(readPolicy({ store: st }), n, cfg.trust);
+        const m = deviceMode(cfg, n, readPolicy({ store: st }));
         say(m.mode === 'off' ? 'warn' : 'ok', `${n}: policy`, m.mode === 'off' ? m.why ?? 'off' : `${m.mode} (signed by ${m.by})`);
       } catch (e) { say('fail', `${n}: role`, e.message); }
     }

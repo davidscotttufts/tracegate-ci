@@ -91,6 +91,8 @@ function dirStore(root) {
       let names = []; try { names = fs.readdirSync(ev).filter((f) => f.endsWith('.json')).sort(); } catch { return []; }
       return names.slice(-n).map((f) => { try { return JSON.parse(fs.readFileSync(path.join(ev, f), 'utf8')); } catch { return null; } }).filter(Boolean);
     },
+    eventNames() { try { return fs.readdirSync(ev).filter((f) => f.endsWith('.json')).sort(); } catch { return []; } },
+    readEvent(name) { try { return JSON.parse(fs.readFileSync(path.join(ev, path.basename(name)), 'utf8')); } catch { return null; } },
   };
 }
 
@@ -136,13 +138,23 @@ function gcsStore(url, deadline) {
       return l.stdout.split('\n').map((s) => s.trim()).filter((s) => s.endsWith('.json')).sort().slice(-n)
         .map((u) => { const c = g(['storage', 'cat', u]); try { return c.status === 0 ? JSON.parse(c.stdout) : null; } catch { return null; } }).filter(Boolean);
     },
+    // One listing, names only: a reader that remembers what it has read fetches just the new ones.
+    eventNames() {
+      const l = g(['storage', 'ls', `${base}/events/`]);
+      if (l.status !== 0) { if (notFound(l)) return []; throw new Error(why(l)); }
+      return l.stdout.split('\n').map((s) => s.trim()).filter((s) => s.endsWith('.json')).map((u) => u.slice(u.lastIndexOf('/') + 1)).sort();
+    },
+    readEvent(name) {
+      const c = g(['storage', 'cat', `${base}/events/${path.basename(name)}`]);
+      try { return c.status === 0 ? JSON.parse(c.stdout) : null; } catch { return null; }
+    },
   };
 }
 
-function open() {
+function open({ ms = timeoutMs() } = {}) {
   const url = busUrl();
   if (!url) return null;
-  const deadline = Date.now() + timeoutMs();
+  const deadline = Date.now() + ms;
   let store;
   if (url.startsWith('gs://')) store = gcsStore(url, deadline);
   else {
@@ -154,9 +166,9 @@ function open() {
 }
 
 /** Run `fn` against the store. Never throws: every failure is { ok: false, why }. */
-function guarded(fn) {
+function guarded(fn, opts) {
   let b;
-  try { b = open(); } catch (e) { return { ok: false, why: e.message }; }
+  try { b = open(opts); } catch (e) { return { ok: false, why: e.message }; }
   if (!b) return { ok: false, why: 'off' };
   try { return { ok: true, ...fn(b) }; } catch (e) { return { ok: false, why: e.message || String(e) }; }
 }
@@ -245,6 +257,23 @@ export function busStatus(o = {}) {
     const n = Number(o.n) > 0 ? Number(o.n) : 10;
     return { url: b.url, host, leases, events: b.store.events(n) };
   });
+}
+
+/** Events not in `seen` (a Set of event names), oldest first, at most `max` read per call.
+ *  One listing of names, then one read per NEW name, so a reader that remembers what it
+ *  has seen stays fast on a bus with thousands of events (a deploy listener). `all` is
+ *  every name listed, so a caller can mark them seen without reading them. */
+export function eventsSince(seen, { max = 25, ms = Math.max(timeoutMs(), 60_000) } = {}) {
+  return guarded((b) => {
+    const all = b.store.eventNames();
+    const fresh = all.filter((n) => !seen.has(n)).slice(0, max);
+    const events = [];
+    for (const name of fresh) {
+      if (Date.now() > b.deadline - 2000) break; // the rest next time
+      events.push({ name, data: b.store.readEvent(name) });
+    }
+    return { all, events };
+  }, { ms });
 }
 
 /** Live leases held by OTHER machines: what a train or deploy should warn about. */

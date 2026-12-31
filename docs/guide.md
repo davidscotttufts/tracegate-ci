@@ -1119,7 +1119,8 @@ deploys. It is the device's own file: the commit being deployed never chooses it
                 "install": ["npm ci --no-audit --no-fund"],
                 "command": "bash scripts/deploy.sh",
                 "args": ["--preflight-only", "--backend-only", "--frontend-only"],
-                "keep": ["node_modules", "scripts/deploy.env"] } } }
+                "keep": ["node_modules", "scripts/deploy.env"],
+                "maxMin": 90, "stopGraceMin": 30 } } }
 ```
 
 ```sh
@@ -1151,23 +1152,34 @@ tracegate deploy run webapp [--sha <expected tip>] [-- --preflight-only]
   `--allow-unverified-live` and `--skip-certify` are refused, and a config that lists them is
   refused as a whole.
 - **Role and target.** It claims `deployer:<project>` (held elsewhere: exit 3; not a deploy
-  target: exit 7; both are skips), runs the command with `TRACEGATE_ROLE` and
-  `TRACEGATE_ROLE_EPOCH` so the deploy's own `tracegate role check` fences its traffic shift,
-  renews the role while it runs, and releases it after.
+  target: exit 7; both are skips), runs the command with `TRACEGATE_ROLE`,
+  `TRACEGATE_ROLE_EPOCH` and `OPENWOP_DEPLOY_ROLE` so the deploy's own `tracegate role check`
+  fences its traffic shift, renews the role while it runs, and releases it after. `deploy
+  doctor` fails when `tracegate` is not on the PATH the command gets.
+- **Stopping.** The command runs in its own process group. A stop signal or `maxMin` passing
+  never kills it mid-canary: it gets `stopGraceMin` (at least the canary's length) to finish or
+  roll back, then its group is stopped (exit 124). The role is released only after the group
+  has exited, and the printed systemd unit's stop timeout covers `maxMin + stopGraceMin`.
 - **Policy** per project, in the role store beside the deploy targets: `off` (the default),
   `ask` (a signed approval of exactly this commit, used once) or `auto`. Policy and approvals
   are signed with `ssh-keygen -Y sign` and verified on the device against `allowedSigners`;
+  the policy is checked again right before the command. The device remembers the newest
+  policy it accepted (an older one put back counts as off) and every approval it used;
   only `sk-` (security key) signers count unless `"allowSoftwareKeys": true`. **Without a
   security key, approval is a convention, not a control.** There is no MCP tool for either,
   and the Claude Code hook blocks agents from both commands.
 - **Requests** (`deploy request`, a bus note) name a project and nothing else. A request is
-  never an approval, and a note that carries a commit or arguments is ignored.
+  never an approval, and a note that carries a commit or arguments is ignored. The listener
+  reads only events it has not seen, deploys once for several requests of one project, and
+  answers `unchanged` for a tip it already deployed.
 - **Bus.** Each deploy takes an advisory `deploy` lease, with start and end events, and
   `deploy listen` answers each request with a `deploy-result` note.
-- **A device registered with `gate` refuses** to run or listen (exit 11).
+- **Only a deploy device deploys:** a device must be in the pool with `deploy` and without
+  `gate`, or it refuses to run or listen (exit 11).
 - `deploy run` exits with the deploy command's own code, or 2 refused, 3 held, 4 fenced, 6
-  store, 7 not a target, 8 policy off, 9 not approved, 10 not the tip, 11 a gate device, 12
-  checkout, 124 time limit; `--json` gives the verdict.
+  store, 7 not a target, 8 policy off, 9 not approved, 10 not the tip, 11 not a deploy device,
+  12 checkout, 124 stopped after the grace; `--json` gives the verdict. `--wait-min` must be a
+  number above 0.
 
 ## Fleet
 

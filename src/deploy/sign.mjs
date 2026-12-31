@@ -10,9 +10,13 @@
 // By default only `sk-` keys in allowed_signers count. Without a security key, a signed
 // decision is a convention, not a control: an agent that can read the private key can sign.
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+/** A signature's identity, for a device to remember which approvals it has used. */
+export const sigHash = (signature) => crypto.createHash('sha256').update(String(signature ?? '')).digest('hex');
 
 export const NAMESPACE = Object.freeze({ approval: 'tracegate-deploy-approval', policy: 'tracegate-deploy-policy' });
 const sshKeygen = () => process.env.TRACEGATE_SSH_KEYGEN || 'ssh-keygen';
@@ -29,11 +33,43 @@ export function sign(payload, namespace, keyFile) {
   return r.stdout;
 }
 
-/** The allowed_signers lines that count: `sk-` keys only, unless `allowSoftwareKeys`. */
+const KEY_TYPES = new Set(['ssh-ed25519', 'ssh-rsa', 'ssh-dss', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521',
+  'sk-ssh-ed25519@openssh.com', 'sk-ecdsa-sha2-nistp256@openssh.com']);
+
+/** Split an allowed_signers line into words, keeping "quoted strings" (an option's value) whole. */
+function words(line) {
+  const out = []; let cur = ''; let quoted = false; let any = false;
+  for (const ch of line) {
+    if (ch === '"') { quoted = !quoted; cur += ch; any = true; continue; }
+    if (!quoted && /\s/.test(ch)) { if (any) { out.push(cur); cur = ''; any = false; } continue; }
+    cur += ch; any = true;
+  }
+  if (quoted) return null; // an unterminated quote: not a line ssh-keygen would read either
+  if (any) out.push(cur);
+  return out;
+}
+
+/** The key type of one allowed_signers line (`principals [options] keytype key [comment]`),
+ * read from its position, never from a word that merely looks like one: a principal named
+ * `sk-david` is a principal. Null when the line has no valid key type there. */
+export function signerKeyType(line) {
+  const w = words(line);
+  if (!w || w.length < 3) return null;
+  // w[0] is the principals. w[1] is the key type, or the options with the type after them.
+  if (KEY_TYPES.has(w[1])) return w[2] ? w[1] : null;
+  if (w.length >= 4 && KEY_TYPES.has(w[2])) return w[2];
+  return null;
+}
+
+/** The allowed_signers lines that count: `sk-` keys only, unless `allowSoftwareKeys`.
+ * A certificate authority line (`cert-authority`) never counts: it would admit any key it signs. */
 export function signerLines(text, { allowSoftwareKeys = false } = {}) {
   return text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).filter((l) => {
-    const type = l.split(/\s+/).find((w) => /^(ssh-|sk-|ecdsa-)/.test(w));
-    return type && (allowSoftwareKeys || type.startsWith('sk-'));
+    const type = signerKeyType(l);
+    if (!type) return false;
+    const w = words(l);
+    if (w[1] !== type && /(^|,)cert-authority(,|$)/.test(w[1])) return false;
+    return allowSoftwareKeys || type.startsWith('sk-');
   });
 }
 

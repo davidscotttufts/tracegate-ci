@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EX, RoleError } from '../role/index.mjs';
 import { applyMachineEnv, configPath, loadDeployConfig } from './config.mjs';
+import { deviceMode } from './state.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'cli.mjs');
 const VALUED = new Set(['sha', 'wait-min', 'to', 'key', 'reason', 'ttl', 'user']);
@@ -34,21 +35,28 @@ function words(argv) {
 /** `argv` is everything after `deploy`; `rest` is what followed a bare `--`. */
 export async function deployCli(argv, o, rest = []) {
   const [sub, ...w] = words(argv);
+  // Numeric flags: a number above zero, or a refusal (never NaN read as "no wait").
+  for (const k of ['wait-min']) {
+    if (o[k] === undefined) continue;
+    const n = Number(o[k]);
+    if (o[k] === true || !Number.isFinite(n) || n <= 0) { console.error(`tracegate deploy: --${k} must be a number above 0 (got ${JSON.stringify(o[k])})`); return 2; }
+  }
+  const waitMin = o['wait-min'] === undefined ? 0 : Number(o['wait-min']);
   // On a deploy device, its own store, bus and name apply to every subcommand.
   try { applyMachineEnv(loadDeployConfig({ required: false })); } catch { /* run/doctor report it */ }
   try {
     if (sub === 'run') {
       if (!w[0]) { console.error(USAGE); return 2; }
       const { runDeploy } = await import('./run.mjs');
-      const r = await runDeploy(w[0], { sha: o.sha && o.sha !== true ? String(o.sha) : null, args: rest, waitMin: o['wait-min'] === undefined ? 0 : Number(o['wait-min']) });
+      const r = await runDeploy(w[0], { sha: o.sha && o.sha !== true ? String(o.sha) : null, args: rest, waitMin });
       if (o.json) console.log(JSON.stringify(r, null, 2));
       else console.error(`tracegate deploy: ${r.project} ${r.verdict}${r.commit ? ` ${r.commit.slice(0, 12)}` : ''} (exit ${r.exitCode})${r.why ? `: ${r.why}` : ''}`);
       return r.exitCode;
     }
     if (sub === 'listen') {
       const l = await import('./listen.mjs');
-      if (o['print-unit']) { console.log(l.systemdUnit({ cli: CLI, user: o.user && o.user !== true ? o.user : undefined, config: configPath() })); return 0; }
-      return await l.listen(o);
+      if (o['print-unit']) { console.log(l.systemdUnit({ cli: CLI, user: o.user && o.user !== true ? o.user : undefined, config: configPath(), cfg: loadDeployConfig({ required: false }) })); return 0; }
+      return await l.listen({ ...o, waitMin });
     }
     if (sub === 'doctor') return (await import('./doctor.mjs')).doctor(w[0], o);
     if (sub === 'request') { const e = (await import('./listen.mjs')).request(w[0], o); console.log(`tracegate deploy: asked ${e.to} to look at ${w[0]}'s tip (a request, never an approval)`); return 0; }
@@ -58,7 +66,7 @@ export async function deployCli(argv, o, rest = []) {
       const cfg = loadDeployConfig({ required: false });
       const names = w[1] ? [w[1]] : Object.keys(p.projects).sort();
       const rows = names.map((n) => ({ project: n, stored: p.projects[n]?.mode ?? null, by: p.projects[n]?.updatedBy ?? null, at: p.projects[n]?.updatedAt ?? null,
-        ...(cfg ? { here: pol.modeOf(p, n, cfg.trust) } : {}) }));
+        ...(cfg ? { here: deviceMode(cfg, n, p) } : {}) }));
       if (o.json) console.log(JSON.stringify(rows, null, 2));
       else if (!rows.length) console.log(`no deploy policy is set: every project is ${pol.DEFAULT_MODE}`);
       else for (const r of rows) console.log(`${r.project.padEnd(20)} ${String(r.stored ?? pol.DEFAULT_MODE).padEnd(5)} ${r.by ? `set by ${r.by} at ${r.at}` : '(default)'}${r.here ? `; on this device: ${r.here.mode}${r.here.why ? ` (${r.here.why})` : ''}` : ''}`);

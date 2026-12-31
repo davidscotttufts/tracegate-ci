@@ -21,8 +21,8 @@ hands those credentials to every PR. So:
 
 | Rule | Enforced where |
 |---|---|
-| `tracegate deploy run` and `deploy listen` refuse on a device the pool registers with `gate` (exit 11) | `src/deploy/run.mjs` `gateCapable`, `src/deploy/listen.mjs` |
-| `deploy doctor` fails a device with `gate`, or without `deploy` | `src/deploy/doctor.mjs` |
+| `tracegate deploy run` and `deploy listen` run only on a device the pool registers with `deploy` and without `gate`; a device missing from the pool is refused too (exit 11) | `src/deploy/run.mjs` `poolAllows`, `src/deploy/listen.mjs` |
+| `deploy doctor` fails a device with `gate`, without `deploy`, or not in the pool | `src/deploy/doctor.mjs` |
 | The deploy device never builds anything but the fetched tip of `<remote>/<base>` | `src/deploy/run.mjs` |
 | The remote gate worker (`tracegate remote`, `src/remote/`) still never deploys | unchanged; its payload and policy pin are untouched |
 
@@ -41,8 +41,30 @@ Give gates and deploys separate machines. A laptop that gates and deploys with t
 
 The tip is checked twice: right after the fetch, and again after the install steps, right
 before the command. If `main` moved in between, the run stops (exit 10) and says to run again.
-The command runs with `TRACEGATE_ROLE_EPOCH`, so the deploy's own `tracegate role check`
-fences its traffic shift (a takeover or a target change stops it there).
+The command runs with `TRACEGATE_ROLE_EPOCH` and `OPENWOP_DEPLOY_ROLE=deployer:<project>`
+(the name openwop-app's `scripts/lib/deploy-role.sh` checks), so the deploy's own
+`tracegate role check` fences its traffic shift (a takeover or a target change stops it there).
+That script only warns when `tracegate` is not on its PATH, so `deploy doctor` fails then.
+
+The policy is read and verified again after the install, right before the command: a project
+turned off while the deploy prepared stops there (exit 8) and releases the role.
+
+## Stopping a deploy
+
+A deploy may be mid-canary when it is told to stop. Killing it there leaves a half-shifted
+release, so neither a stop signal nor the time limit kills it:
+
+- the command runs in its own process group;
+- SIGTERM or SIGINT to `deploy run` (or to `deploy listen`, which systemd sends on a stop), or
+  `maxMin` passing, starts a grace period of `stopGraceMin` (default 30, set it to at least
+  the canary's length). The deploy may finish or roll back in that time;
+- only when the grace runs out is the group stopped (SIGTERM, then SIGKILL); `deploy run`
+  exits 124;
+- the role is released only after every process in the group has exited.
+
+`deploy listen --print-unit` writes `KillMode=mixed` (systemd signals the listener, not the
+deploy's group) and a `TimeoutStopSec` of the longest `maxMin + stopGraceMin` plus 5 minutes,
+so systemd's own SIGKILL never comes first.
 
 ## Policy: off, ask, auto
 
@@ -54,7 +76,18 @@ The policy for each project lives in the role store under `@deploy-policy`, besi
   `tracegate deploy approve <project> <sha>`. The approval names that exact commit and an
   expiry, and the deploy it allows uses it up. If `main` moved after the approval, the run
   stops and names both commits: an approval of A never deploys B.
-- **auto**: a deploy runs once role and target allow it.
+- **auto**: a deploy runs once role and target allow it. A request from the bus for a tip
+  this device already deployed successfully is answered `unchanged` and deploys nothing.
+
+What the device remembers lives in its own `stateDir` (never the shared store, which other
+machines write):
+
+- the newest signed policy time it accepted per project. An older signed entry put back in
+  the store is a rollback and counts as off; an entry that vanishes after one was accepted
+  is off too;
+- each approval signature it used. `usedAt` in the store is outside the signature, so
+  deleting it does not make a used approval valid again here;
+- the last tip it deployed per project, and the bus events it has read.
 
 ## Why signatures, and what they do and don't prove
 
@@ -86,12 +119,20 @@ A request carries a project name and nothing else: no commit, no arguments, no p
 approval. It means "look at the tip now". A note with anything more is ignored. Approvals
 never travel on the bus.
 
+The listener lists event names once per pass and reads only names it has not seen, so a
+`gs://` bus with thousands of events costs one listing and a read per new event. Several
+requests for one project in a pass are one deploy, answered to each requester. On its first
+start on a device it skips what is already on the bus (unless `--catch-up`); a restart
+answers what came while it was down.
+
 ## Exit codes of `deploy run`
 
 0 deployed · the deploy command's own code when it fails · 2 refused (usage, arguments,
 config) · 3 skipped: `deployer:<project>` held by another device · 4 fenced · 6 role store
 unreachable · 7 skipped: not a deploy target · 8 policy off · 9 not approved · 10 not the tip
-(or the tip moved) · 11 a gate device · 12 checkout problem · 124 the command's time limit.
+(or the tip moved) · 11 not a deploy device (not in the pool, no `deploy`, or `gate`) · 12
+checkout problem · 124 the deploy was stopped after its time limit or a stop signal plus the
+grace. `deploy listen` answers `unchanged` (exit 0) for a tip already deployed here.
 `--json` prints the outcome with its `verdict`, so a script can tell a deploy command's
 exit 3 from a skip.
 
