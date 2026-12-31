@@ -99,6 +99,7 @@ tgr_write_worker_json() {
       GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", LANG: "C.UTF-8", ...JSON.parse(e.GENV || "{}") };
     const { normalizeGateSpec } = await import(`${e.INSTALL}/result.mjs`);
     const config = { root: `${h}/gate/jobs`, spoolRoot: `${h}/gate/spool`, runnerRoot: `${h}/gate/runner`, logRoot: `${h}/gate/logs`,
+      cacheRoot: `${h}/gate/cache`,
       trust: { runnerId: e.RUNNER_ID, policySha256: e.POLICY }, node: e.NODE, installDir: e.INSTALL, launcher: e.LAUNCH,
       timing: { maxMs: Number(e.MAXMIN) * 60000 }, env, gate: normalizeGateSpec(JSON.parse(e.GATE)) };
     process.stdout.write(JSON.stringify(config, null, 1) + "\n");' > "$TGR_ETC/worker.json"

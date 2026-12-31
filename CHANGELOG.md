@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`tracegate remote` sends only what the worker is missing.** It first asks whether the worker is
+  free and which commits it has. A busy worker is now a fallback before any upload, and a later
+  submission leaves out the history the worker already verified. Every rebuild is still hashed in
+  full, and a cache that fails is dropped and replaced by one full upload.
+- **Small remote jobs:** `tracegate remote job <name> <file>…` runs a command from the new
+  `remote.jobs` on the listed files. The verdict is `passed` or `failed` and can never be accepted as
+  a gate.
+- **The policy pin changes.** Provision each worker again and update each controller together.
+
 ## 0.16.1 (2026-12-30)
 
 - **`tracegate remote` waits up to 60 s for one SSH connection** (it was 15 s), and 90 s for the

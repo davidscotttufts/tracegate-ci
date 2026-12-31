@@ -16,13 +16,16 @@ import { constants } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { normalizeGateSpec, sha256 } from './result.mjs';
+import { gateOnly, jobSpec, sha256 } from './result.mjs';
 
 const [configPath, requestPath, repo, out] = process.argv.slice(2);
 if (!configPath || !requestPath || !repo || !out) { console.error('usage: gate.mjs <worker.json> <request.json> <checkout> <artifacts-dir>'); process.exit(2); }
-const spec = normalizeGateSpec(JSON.parse(readFileSync(configPath, 'utf8')).gate);
+const configured = JSON.parse(readFileSync(configPath, 'utf8')).gate;
 const requestBytes = readFileSync(requestPath);
 const request = JSON.parse(requestBytes.toString('utf8'));
+// A small job runs its own configured steps, with the request's files as arguments.
+const job = request.job ?? null;
+const spec = job ? jobSpec(configured, job) : gateOnly(configured);
 // The log is written plain while the gate runs, then gzipped into the artifact: a
 // full gate can log ~250 MB, which outran a relay on fetch.
 const logPath = join(out, 'gate.log');
@@ -31,10 +34,10 @@ const say = (text) => { writeFileSync(log, `${new Date().toISOString()} ${text}\
 const git = (args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
 const clean = () => git(['status', '--porcelain=v1', '--untracked-files=all']) === '';
 
-function step({ run, cwd }) {
-  say(`▶ ${run} (in ${cwd})`);
+function step({ run, cwd }, files = []) {
+  say(`▶ ${run} (in ${cwd})${files.length ? ` files: ${files.join(' ')}` : ''}`);
   return new Promise((resolve) => {
-    const child = spawn('/bin/sh', ['-c', run], { cwd: join(repo, cwd), stdio: ['ignore', log, log], env: process.env });
+    const child = spawn('/bin/sh', ['-c', run, 'sh', ...files], { cwd: join(repo, cwd), stdio: ['ignore', log, log], env: process.env });
     child.once('error', (error) => { say(`spawn failed: ${error.code}`); resolve(127); });
     child.once('exit', (code, signal) => resolve(code ?? 128 + (constants.signals[signal] ?? 0)));
   });
@@ -43,14 +46,18 @@ function step({ run, cwd }) {
 const startedAt = new Date().toISOString();
 const treeBefore = git(['rev-parse', 'HEAD^{tree}']).trim();
 const dirtyBefore = !clean();
-say(`remote gate ${request.id} commit ${request.commit} node ${process.versions.node}`);
+say(`remote ${job ? `job ${job.name}` : 'gate'} ${request.id} commit ${request.commit} node ${process.versions.node}`);
 
 let exitCode = 0;
+// A test runner given one good name and one bad one passes on the good one alone.
+for (const f of job?.files ?? []) {
+  if (!existsSync(join(repo, spec.command.cwd, f))) { say(`no such file in this commit: ${f}`); exitCode = 1; }
+}
 for (const s of spec.install) if (exitCode === 0) exitCode = await step(s);
 let gateDurationMs = 0;
 if (exitCode === 0) {
   const t0 = performance.now();
-  exitCode = await step(spec.command);
+  exitCode = await step(spec.command, job?.files);
   gateDurationMs = Math.max(1, Math.floor(performance.now() - t0));
 }
 
@@ -74,6 +81,7 @@ const result = {
   version: 1, id: request.id, requestSha256: sha256(requestBytes),
   ...Object.fromEntries(['runnerId', 'policySha256', 'commit', 'base', 'baseRef', 'refsSha256', 'bundleSha256'].map((k) => [k, request[k]])),
   treeBefore, treeAfter, dirtyBefore, dirtyAfter, exitCode,
+  ...(job ? { job } : {}),
   nodeVersion: process.versions.node, gate: spec, gateDurationMs, startedAt, finishedAt,
   artifacts: { gateLog: digest('gate.log.gz'), evidence: digest('evidence.json') },
 };

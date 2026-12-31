@@ -11,15 +11,16 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { acceptRemoteGateResult } from './accept.mjs';
 import { receiveRemoteGateFrame, remoteGateFrame } from './frame.mjs';
+import { jobSpec } from './result.mjs';
 import { prepareRemoteGateSource, privateRoot } from './source.mjs';
 import { CONNECT_TIMEOUT_S, remoteGateSshPlan } from './ssh.mjs';
 
-export const WORKER_EXIT = Object.freeze({ ok: 0, refused: 65, busy: 75, ssh: 255 });
+export const WORKER_EXIT = Object.freeze({ ok: 0, refused: 65, stale: 66, busy: 75, ssh: 255 });
 const TERMINAL = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
 const WORKER_FAULT_EXITS = new Set([70, 124]);
 
@@ -96,6 +97,23 @@ export async function remoteGateControl({ connect, requestBytes, operation, spoo
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+/** Ask the worker whether it is free and which commits it already has. */
+export async function remoteGateOffer({ connect, trust, spoolRoot }) {
+  const dir = mkdtempSync(join(privateRoot(spoolRoot), 'offer-'));
+  try {
+    const path = join(dir, 'offer.json');
+    writeFileSync(path, JSON.stringify({ version: 1, runnerId: trust.runnerId, policySha256: trust.policySha256 }), { mode: 0o600 });
+    const got = await exchange(connect, remoteGateFrame('offer', { 'offer.json': path }), 'answer', spoolRoot);
+    if (!got.frame) return { code: got.code, reason: got.reason };
+    try {
+      const a = JSON.parse(readFileSync(got.frame.paths['answer.json'], 'utf8'));
+      assert(a?.version === 1 && typeof a.busy === 'boolean' && Array.isArray(a.haves)
+        && a.haves.every(h => typeof h === 'string' && /^[a-f0-9]{40}$/.test(h)), 'worker answer');
+      return { code: got.code, busy: a.busy, haves: a.haves };
+    } finally { rmSync(got.frame.work, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 const fallback = (reason, extra = {}) => ({ verdict: 'fallback', reason, ...extra });
 
 /** Gate `commit` on the worker. `base` is the refreshed commit it builds on, and
@@ -103,17 +121,37 @@ const fallback = (reason, extra = {}) => ({ verdict: 'fallback', reason, ...extr
  * the worker's reported gate must equal; `requireNode` and `validateEvidence` are
  * optional local checks (result.mjs). `home` is the local git HOME used by the
  * acceptance re-inspection. `onRequest(requestBytes)` lets a caller keep the
- * request bytes, the only thing that can later ask for status or cancel. */
-export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, workRoot, connect, gate,
+ * request bytes, the only thing that can later ask for status or cancel.
+ * `job` ({ name, files }) runs one of the gate spec's small jobs instead. Its verdict is
+ * `passed` or `failed`, never green or red: it is not a gate and nothing may merge on it. */
+export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, workRoot, connect, gate, job = null,
   requireNode = null, validateEvidence = null, onRequest = () => {},
   pollMs = 30_000, maxMs = 3 * 3600_000, maxUnreachablePolls = 10, logDir = null, log = () => {} }) {
   const spoolRoot = privateRoot(workRoot);
-  let prepared;
-  try { prepared = prepareRemoteGateSource({ repo, outputRoot: spoolRoot, commit, base, baseRef, trust }); }
+  if (job) {
+    try {
+      const { command } = jobSpec(gate, job);
+      for (const f of job.files) assert(existsSync(join(repo, command.cwd, f)), `no such file: ${f}`);
+    } catch (error) { return fallback(`job refused: ${error.message}`); }
+  }
+  let prepared; let requestBytes; let id;
+  const prepare = haves => {
+    if (prepared) rmSync(prepared.work, { recursive: true, force: true });
+    prepared = null;
+    prepared = prepareRemoteGateSource({ repo, outputRoot: spoolRoot, commit, base, baseRef, trust, haves, job });
+    ({ requestBytes } = prepared);
+    id = JSON.parse(requestBytes.toString('utf8')).id;
+    log(`sending ${(statSync(prepared.bundlePath).size / 1048576).toFixed(1)} MB`);
+    try { onRequest(requestBytes); } catch { /* bookkeeping only */ }
+  };
+  // Ask before building or sending anything: a busy worker costs one round trip.
+  let offer;
+  try { offer = await remoteGateOffer({ connect, trust, spoolRoot }); }
+  catch (error) { return fallback('controller error', { detail: String(error.message) }); }
+  if (offer.code !== WORKER_EXIT.ok) return fallback(offer.code === WORKER_EXIT.ssh ? 'ssh failed' : 'worker refused', { detail: offer.reason });
+  if (offer.busy) return fallback('worker busy');
+  try { prepare(offer.haves); }
   catch (error) { return fallback(error.code === 'PARTIAL_CLONE' ? `candidate not snapshot-able: ${error.message}` : 'candidate not snapshot-able', { detail: String(error.message) }); }
-  const { requestBytes } = prepared;
-  const id = JSON.parse(requestBytes.toString('utf8')).id;
-  try { onRequest(requestBytes); } catch { /* bookkeeping only */ }
   // Best effort: never leave a job of ours running on the worker after we fall back.
   // A job the worker has not admitted yet cannot be cancelled (the journal only
   // knows admitted jobs); it runs to its own time limit and reads as busy.
@@ -140,9 +178,15 @@ export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, 
   try {
     // The worker replies only after rebuilding and verifying the candidate, which
     // takes minutes for a full-history bundle: wait up to the receiver's maximum.
-    const sent = await exchange(connect, remoteGateFrame('source', {
+    const send = () => exchange(connect, remoteGateFrame('source', {
       'request.json': join(prepared.work, 'request.json'), 'refs.manifest': join(prepared.work, 'refs.manifest'),
       'source.bundle': prepared.bundlePath }), 'status', spoolRoot, { idleTimeoutMs: 600_000 });
+    let sent = await send();
+    if (sent.code === WORKER_EXIT.stale) {
+      log('the worker could not build on what it had; sending everything');
+      prepare([]);
+      sent = await send();
+    }
     if (sent.code === WORKER_EXIT.busy) return fallback('worker busy', { id });
     let status;
     if (sent.frame) status = readStatus(sent.frame);
@@ -187,7 +231,7 @@ export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, 
     // 70 and 124 are the worker's own faults (publication refused, its time limit),
     // not the candidate's: gate locally rather than report a red nobody earned.
     if (status.state === 'failed' && WORKER_FAULT_EXITS.has(status.exitCode)) return fallback(`remote worker fault (exit ${status.exitCode})`, { id, status });
-    if (status.state === 'failed') { const log = await keepLog(); return { verdict: 'red', id, reason: 'remote gate failed', status, log, ...(logError ? { logError } : {}) }; }
+    if (status.state === 'failed') { const log = await keepLog(); return { verdict: job ? 'failed' : 'red', id, reason: job ? 'remote job failed' : 'remote gate failed', status, log, ...(logError ? { logError } : {}) }; }
     if (status.state !== 'completed') { const log = await keepLog(); return fallback(`remote gate ${status.state}`, { id, status, log, ...(logError ? { logError } : {}) }); }
     // A completed job's artifacts are immutable, so a failed fetch is retried
     // before it becomes a fallback: one dropped transfer through a relay once
@@ -202,12 +246,12 @@ export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, 
     if (fetched.code !== WORKER_EXIT.ok) return fallback('fetch failed', { id, detail: fetched.reason });
     try {
       const p = fetched.frame.paths;
-      const accepted = acceptRemoteGateResult({ repo, home, requestBytes, trust, gate, requireNode, validateEvidence,
+      const accepted = acceptRemoteGateResult({ repo, home, requestBytes, trust, gate, job, requireNode, validateEvidence,
         resultBytes: readFileSync(p['result.json']), gateLog: readFileSync(p['gate.log.gz']),
         evidenceBytes: readFileSync(p['evidence.json']),
         authenticatedHostKey: fetched.authenticatedHostKey });
       const log = keepFetchedLog(p['gate.log.gz']);
-      return { verdict: 'green', id, accepted, log, ...(logError ? { logError } : {}) };
+      return { verdict: job ? 'passed' : 'green', id, accepted, log, ...(logError ? { logError } : {}) };
     } catch (error) {
       const log = keepFetchedLog(fetched.frame.paths['gate.log.gz']);
       return fallback('remote evidence refused', { id, detail: String(error.message), log, ...(logError ? { logError } : {}) });
@@ -215,5 +259,5 @@ export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, 
   } catch (error) {
     await abandon();
     return fallback('controller error', { id, detail: String(error.message) });
-  } finally { rmSync(prepared.work, { recursive: true, force: true }); }
+  } finally { if (prepared) rmSync(prepared.work, { recursive: true, force: true }); }
 }
