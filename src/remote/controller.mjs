@@ -17,7 +17,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { acceptRemoteGateResult } from './accept.mjs';
 import { receiveRemoteGateFrame, remoteGateFrame } from './frame.mjs';
 import { prepareRemoteGateSource, privateRoot } from './source.mjs';
-import { remoteGateSshPlan } from './ssh.mjs';
+import { CONNECT_TIMEOUT_S, remoteGateSshPlan } from './ssh.mjs';
 
 export const WORKER_EXIT = Object.freeze({ ok: 0, refused: 65, busy: 75, ssh: 255 });
 const TERMINAL = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
@@ -43,7 +43,9 @@ export function sshConnector({ trust, privateDir }) {
   };
 }
 
-async function exchange(connect, chunks, kind, spoolRoot, { idleTimeoutMs = 15_000 } = {}) {
+// The wait for a reply starts when ssh is spawned, so it covers the connection too.
+export const REPLY_IDLE_MS = CONNECT_TIMEOUT_S * 1000 + 30_000;
+async function exchange(connect, chunks, kind, spoolRoot, { idleTimeoutMs = REPLY_IDLE_MS } = {}) {
   const conn = connect();
   conn.stdin.on('error', () => {}); // a worker that exits early closes the pipe
   // A worker or ssh that exits mid-upload closes the pipe, and 'drain' then never

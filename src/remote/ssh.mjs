@@ -37,6 +37,11 @@ export function pinnedHostKey(publicHostKey) {
   return `SHA256:${createHash('sha256').update(blob).digest('base64').replace(/=+$/, '')}`;
 }
 
+/** One connection's bound, key exchange included. Through a relay on a busy machine a
+ * healthy connection has taken 23 s, so 15 s refused a worker that was fine. The
+ * caller's own deadline (the reach bound) still ends the whole attempt. */
+export const CONNECT_TIMEOUT_S = 60;
+
 /** Build argv for spawn/execFile with shell:false. The caller must write exactly
  * knownHostsBytes to a new private file (0600, private directory) and retain it
  * until SSH exits. A plan's pin is NOT an authenticatedHostKey observation.
@@ -69,7 +74,7 @@ export function remoteGateSshPlan(trust, knownHostsFile) {
     IdentitiesOnly: 'yes', IdentityFile: trust.identityFile, IdentityAgent: 'none', AddKeysToAgent: 'no',
     PasswordAuthentication: 'no', KbdInteractiveAuthentication: 'no',
     GSSAPIAuthentication: 'no', PreferredAuthentications: 'publickey',
-    ConnectionAttempts: '1', ConnectTimeout: '15', ServerAliveInterval: '15',
+    ConnectionAttempts: '1', ConnectTimeout: String(CONNECT_TIMEOUT_S), ServerAliveInterval: '15',
     ServerAliveCountMax: '3', SendEnv: '-*',
   };
   return {

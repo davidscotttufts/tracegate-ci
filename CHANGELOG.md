@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.16.1 (2026-12-30)
+
+- **`tracegate remote` waits up to 60 s for one SSH connection** (it was 15 s), and 90 s for the
+  first reply. A relay on a busy machine can need more than 15 s. The bound for the whole
+  attempt (`startBoundMs`, or 30 s for a static host) is unchanged.
+
 ## 0.16.0 (2026-12-30)
 
 - **`tracegate remote run` ends when the worker or ssh exits during the source upload.** The
