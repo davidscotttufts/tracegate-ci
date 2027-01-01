@@ -333,8 +333,10 @@ tracegate role check deployer --epoch "$TRACEGATE_ROLE_EPOCH"      # right befor
 - **Deploy devices.** `tracegate deploy run <project>` deploys on the machine it runs on: the
   fetched tip of the project's base branch, with that machine's configured command and an
   allowlist of arguments, holding `deployer:<project>`. A per-project policy (`off` by default,
-  `ask`, `auto`) and commit-bound approvals are signed by a person's security key and verified
-  on the device; `deploy listen` serves requests from the bus, which are never approvals. A
+  `ask`, `auto`) and commit-bound approvals are signed by a person's SSH key (a security key by
+  default) and verified on the device against its own signer lists, so a device's owner can be
+  the only one whose approvals count there (`policySigners`, `approvalSigners`,
+  `deploy policy cosign`); `deploy listen` serves requests from the bus, which are never approvals. A
   deploy device is never a gate worker. See [Deploy devices](docs/guide.md#deploy-devices).
 
 ## Unattended deploy machines: sign-ins

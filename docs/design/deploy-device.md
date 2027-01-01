@@ -126,6 +126,24 @@ The Claude Code hook (`hooks/lease-guard.mjs`) also blocks agents from running
 `deploy policy set` and `deploy approve`, as it does `silence allow`. That catches honest
 mistakes early; the signature is the control.
 
+## Whose signature counts on which device
+
+Each device decides who it trusts, in its own `deploy.json`:
+
+- `deployers.allowedSigners`: the default list for both kinds of decision.
+- `deployers.policySigners`: who may set a project's mode on this device (optional).
+- `deployers.approvalSigners`: whose approvals this device accepts (optional).
+
+A device owned by someone else can keep `auto` and approvals on their machine to themselves,
+while a shared tower accepts several people.
+
+One policy entry serves every device. A second person adds their signature to it with
+`tracegate deploy policy cosign <project>`. The signature is over the same payload, so it
+changes nothing about the entry's mode. The entry counts on a device when its signature or any
+co-signature verifies there. Setting a new mode makes a new payload and drops every
+co-signature, so a co-signer's trust never carries over to a mode they did not sign. The hook
+blocks agents from co-signing, as it does `policy set`.
+
 ## Requests on the bus are never approvals
 
 `tracegate deploy request <project> --to <device>` writes a bus note `deploy-request <project>`.
