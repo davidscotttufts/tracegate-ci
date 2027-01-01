@@ -47,7 +47,8 @@ for (const f of files) {
   if (!existsSync(file)) { results.push({ f, code: 'missing', s: 0 }); continue; }
   console.log(`\n━━ ${f} ━━`);
   const t = Date.now();
-  const r = spawnSync(process.execPath, [file], { stdio: 'inherit', env: process.env });
+  // A developer's own ~/.config/tracegate/accounts.json must not change which account the fakes see.
+  const r = spawnSync(process.execPath, [file], { stdio: 'inherit', env: { ...process.env, TRACEGATE_ACCOUNTS: process.env.TRACEGATE_ACCOUNTS || 'off' } });
   results.push({ f, code: r.status ?? r.signal ?? 'killed', s: (Date.now() - t) / 1000 });
 }
 

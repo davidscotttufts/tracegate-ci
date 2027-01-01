@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Each bucket runs as the account this machine names for it.** A machine-local
+  `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
+  `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,
+  sync) then runs with that identity instead of gcloud's active account. A malformed file makes
+  the bus unavailable; it never falls back to the default account.
+- **`tracegate bus doctor`** tests each bucket this machine uses as the account it resolves to
+  (a token, without prompting) and reads the bus. `deploy doctor` gains an `identity:<bucket>`
+  row for the bus and the role store.
+- A brand-new bus on Cloud Storage with no events read as `unavailable` ("matched no objects");
+  it now reads as empty. Bus and role-store errors quote gcloud's `ERROR` line, not the
+  suggested command printed after it.
+
 ## 0.18.0 (2027-01-01)
 
 - **Deploy devices: `tracegate deploy`.** `deploy run <project>` deploys ON the machine it runs

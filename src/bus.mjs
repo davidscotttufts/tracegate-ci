@@ -23,11 +23,14 @@
 //                                   (TRACEGATE_GCLOUD names another binary)
 //   "bus": "/shared/dir"            a directory: a shared disk, and every test
 //   TRACEGATE_BUS=<url>|off         overrides the config
+// Each bucket runs as the account ~/.config/tracegate/accounts.json names for it (src/accounts.mjs);
+// `tracegate bus doctor` tests each one.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ctx, resolveHost } from './config.mjs';
-import { gcloudSync } from './gcloud.mjs';
+import { checkIdentity, gcloudSync } from './gcloud.mjs';
+import { bucketOf, loadAccounts } from './accounts.mjs';
 
 export const KINDS = ['gate', 'train', 'deploy', 'release', 'note'];
 // About twice each kind's typical length, so a slow run is not read as stale.
@@ -113,8 +116,9 @@ function gcsStore(url, deadline) {
     if (r.error) throw new Error(r.error.code === 'ENOENT' ? `${bin} not found` : r.error.code === 'ETIMEDOUT' ? 'timed out' : r.error.message);
     return r;
   };
-  const why = (r) => (r.stderr || r.stdout || `exit ${r.status}`).trim().split('\n').pop().slice(0, 200);
-  const notFound = (r) => /not ?found|404|No URLs matched|does not exist/i.test(r.stderr || '');
+  // gcloud's ERROR line says what failed; the lines after it are often only a suggested command.
+  const why = (r) => { const l = (r.stderr || r.stdout || `exit ${r.status}`).trim().split('\n'); return (l.find((x) => /^ERROR/.test(x)) ?? l.pop()).slice(0, 200); };
+  const notFound = (r) => /not ?found|404|No URLs matched|matched no objects|does not exist/i.test(r.stderr || '');
   const obj = `${base}/state.json`;
   return {
     read() {
@@ -319,5 +323,30 @@ export function bus(sub, o) {
   if (sub === 'release') { const r = release(o._id, o); if (!r.ok) return fail(r); console.log(`tracegate bus: ${r.released ? 'released' : 'no such live lease;'} ${o._id}`); return 0; }
   if (sub === 'note') { const r = note(o); if (!r.ok) { if (/refused|required/.test(r.why)) { console.error(`tracegate bus: ${r.why}`); return 2; } return fail(r); } console.log('tracegate bus: note sent'); return 0; }
   if (sub === 'warn') { for (const w of warnings()) console.log(w); return 0; }
-  throw new Error('bus: status [--json] [--n 10] | claim --kind gate|train|deploy|release [--lane l] [--pr a,b] [--lease-min m] [--note t] | release <id> [--result r] | note --text t [--to session|host|*] | warn');
+  if (sub === 'doctor') return busDoctor(o);
+  throw new Error('bus: status [--json] [--n 10] | claim --kind gate|train|deploy|release [--lane l] [--pr a,b] [--lease-min m] [--note t] | release <id> [--result r] | note --text t [--to session|host|*] | warn | doctor [--json]');
+}
+
+/** `tracegate bus doctor`: each bucket this machine uses (the bus, the role store, and every bucket
+ *  accounts.json names), the account it runs as, whether that account can get a token, and a read of
+ *  the bus. Unlike every other bus verb it exits 1 on a problem: it is asked for, never in a gate. */
+export function busDoctor(o = {}) {
+  const rows = []; const say = (level, check, detail) => rows.push({ level, check, detail });
+  const url = busUrl();
+  let store = null; try { store = process.env.TRACEGATE_ROLES_STORE || ctx().roles?.store || null; } catch { /* outside a repo */ }
+  let named = [];
+  try { named = Object.keys(loadAccounts({ fresh: true })).filter((b) => b !== '*'); say('ok', 'accounts', Object.keys(loadAccounts()).length ? `${Object.keys(loadAccounts()).length} entr${Object.keys(loadAccounts()).length === 1 ? 'y' : 'ies'}` : 'no accounts.json: every bucket runs as gcloud\'s active account'); }
+  catch (e) { say('fail', 'accounts', e.message); }
+  const buckets = [...new Set([bucketOf(url), bucketOf(store), ...named].filter(Boolean))];
+  for (const b of buckets) {
+    const r = checkIdentity(`gs://${b}`);
+    const uses = [b === bucketOf(url) && 'bus', b === bucketOf(store) && 'role store', named.includes(b) && !(b === bucketOf(url) || b === bucketOf(store)) && 'accounts.json'].filter(Boolean).join(', ');
+    say(r.ok ? 'ok' : 'fail', `identity:${b}`, `${r.line} [${uses}]`);
+  }
+  if (!url) say('warn', 'bus', 'no bus configured ("bus" in tracegate.config.json, or TRACEGATE_BUS)');
+  else { const st = busStatus({ n: 1 }); say(st.ok ? 'ok' : 'fail', 'bus', st.ok ? `${url}: ${st.leases.length} lease(s) read` : `${url}: unavailable (${st.why})`); }
+  const failed = rows.filter((r) => r.level === 'fail').length;
+  if (o.json) console.log(JSON.stringify({ ok: !failed, checks: rows }, null, 2));
+  else { for (const r of rows) console.log(`  ${r.level === 'ok' ? '✓' : r.level === 'warn' ? '!' : '✗'} ${r.check.padEnd(28)} ${r.detail}`); console.log(failed ? `bus doctor: ${failed} problem(s)` : 'bus doctor: ready'); }
+  return failed ? 1 : 0;
 }
