@@ -810,8 +810,8 @@ each machine has its own credentials:
 ```json
 {
   "buckets": {
-    "my-bucket":  { "account": "bus-writer@my-project.iam.gserviceaccount.com" },
-    "old-bucket": { "impersonate": "deployer@my-project.iam.gserviceaccount.com" },
+    "my-bucket":  { "account": "bus-writer@my-project.example.com" },
+    "old-bucket": { "impersonate": "deployer@my-project.example.com" },
     "*":          { "account": "me@example.com" }
   }
 }

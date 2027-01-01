@@ -10,8 +10,8 @@
 //   ~/.config/tracegate/accounts.json, or the file TRACEGATE_ACCOUNTS names ("off" ignores it)
 //   {
 //     "buckets": {
-//       "tracegate-pool":          { "account": "bus-writer@proj.iam.gserviceaccount.com" },
-//       "old-release-queue":       { "impersonate": "deployer@proj.iam.gserviceaccount.com" },
+//       "tracegate-pool":          { "account": "bus-writer@proj.example.com" },
+//       "old-release-queue":       { "impersonate": "deployer@proj.example.com" },
 //       "*":                       { "account": "me@example.com" }
 //     }
 //   }

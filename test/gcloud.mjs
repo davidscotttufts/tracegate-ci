@@ -35,22 +35,22 @@ process.env.TRACEGATE_ACCOUNTS = 'off'; // not the developer's own file
 
 // ── accounts.json: which identity each bucket runs as (field note 1) ───────────
 {
-  const m = parseAccounts(JSON.stringify({ buckets: { 'pool-b': { account: 'bus@p.iam.gserviceaccount.com' }, 'old-b': { impersonate: 'dep@p.iam.gserviceaccount.com' }, '*': { account: 'me@example.com' } } }));
+  const m = parseAccounts(JSON.stringify({ buckets: { 'pool-b': { account: 'bus@p.example.com' }, 'old-b': { impersonate: 'dep@p.example.com' }, '*': { account: 'me@example.com' } } }));
   check('accounts: a bucket, an impersonation and a default all parse', m['pool-b'].account && m['old-b'].impersonate && m['*'].account);
   const bad = (o) => { try { parseAccounts(JSON.stringify(o)); return null; } catch (e) { return e.message; } };
-  check('accounts: a gs:// URL is not a bucket name', /not a bucket name/.test(bad({ buckets: { 'gs://pool-b': { account: 'a@b.co' } } }) ?? ''));
-  check('accounts: both account and impersonate is refused', /exactly one/.test(bad({ buckets: { 'pool-b': { account: 'a@b.co', impersonate: 'c@d.co' } } }) ?? ''));
+  check('accounts: a gs:// URL is not a bucket name', /not a bucket name/.test(bad({ buckets: { 'gs://pool-b': { account: 'a@b.test' } } }) ?? '')); // leak-check: allow (a fake bucket)
+  check('accounts: both account and impersonate is refused', /exactly one/.test(bad({ buckets: { 'pool-b': { account: 'a@b.test', impersonate: 'c@d.test' } } }) ?? ''));
   check('accounts: an account that is not an email (a flag, say) is refused', /email/.test(bad({ buckets: { 'pool-b': { account: '--configuration=x' } } }) ?? ''));
   check('accounts: not JSON is refused', /not JSON/.test((() => { try { parseAccounts('{'); } catch (e) { return e.message; } })() ?? ''));
-  const f = path.join(tmp, 'accounts.json'); fs.writeFileSync(f, JSON.stringify({ buckets: { 'pool-b': { account: 'bus@p.iam.gserviceaccount.com' }, 'old-b': { impersonate: 'dep@p.iam.gserviceaccount.com' } } }));
+  const f = path.join(tmp, 'accounts.json'); fs.writeFileSync(f, JSON.stringify({ buckets: { 'pool-b': { account: 'bus@p.example.com' }, 'old-b': { impersonate: 'dep@p.example.com' } } }));
   const env = { TRACEGATE_ACCOUNTS: f, fresh: true };
   const o = { env, fresh: true };
-  check('accounts: a call on a named bucket gets --account', withIdentity(['storage', 'cat', 'gs://pool-b/bus/state.json#3'], o).at(-1) === '--account=bus@p.iam.gserviceaccount.com'); // leak-check: allow (a fake bucket)
-  check('accounts: an impersonated bucket gets --impersonate-service-account', withIdentity(['storage', 'ls', 'gs://old-b/events/'], o).at(-1) === '--impersonate-service-account=dep@p.iam.gserviceaccount.com'); // leak-check: allow (a fake bucket)
+  check('accounts: a call on a named bucket gets --account', withIdentity(['storage', 'cat', 'gs://pool-b/bus/state.json#3'], o).at(-1) === '--account=bus@p.example.com'); // leak-check: allow (a fake bucket)
+  check('accounts: an impersonated bucket gets --impersonate-service-account', withIdentity(['storage', 'ls', 'gs://old-b/events/'], o).at(-1) === '--impersonate-service-account=dep@p.example.com'); // leak-check: allow (a fake bucket)
   check('accounts: a bucket with no entry and no "*" is unchanged (gcloud\'s active account)', withIdentity(['storage', 'ls', 'gs://other-b/x'], o).length === 3); // leak-check: allow (a fake bucket)
-  check('accounts: a caller that chose an account keeps it', withIdentity(['storage', 'ls', 'gs://pool-b/x', '--account=z@y.co'], o).filter((x) => x.startsWith('--account')).length === 1); // leak-check: allow (a fake bucket)
+  check('accounts: a caller that chose an account keeps it', withIdentity(['storage', 'ls', 'gs://pool-b/x', '--account=z@y.test'], o).filter((x) => x.startsWith('--account')).length === 1); // leak-check: allow (a fake bucket)
   check('accounts: no file means no change', withIdentity(['storage', 'ls', 'gs://pool-b/x'], { env: { TRACEGATE_ACCOUNTS: path.join(tmp, 'none.json') }, fresh: true }).length === 3); // leak-check: allow (a fake bucket)
-  fs.writeFileSync(f, JSON.stringify({ buckets: { 'pool-b': { account: 'bus@p.iam.gserviceaccount.com' }, '*': { account: 'me@example.com' } } }));
+  fs.writeFileSync(f, JSON.stringify({ buckets: { 'pool-b': { account: 'bus@p.example.com' }, '*': { account: 'me@example.com' } } }));
   check('accounts: "*" covers a bucket with no entry of its own', identityFor('gs://other-b/x', o).account === 'me@example.com' && identityFor('gs://pool-b', o).from === 'pool-b'); // leak-check: allow (a fake bucket)
   loadAccounts({ env: { TRACEGATE_ACCOUNTS: 'off' }, fresh: true });
 }
@@ -102,13 +102,13 @@ process.env[pathKey] = `${bin}${path.delimiter}${process.env[pathKey]}`;
   check('the bus: a brand-new bucket with no events reads as empty, not unavailable', s.ok && s.leases.length === 0 && s.events.length === 0, JSON.stringify(s));
   // Every Cloud Storage call runs as the bucket's account from accounts.json.
   const f = path.join(tmp, 'accounts.json'); const log = path.join(tmp, 'calls.log');
-  fs.writeFileSync(f, JSON.stringify({ buckets: { 'tg-test': { account: 'bus@p.iam.gserviceaccount.com' } } }));
+  fs.writeFileSync(f, JSON.stringify({ buckets: { 'tg-test': { account: 'bus@p.example.com' } } }));
   process.env.TRACEGATE_ACCOUNTS = f; loadAccounts({ fresh: true }); fs.rmSync(log, { force: true });
   const c = B.claim({ kind: 'gate' });
   const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((x) => x[0] === 'storage');
-  check('accounts: every bus call on the bucket runs as its named account', c.ok && calls.length > 2 && calls.every((x) => x.includes('--account=bus@p.iam.gserviceaccount.com')), JSON.stringify(calls.slice(0, 3)));
+  check('accounts: every bus call on the bucket runs as its named account', c.ok && calls.length > 2 && calls.every((x) => x.includes('--account=bus@p.example.com')), JSON.stringify(calls.slice(0, 3)));
   const ok = checkIdentity('gs://tg-test/bus'); // leak-check: allow (a fake bucket)
-  check('doctor: a named account with a token passes, and says which account', ok.ok && /tg-test as bus@p\.iam/.test(ok.line), ok.line);
+  check('doctor: a named account with a token passes, and says which account', ok.ok && /tg-test as bus@p\.example\.com/.test(ok.line), ok.line);
   fs.writeFileSync(f, JSON.stringify({ buckets: { 'tg-test': { account: 'expired@example.com' } } })); loadAccounts({ fresh: true });
   const no = checkIdentity('gs://tg-test/bus'); // leak-check: allow (a fake bucket)
   check('doctor: an expired sign-in fails without prompting, names the account and the fix', !no.ok && /expired@example\.com/.test(no.line) && /cannot prompt/.test(no.line) && /gcloud auth login expired@example\.com/.test(no.line), no.line);
