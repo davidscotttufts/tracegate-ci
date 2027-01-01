@@ -71,8 +71,8 @@ export function gcloudRunner(deadline) {
 export function gcsStore(url, run) {
   const base = url.replace(/\/+$/, '');
   const obj = (role) => `${base}/roles/${encodeRole(role)}.json`;
-  const why = (r) => (r.stderr || r.stdout || `exit ${r.status}`).trim().split('\n').pop().slice(0, 200);
-  const notFound = (r) => /not ?found|404|No URLs matched|does not exist/i.test(r.stderr || '');
+  const why = (r) => { const l = (r.stderr || r.stdout || `exit ${r.status}`).trim().split('\n'); return (l.find((x) => /^ERROR/.test(x)) ?? l.pop()).slice(0, 200); }; // gcloud's ERROR line, not a suggested command after it
+  const notFound = (r) => /not ?found|404|No URLs matched|matched no objects|does not exist/i.test(r.stderr || '');
   const store = {
     kind: 'gs',
     read(role) {
@@ -116,7 +116,7 @@ export function gitStore(remote, prefix = 'refs/tracegate/roles', { deadline = D
     if (r.error) throw new Error(r.error.code === 'ETIMEDOUT' ? 'timed out' : r.error.message);
     return r;
   };
-  const why = (r) => (r.stderr || r.stdout || `exit ${r.status}`).trim().split('\n').pop().slice(0, 200);
+  const why = (r) => { const l = (r.stderr || r.stdout || `exit ${r.status}`).trim().split('\n'); return (l.find((x) => /^ERROR/.test(x)) ?? l.pop()).slice(0, 200); }; // gcloud's ERROR line, not a suggested command after it
   return {
     kind: 'git',
     read(role) {

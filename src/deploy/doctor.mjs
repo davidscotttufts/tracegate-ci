@@ -13,10 +13,14 @@
 //   policy     each project's mode as this device verifies it (unsigned counts as off)
 //   signers    the allowed_signers file exists and holds a security-key (sk-) signer
 //   identity   the cloud identity deploys run as (gcloud's active account), when gcloud exists
+//   identity:<bucket>  each bucket the bus and role store use, the account it resolves to
+//              (~/.config/tracegate/accounts.json, else gcloud's active one), and a token for it
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as busApi from '../bus.mjs';
+import { bucketOf } from '../accounts.mjs';
+import { checkIdentity } from '../gcloud.mjs';
 import { guardStore, settings, status as roleStatus, storeOf } from '../role/index.mjs';
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, loadDeployConfig } from './config.mjs';
@@ -97,6 +101,14 @@ export function doctor(project, o = {}) {
   const b = busApi.busStatus({ n: 1 });
   if (b.ok) say('ok', 'bus', b.url);
   else say(b.why === 'off' ? 'warn' : 'fail', 'bus', b.why === 'off' ? 'no bus configured: `deploy listen` and the start/end events need one' : `unavailable: ${b.why}`);
+  // Each bucket as the identity it really runs as: the default account passing proves nothing
+  // about a bucket that names another (field note 1).
+  let storeUrl = null; try { storeUrl = settings().url; } catch { /* reported above */ }
+  const urls = [busApi.busUrl(), storeUrl].filter((u) => bucketOf(u));
+  for (const bkt of [...new Set(urls.map(bucketOf))]) {
+    const r = checkIdentity(`gs://${bkt}`);
+    say(r.ok ? 'ok' : 'fail', `identity:${bkt}`, r.line);
+  }
 
   if (!cfg.trust.allowedSigners) say('warn', 'signers', 'no deployers.allowedSigners: every project is off or unapproved here');
   else {

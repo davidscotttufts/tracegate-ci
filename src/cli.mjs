@@ -102,7 +102,7 @@ const USAGE = `usage: tracegate <command> [options]
                                        cost, Red Reader and Conductor scores, from the logs
   sync    [--remote <[user@]host:/abs/ledger>]
   bus     status [--json] | claim --kind gate|train|deploy|release [--lane l] [--pr a,b] [--lease-min m]
-          | release <id> [--result r] | note --text t [--to session|host|*] | warn
+          | release <id> [--result r] | note --text t [--to session|host|*] | warn | doctor [--json]
                                        the release bus: what OTHER machines are gating or
                                        deploying, from a shared store ("bus": "gs://…" or a
                                        directory). Advisory: it warns, never waits or refuses

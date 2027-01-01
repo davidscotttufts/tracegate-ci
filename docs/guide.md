@@ -798,6 +798,37 @@ can read:
 - `tracegate bus status` shows both machines. Agents use the `bus_status` tool.
 - `tracegate sync --remote gs://my-bucket/ledger` shares the ledger the same way.
 
+### Which account each bucket uses
+
+By default every Cloud Storage call runs as gcloud's active account. On a laptop that is
+usually a person's sign-in. When it expires, the bus goes quiet: every call fails with
+"cannot prompt during non-interactive execution". To avoid that, each machine can name the
+account it uses for each bucket in its own `~/.config/tracegate/accounts.json` (or the file
+`TRACEGATE_ACCOUNTS` names). The file lives on the machine, not in the repository, because
+each machine has its own credentials:
+
+```json
+{
+  "buckets": {
+    "my-bucket":  { "account": "bus-writer@my-project.example.com" },
+    "old-bucket": { "impersonate": "deployer@my-project.example.com" },
+    "*":          { "account": "me@example.com" }
+  }
+}
+```
+
+- `account` picks one of gcloud's stored credentials: a service-account key activated once
+  with `gcloud auth activate-service-account --key-file …`, or a person's sign-in.
+- `impersonate` mints short-lived tokens for a service account. The active account then
+  needs `roles/iam.serviceAccountTokenCreator` on it.
+- A bucket with no entry, and no `"*"`, still uses the active account.
+- A malformed file makes the bus unavailable. It never falls back to the default account.
+
+`tracegate bus doctor` lists each bucket this machine uses: the bus, the role store and every
+bucket in `accounts.json`. For each one it shows the account it runs as, asks gcloud for a
+token as that account, and reads the bus. It exits 1 on any problem. `tracegate deploy doctor`
+runs the same check for the bus and the role store.
+
 GCS goes through the `gcloud` CLI and its login. A directory path works too, for a shared
 disk or for testing. `TRACEGATE_BUS=<store>|off` overrides the config.
 
