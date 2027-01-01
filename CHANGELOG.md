@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+- **Deploy devices: `tracegate deploy`.** `deploy run <project>` deploys ON the machine it runs
+  on (the tower of a release line): it fetches the project's base from its real remote, checks the
+  tip out clean and detached, runs the install steps and the command from that machine's own
+  `deploy.json`, and checks the tip again before the command. Arguments are an exact allowlist;
+  `--no-canary`, `--allow-unverified-live` and `--skip-certify` are always refused. It claims
+  `deployer:<project>` (exit 3 or 7: skipped), runs the command with `TRACEGATE_ROLE_EPOCH` for its
+  own `role check`, and posts start and end to the bus.
+- **Deploy policy per project:** `off` (the default), `ask` or `auto`, in the role store beside
+  the deploy targets. `deploy policy set` and `deploy approve <project> <sha>` sign with
+  `ssh-keygen -Y sign`; the device verifies against its own allowed signers, security-key (`sk-`)
+  signers only by default. An approval names one commit, expires, and is used once: if main moves
+  after it, the run stops. Without a security key, approval is a convention, not a control.
+- **`deploy listen`** serves `deploy request <project> --to <device>` notes from the bus (a request
+  names a project and nothing else, and is never an approval); `--print-unit` writes its systemd
+  unit. **`deploy doctor`** checks the remote, the command, Node, the bus, the role store, the
+  signers and the cloud identity.
+- **A deploy device never gates:** `deploy run` and `deploy listen` run only on a device the pool
+  registers with `deploy` and without `gate` (docs/design/deploy-device.md). `src/remote/` is unchanged (same policy pin).
+- **Deploy devices, hardened after review:** the listener reads only bus events it has not seen
+  (one listing per pass, so a large `gs://` bus no longer times it out), merges requests per
+  project and does not redeploy a tip this device already deployed. The device keeps, in its own
+  `stateDir`, the newest policy it accepted (an older one put back is a rollback: off; a vanished
+  one is off) and the approvals it used (deleting `usedAt` does not revive one). `allowed_signers`
+  key types are read by position, so a principal named `sk-…` is not a security key. A stop or
+  the time limit never kills a deploy mid-canary: it runs in its own process group, gets
+  `stopGraceMin` to finish or roll back, and the role is released only after the group exits;
+  the systemd unit's stop timeout covers that. A device must be in the pool with `deploy` and
+  without `gate` (doctor fails otherwise). The command gets `OPENWOP_DEPLOY_ROLE`, doctor fails
+  when `tracegate` is not on its PATH, the policy is checked again right before the command, and
+  `--wait-min` must be a number above 0.
+- **Deploy devices, second review:** the listener records each project's signed policy on every
+  poll (an unseen `off` can't be rolled back), retries an event whose read failed instead of
+  dropping it, answers `expired` for a request older than `requestMaxAgeMin` (default 60) and
+  saves its first-start state only after a listing succeeded. A damaged state file makes run and
+  listen refuse (exit 13) instead of reading as empty. A stop before the deploy command starts
+  ends the run (exit 14); install steps get `installMaxMin`, which the unit's stop timeout now
+  includes. A tip whose deploy failed on this device is answered `failed-before` on request until
+  a person runs `deploy run` by hand or a newer tip arrives.
+- **Deploy exit 75 is "refused for now"** (the bus is away, or the same-target wait hit its cap):
+  `retry-later`, never a failed tip or a deploy; a listener request stays retryable until it
+  expires. Runs `deploy listen` starts set `OPENWOP_DEPLOY_UNATTENDED=1` (openwop-app ADR 0991
+  D9); a hand `deploy run` does not, and `deploy.json` cannot set it. `deploy doctor` reports it.
+- The Claude Code hook blocks agents from `deploy policy set` and `deploy approve`.
+- The bus names this machine by its host name outside a repository too (it said `host`).
+
 ## 0.17.1 (2026-12-31)
 
 - **The shared bus, roles and `tracegate sync` can start gcloud on Windows**, where it is

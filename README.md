@@ -330,6 +330,12 @@ tracegate role check deployer --epoch "$TRACEGATE_ROLE_EPOCH"      # right befor
   device can claim `deployer:<project>`. See [Deploy targets](docs/guide.md#deploy-targets).
 - **Holding a role is never an approval.** It decides which machine deploys, never whether
   something may be deployed. Approvals stay with the people and scripts that give them.
+- **Deploy devices.** `tracegate deploy run <project>` deploys on the machine it runs on: the
+  fetched tip of the project's base branch, with that machine's configured command and an
+  allowlist of arguments, holding `deployer:<project>`. A per-project policy (`off` by default,
+  `ask`, `auto`) and commit-bound approvals are signed by a person's security key and verified
+  on the device; `deploy listen` serves requests from the bus, which are never approvals. A
+  deploy device is never a gate worker. See [Deploy devices](docs/guide.md#deploy-devices).
 
 ## Unattended deploy machines: sign-ins
 

@@ -1,0 +1,124 @@
+// `tracegate deploy doctor [<project>]`: is this machine ready to be a deploy device?
+// Read-only: it fetches nothing into a checkout's branches, claims nothing, writes nothing.
+//
+//   config     deploy.json loads; the device name
+//   pool       this device is registered with `deploy` and without `gate` (never gates)
+//   node       Node >= 22, and `requireNode` when set
+//   git        each project's checkout is a clone, and its remote answers (`git ls-remote`)
+//   command    each project's deploy command is installed (its program is on PATH, or the
+//              script it names exists at the remote tip)
+//   fence      `tracegate` is on the PATH the deploy command gets, so its `role check` runs
+//   bus        the release bus is reachable (listen and the start/end events need it)
+//   roles      the role store is reachable, and who holds deployer:<project>
+//   policy     each project's mode as this device verifies it (unsigned counts as off)
+//   signers    the allowed_signers file exists and holds a security-key (sk-) signer
+//   identity   the cloud identity deploys run as (gcloud's active account), when gcloud exists
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import * as busApi from '../bus.mjs';
+import { guardStore, settings, status as roleStatus, storeOf } from '../role/index.mjs';
+import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
+import { applyMachineEnv, loadDeployConfig } from './config.mjs';
+import { readPolicy } from './policy.mjs';
+import { UNATTENDED_ENV } from './run.mjs';
+import { deviceMode, stateProblem } from './state.mjs';
+import { signerLines } from './sign.mjs';
+
+export function doctor(project, o = {}) {
+  const rows = [];
+  const say = (level, what, detail) => { rows.push({ level, what, detail }); if (!o.json) console.log(`  ${level === 'ok' ? '✓' : level === 'warn' ? '!' : '✗'} ${what}${detail ? ` — ${detail}` : ''}`); };
+  let cfg;
+  try { cfg = loadDeployConfig(); } catch (e) { say('fail', 'config', e.message); return finish(rows, o); }
+  applyMachineEnv(cfg);
+  const host = settings().host;
+  say('ok', 'config', `${cfg.file}; device ${host}`);
+  say('ok', 'unattended', `a run \`deploy listen\` starts sets ${UNATTENDED_ENV}=1 (unattended: under openwop-app ADR 0991 D9 it refuses when the bus is away); a hand \`deploy run\` ${process.env[UNATTENDED_ENV] ? `gets ${UNATTENDED_ENV}=${process.env[UNATTENDED_ENV]} from this environment` : 'does not set it'}`);
+  { const bad = stateProblem(cfg);
+    if (bad) say('fail', 'state', bad.message); else say('ok', 'state', cfg.stateDir); }
+
+  const v = process.versions.node;
+  if (Number(v.split('.')[0]) < 22) say('fail', 'node', `${v}: Node 22 or later`);
+  else if (cfg.requireNode && !new RegExp(cfg.requireNode).test(`v${v}`)) say('fail', 'node', `v${v} does not match requireNode ${cfg.requireNode}`);
+  else say('ok', 'node', `v${v}`);
+
+  let st = null;
+  try {
+    st = storeOf({}, settings());
+    const pool = normalizePool(guardStore(() => st.read(POOL_KEY)).data);
+    const dev = deviceOf(pool, host);
+    if (!dev) say('fail', 'pool', `${host} is not in the pool: \`tracegate pool join --capabilities deploy\` (never gate)`);
+    else if (dev.capabilities?.includes('gate')) say('fail', 'pool', `${host} has the gate capability: a deploy device never runs pull-request code (\`tracegate pool device set ${host} --capabilities deploy\`)`);
+    else if (!dev.capabilities?.includes('deploy')) say('fail', 'pool', `${host} lacks the deploy capability`);
+    else say('ok', 'pool', `${host}: ${dev.capabilities.join(', ')}`);
+  } catch (e) { say('fail', 'roles', `role store unreachable: ${e.message}`); st = null; }
+
+  const names = project ? [project] : Object.keys(cfg.projects);
+  for (const n of names) {
+    const p = cfg.projects[n];
+    if (!p) { say('fail', n, 'not configured on this device'); continue; }
+    const g = (args) => spawnSync('git', ['-C', p.checkout, ...args], { encoding: 'utf8', timeout: 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    if (g(['rev-parse', '--git-dir']).status !== 0) { say('fail', `${n}: git`, `${p.checkout} is not a clone`); continue; }
+    const ls = g(['ls-remote', '--exit-code', p.remote, `refs/heads/${p.base}`]);
+    const tip = ls.status === 0 ? ls.stdout.split(/\s/)[0] : null;
+    if (tip) say('ok', `${n}: git`, `${p.remote}/${p.base} at ${tip.slice(0, 12)}`);
+    else say('fail', `${n}: git`, `${p.remote} does not answer for ${p.base}: ${(ls.stderr || '').trim().split('\n').pop() ?? ''}`);
+    const words = p.command.run.trim().split(/\s+/);
+    const prog = words[0];
+    const onPath = prog.includes('/') ? fs.existsSync(path.resolve(p.checkout, p.command.cwd, prog)) : spawnSync('/bin/sh', ['-c', `command -v "$1"`, 'sh', prog]).status === 0;
+    const script = /^(bash|sh|node)$/.test(prog) && words[1] && !words[1].startsWith('-') ? words[1] : null;
+    let scriptOk = true;
+    // The remote's tip may not be fetched here yet (doctor never fetches): then the script is
+    // checked in the last fetched tip, and the detail says which commit was looked at.
+    let at = tip;
+    if (tip && g(['cat-file', '-e', `${tip}^{commit}`]).status !== 0) at = g(['rev-parse', '--verify', '-q', `refs/remotes/${p.remote}/${p.base}^{commit}`]).stdout.trim() || null;
+    if (script && at) scriptOk = g(['cat-file', '-e', `${at}:${path.posix.join(p.command.cwd === '.' ? '' : p.command.cwd, script)}`]).status === 0;
+    if (!onPath) say('fail', `${n}: command`, `${prog} is not installed`);
+    else if (!scriptOk) say('fail', `${n}: command`, `${script} is not in ${at.slice(0, 12)}${at !== tip ? ' (the last fetched tip; the remote tip is not fetched yet)' : ''}`);
+    else say('ok', `${n}: command`, `${p.command.run} (args allowed: ${p.args.join(', ') || 'none'})`);
+    // The deploy's own role fence (openwop-app scripts/lib/deploy-role.sh) runs
+    // `tracegate role check`. Since openwop-app #8375 it fails closed under an epoch when the
+    // CLI is missing, so without it on the command's PATH every deploy stops before the shift.
+    const cmdEnv = { ...process.env, ...p.env };
+    const tg = spawnSync('/bin/sh', ['-c', 'command -v tracegate'], { encoding: 'utf8', env: cmdEnv });
+    if (tg.status === 0 && tg.stdout.trim()) say('ok', `${n}: fence`, `the deploy's PATH has the tracegate CLI: ${tg.stdout.trim()}`);
+    else say('fail', `${n}: fence`, `the PATH the deploy command gets has no tracegate CLI (${cmdEnv.PATH ?? ''}): its \`role check\` cannot run, so the deploy stops before its traffic shift. Install tracegate-ci globally, or set PATH in projects.${n}.env`);
+    if (st) {
+      try {
+        const r = roleStatus(`deployer:${n}`, { store: st });
+        say('ok', `${n}: role`, r.record?.holder ? `deployer:${n} held by ${r.record.holder.host} at epoch ${r.record.epoch}${r.live ? '' : ' (expired)'}` : `deployer:${n} is free`);
+        if (r.deployTarget?.thisDevice && !r.deployTarget.thisDevice.ok) say('fail', `${n}: target`, r.deployTarget.thisDevice.why);
+        const m = deviceMode(cfg, n, readPolicy({ store: st }));
+        say(m.mode === 'off' ? 'warn' : 'ok', `${n}: policy`, m.mode === 'off' ? m.why ?? 'off' : `${m.mode} (signed by ${m.by})`);
+      } catch (e) { say('fail', `${n}: role`, e.message); }
+    }
+  }
+
+  const b = busApi.busStatus({ n: 1 });
+  if (b.ok) say('ok', 'bus', b.url);
+  else say(b.why === 'off' ? 'warn' : 'fail', 'bus', b.why === 'off' ? 'no bus configured: `deploy listen` and the start/end events need one' : `unavailable: ${b.why}`);
+
+  if (!cfg.trust.allowedSigners) say('warn', 'signers', 'no deployers.allowedSigners: every project is off or unapproved here');
+  else {
+    try {
+      const all = signerLines(fs.readFileSync(cfg.trust.allowedSigners, 'utf8'), { allowSoftwareKeys: true });
+      const sk = signerLines(fs.readFileSync(cfg.trust.allowedSigners, 'utf8'));
+      if (!sk.length && !cfg.trust.allowSoftwareKeys) say('fail', 'signers', `${cfg.trust.allowedSigners} has no security-key (sk-) signer`);
+      else say(cfg.trust.allowSoftwareKeys ? 'warn' : 'ok', 'signers', `${all.length} signer(s)${cfg.trust.allowSoftwareKeys ? '; software keys allowed: approval is a convention, not a control' : ', security keys only'}`);
+    } catch (e) { say('fail', 'signers', e.message); }
+  }
+
+  const gcloud = process.env.TRACEGATE_GCLOUD || 'gcloud';
+  const id = spawnSync(gcloud, ['auth', 'list', '--filter=status:ACTIVE', '--format=value(account)'], { encoding: 'utf8', timeout: 30_000 });
+  if (id.error?.code === 'ENOENT') say('warn', 'identity', 'gcloud is not installed (skip if this device deploys nowhere on Google Cloud)');
+  else if (id.status === 0 && id.stdout.trim()) say('ok', 'identity', id.stdout.trim().split('\n')[0]);
+  else say('fail', 'identity', 'no active gcloud account (on a VM: its service account; check the access scopes)');
+  return finish(rows, o);
+}
+
+function finish(rows, o) {
+  const failed = rows.filter((r) => r.level === 'fail').length;
+  if (o.json) console.log(JSON.stringify({ ok: !failed, checks: rows }, null, 2));
+  else console.log(failed ? `deploy doctor: ${failed} problem(s)` : 'deploy doctor: ready');
+  return failed ? 1 : 0;
+}

@@ -26,7 +26,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ctx } from './config.mjs';
+import { ctx, resolveHost } from './config.mjs';
 import { gcloudSync } from './gcloud.mjs';
 
 export const KINDS = ['gate', 'train', 'deploy', 'release', 'note'];
@@ -49,7 +49,8 @@ export function busUrl() {
 }
 
 const timeoutMs = () => Number(process.env.TRACEGATE_BUS_TIMEOUT_MS) || 10_000;
-const hostName = () => { try { return ctx().host; } catch { return 'host'; } };
+// Outside a repository (a deploy device's listener), the host is still this machine's name.
+const hostName = () => { try { return ctx().host; } catch { return resolveHost(process.env).host; } };
 const session = () => process.env.TRACEGATE_SESSION || process.env.CLAUDE_CODE_SESSION_ID || '';
 const stamp = (t = new Date()) => t.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 const eventName = () => `${stamp()}-${hostName()}-${crypto.randomBytes(3).toString('hex')}.json`;
@@ -89,6 +90,12 @@ function dirStore(root) {
     events(n) {
       let names = []; try { names = fs.readdirSync(ev).filter((f) => f.endsWith('.json')).sort(); } catch { return []; }
       return names.slice(-n).map((f) => { try { return JSON.parse(fs.readFileSync(path.join(ev, f), 'utf8')); } catch { return null; } }).filter(Boolean);
+    },
+    eventNames() { try { return fs.readdirSync(ev).filter((f) => f.endsWith('.json')).sort(); } catch { return []; } },
+    // { data } read; { bad } read but not JSON (skip it); { failed } not read (try again).
+    readEvent(name) {
+      let text; try { text = fs.readFileSync(path.join(ev, path.basename(name)), 'utf8'); } catch (e) { return { failed: e.code || e.message }; }
+      try { return { data: JSON.parse(text) }; } catch { return { bad: 'not JSON' }; }
     },
   };
 }
@@ -135,13 +142,24 @@ function gcsStore(url, deadline) {
       return l.stdout.split('\n').map((s) => s.trim()).filter((s) => s.endsWith('.json')).sort().slice(-n)
         .map((u) => { const c = g(['storage', 'cat', u]); try { return c.status === 0 ? JSON.parse(c.stdout) : null; } catch { return null; } }).filter(Boolean);
     },
+    // One listing, names only: a reader that remembers what it has read fetches just the new ones.
+    eventNames() {
+      const l = g(['storage', 'ls', `${base}/events/`]);
+      if (l.status !== 0) { if (notFound(l)) return []; throw new Error(why(l)); }
+      return l.stdout.split('\n').map((s) => s.trim()).filter((s) => s.endsWith('.json')).map((u) => u.slice(u.lastIndexOf('/') + 1)).sort();
+    },
+    readEvent(name) {
+      const c = g(['storage', 'cat', `${base}/events/${path.basename(name)}`]);
+      if (c.status !== 0) return { failed: why(c) };
+      try { return { data: JSON.parse(c.stdout) }; } catch { return { bad: 'not JSON' }; }
+    },
   };
 }
 
-function open() {
+function open({ ms = timeoutMs() } = {}) {
   const url = busUrl();
   if (!url) return null;
-  const deadline = Date.now() + timeoutMs();
+  const deadline = Date.now() + ms;
   let store;
   if (url.startsWith('gs://')) store = gcsStore(url, deadline);
   else {
@@ -153,9 +171,9 @@ function open() {
 }
 
 /** Run `fn` against the store. Never throws: every failure is { ok: false, why }. */
-function guarded(fn) {
+function guarded(fn, opts) {
   let b;
-  try { b = open(); } catch (e) { return { ok: false, why: e.message }; }
+  try { b = open(opts); } catch (e) { return { ok: false, why: e.message }; }
   if (!b) return { ok: false, why: 'off' };
   try { return { ok: true, ...fn(b) }; } catch (e) { return { ok: false, why: e.message || String(e) }; }
 }
@@ -244,6 +262,25 @@ export function busStatus(o = {}) {
     const n = Number(o.n) > 0 ? Number(o.n) : 10;
     return { url: b.url, host, leases, events: b.store.events(n) };
   });
+}
+
+/** Events not in `seen` (a Set of event names), oldest first, at most `max` read per call.
+ *  One listing of names, then one read per NEW name, so a reader that remembers what it
+ *  has seen stays fast on a bus with thousands of events (a deploy listener). `all` is
+ *  every name listed, so a caller can mark them seen without reading them. Each event is
+ *  { name, data } when read, { name, bad } when read but not JSON, or { name, failed } when
+ *  the read itself failed: the caller must leave that one unseen and try it again. */
+export function eventsSince(seen, { max = 25, ms = Math.max(timeoutMs(), 60_000) } = {}) {
+  return guarded((b) => {
+    const all = b.store.eventNames();
+    const fresh = all.filter((n) => !seen.has(n)).slice(0, max);
+    const events = [];
+    for (const name of fresh) {
+      if (Date.now() > b.deadline - 2000) break; // the rest next time
+      events.push({ name, ...b.store.readEvent(name) });
+    }
+    return { all, events };
+  }, { ms });
 }
 
 /** Live leases held by OTHER machines: what a train or deploy should warn about. */

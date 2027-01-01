@@ -1100,6 +1100,96 @@ A deploy script uses it in three steps: `tracegate role claim deployer:<project>
 or 7 means another device deploys it: skip), export the epoch, and run `tracegate role
 check deployer:<project> --epoch N` right before the irreversible step.
 
+## Deploy devices
+
+A deploy device is a machine that deploys and does nothing else: the always-on "tower" of a
+release line, or a cloud VM with a deploy identity. `tracegate deploy` runs ON it. The design,
+and why such a machine never gates, is in [design/deploy-device.md](design/deploy-device.md).
+
+On the device, `~/.config/tracegate/deploy.json` (or `$TRACEGATE_DEPLOY_CONFIG`) says what it
+deploys. It is the device's own file: the commit being deployed never chooses its command.
+
+```json
+{ "device": "tracegate-deploy-1",
+  "rolesStore": "gs://my-bucket/tracegate",
+  "bus": "gs://my-bucket/bus",
+  "deployers": { "allowedSigners": "/etc/tracegate/deployers" },
+  "projects": {
+    "webapp": { "checkout": "/srv/deploy/webapp", "remote": "origin", "base": "main",
+                "install": ["npm ci --no-audit --no-fund"],
+                "command": "bash scripts/deploy.sh",
+                "args": ["--preflight-only", "--backend-only", "--frontend-only"],
+                "keep": ["node_modules", "scripts/deploy.env"],
+                "installMaxMin": 30, "maxMin": 90, "stopGraceMin": 30 } },
+  "requestMaxAgeMin": 60 }
+```
+
+```sh
+# once, on the device
+tracegate pool join --capabilities deploy --kind cloud       # deploy only: never gate
+tracegate deploy doctor                                       # remote, command, Node, bus, role store, signers, identity
+tracegate deploy listen --print-unit | sudo tee /etc/systemd/system/tracegate-deploy.service
+sudo systemctl enable --now tracegate-deploy
+
+# once, from any machine in the pool
+tracegate deploy-target set webapp tracegate-deploy-1 --reason "the tower deploys webapp"
+
+# a person, with a security key (ssh-keygen -t ed25519-sk -f ~/.ssh/id_ed25519_sk)
+tracegate deploy policy set webapp ask            # off (default) | ask | auto; signed
+tracegate deploy approve webapp <40-hex sha>      # under ask: this commit, once, for 2 h (--ttl)
+
+# anyone (or an agent): ask the device to look at the tip
+tracegate deploy request webapp --to tracegate-deploy-1
+
+# on the device, by hand
+tracegate deploy run webapp [--sha <expected tip>] [-- --preflight-only]
+```
+
+- **The commit is the fetched tip.** `deploy run` fetches `<remote>/<base>` in the project's
+  checkout, checks the tip out clean and detached, runs the install steps, fetches again, and
+  runs the command only if the tip has not moved. `--sha` asserts which tip you expect; any
+  other is refused (exit 10).
+- **Arguments** are an exact allowlist per project, passed as separate words. `--no-canary`,
+  `--allow-unverified-live` and `--skip-certify` are refused, and a config that lists them is
+  refused as a whole.
+- **Role and target.** It claims `deployer:<project>` (held elsewhere: exit 3; not a deploy
+  target: exit 7; both are skips), runs the command with `TRACEGATE_ROLE`,
+  `TRACEGATE_ROLE_EPOCH` and `OPENWOP_DEPLOY_ROLE` so the deploy's own `tracegate role check`
+  fences its traffic shift, renews the role while it runs, and releases it after. `deploy
+  doctor` fails when `tracegate` is not on the PATH the command gets.
+- **Stopping.** The command runs in its own process group. A stop signal or `maxMin` passing
+  never kills it mid-canary: it gets `stopGraceMin` (at least the canary's length) to finish or
+  roll back, then its group is stopped (exit 124). A stop before the command starts ends the
+  run there (exit 14). The role is released only after the group has exited, and the printed
+  systemd unit's stop timeout covers `installMaxMin + maxMin + stopGraceMin`.
+- **Policy** per project, in the role store beside the deploy targets: `off` (the default),
+  `ask` (a signed approval of exactly this commit, used once) or `auto`. Policy and approvals
+  are signed with `ssh-keygen -Y sign` and verified on the device against `allowedSigners`;
+  the policy is checked again right before the command. The device remembers the newest
+  policy it accepted (an older one put back counts as off) and every approval it used;
+  only `sk-` (security key) signers count unless `"allowSoftwareKeys": true`. **Without a
+  security key, approval is a convention, not a control.** There is no MCP tool for either,
+  and the Claude Code hook blocks agents from both commands.
+- **Requests** (`deploy request`, a bus note) name a project and nothing else. A request is
+  never an approval, and a note that carries a commit or arguments is ignored. The listener
+  reads only events it has not seen (a failed read is retried), deploys once for several
+  requests of one project, answers `unchanged` for a tip it already deployed, `failed-before`
+  for a tip whose deploy failed here (run `deploy run` by hand to retry it), and `expired` for
+  a request older than `requestMaxAgeMin`. It records every project's signed policy on each
+  poll. A damaged state file makes run and listen refuse (exit 13).
+- **Unattended.** Runs the listener starts get `OPENWOP_DEPLOY_UNATTENDED=1` (openwop-app ADR
+  0991 D9: refuse when the bus is away); a hand `deploy run` does not, unless you pass it.
+- **Exit 75 is "refused for now"**, not a bad commit: `retry-later`, never recorded as a failed
+  tip, and a bus request stays retryable until it expires.
+- **Bus.** Each deploy takes an advisory `deploy` lease, with start and end events, and
+  `deploy listen` answers each request with a `deploy-result` note.
+- **Only a deploy device deploys:** a device must be in the pool with `deploy` and without
+  `gate`, or it refuses to run or listen (exit 11).
+- `deploy run` exits with the deploy command's own code, or 2 refused, 3 held, 4 fenced, 6
+  store, 7 not a target, 8 policy off, 9 not approved, 10 not the tip, 11 not a deploy device,
+  12 checkout, 13 damaged state, 14 stopped before the command, 124 stopped after the grace; `--json` gives the verdict. `--wait-min` must be a
+  number above 0.
+
 ## Fleet
 
 Everything else here works on one repository. The fleet is the view across all of them on
