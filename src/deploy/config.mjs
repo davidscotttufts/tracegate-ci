@@ -60,7 +60,7 @@ function step(s, name) {
 export function normalizeProject(name, p) {
   if (!PROJECT.test(name)) fail(`project name ${JSON.stringify(name)}`);
   if (!isObject(p)) fail(`projects.${name}: an object`);
-  const known = ['checkout', 'remote', 'base', 'install', 'command', 'args', 'keep', 'env', 'maxMin', 'stopGraceMin'];
+  const known = ['checkout', 'remote', 'base', 'install', 'command', 'args', 'keep', 'env', 'maxMin', 'stopGraceMin', 'installMaxMin'];
   for (const k of Object.keys(p)) if (!known.includes(k)) fail(`projects.${name}: unknown key ${k} (known: ${known.join(', ')})`);
   if (typeof p.checkout !== 'string' || !path.isAbsolute(p.checkout)) fail(`projects.${name}.checkout: an absolute path to a clone on this machine`);
   const remote = p.remote ?? 'origin';
@@ -88,7 +88,10 @@ export function normalizeProject(name, p) {
   // finish or roll back before its process group is stopped. At least the canary's length.
   const stopGraceMin = p.stopGraceMin ?? 30;
   if (!(Number.isFinite(stopGraceMin) && stopGraceMin > 0 && stopGraceMin <= 240)) fail(`projects.${name}.stopGraceMin: 1..240 (at least as long as the canary)`);
-  return { name, checkout: p.checkout, remote, base, install, command, args: [...args], keep: [...keep], env: { ...env }, maxMin, stopGraceMin };
+  // The install steps together get this long; then they are stopped (nothing is live yet).
+  const installMaxMin = p.installMaxMin ?? 30;
+  if (!(Number.isFinite(installMaxMin) && installMaxMin > 0 && installMaxMin <= 240)) fail(`projects.${name}.installMaxMin: 1..240`);
+  return { name, checkout: p.checkout, remote, base, install, command, args: [...args], keep: [...keep], env: { ...env }, maxMin, stopGraceMin, installMaxMin };
 }
 
 /** The whole file, checked. Throws DeployConfigError, or returns null when there is none. */
@@ -101,7 +104,7 @@ export function loadDeployConfig({ env = process.env, home = os.homedir(), requi
   let raw;
   try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { fail(`${file}: ${e.message}`); }
   if (!isObject(raw)) fail(`${file}: an object`);
-  const known = ['device', 'rolesStore', 'bus', 'requireNode', 'deployers', 'projects', 'pollSec', 'stateDir'];
+  const known = ['device', 'rolesStore', 'bus', 'requireNode', 'deployers', 'projects', 'pollSec', 'stateDir', 'requestMaxAgeMin'];
   for (const k of Object.keys(raw)) if (!known.includes(k)) fail(`unknown key ${k} (known: ${known.join(', ')})`);
   if (raw.device !== undefined && !(typeof raw.device === 'string' && DEVICE.test(raw.device))) fail('device: letters, digits, . _ - (max 64)');
   for (const k of ['rolesStore', 'bus']) if (raw[k] !== undefined && !(typeof raw[k] === 'string' && raw[k] && !/[\x00-\x1f]/.test(raw[k]))) fail(`${k}: a store URL`);
@@ -116,8 +119,11 @@ export function loadDeployConfig({ env = process.env, home = os.homedir(), requi
   if (d.allowSoftwareKeys !== undefined && typeof d.allowSoftwareKeys !== 'boolean') fail('deployers.allowSoftwareKeys: true or false');
   const pollSec = raw.pollSec ?? 30;
   if (!(Number.isFinite(pollSec) && pollSec >= 1)) fail('pollSec: a number of seconds');
+  // A request older than this (by the event's own time) is answered "expired", never run.
+  const requestMaxAgeMin = raw.requestMaxAgeMin ?? 60;
+  if (!(Number.isFinite(requestMaxAgeMin) && requestMaxAgeMin > 0 && requestMaxAgeMin <= 24 * 60)) fail('requestMaxAgeMin: 1..1440 minutes');
   return { file, device: raw.device ?? null, rolesStore: raw.rolesStore ?? null, bus: raw.bus ?? null,
-    requireNode: raw.requireNode ?? null, projects, pollSec,
+    requireNode: raw.requireNode ?? null, projects, pollSec, requestMaxAgeMin,
     trust: { allowedSigners: d.allowedSigners ?? null, allowSoftwareKeys: d.allowSoftwareKeys === true },
     stateDir: raw.stateDir ?? path.join(home, '.local', 'state', 'tracegate', 'deploy') };
 }

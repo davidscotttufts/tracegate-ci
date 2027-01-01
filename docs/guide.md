@@ -1120,7 +1120,8 @@ deploys. It is the device's own file: the commit being deployed never chooses it
                 "command": "bash scripts/deploy.sh",
                 "args": ["--preflight-only", "--backend-only", "--frontend-only"],
                 "keep": ["node_modules", "scripts/deploy.env"],
-                "maxMin": 90, "stopGraceMin": 30 } } }
+                "installMaxMin": 30, "maxMin": 90, "stopGraceMin": 30 } },
+  "requestMaxAgeMin": 60 }
 ```
 
 ```sh
@@ -1158,8 +1159,9 @@ tracegate deploy run webapp [--sha <expected tip>] [-- --preflight-only]
   doctor` fails when `tracegate` is not on the PATH the command gets.
 - **Stopping.** The command runs in its own process group. A stop signal or `maxMin` passing
   never kills it mid-canary: it gets `stopGraceMin` (at least the canary's length) to finish or
-  roll back, then its group is stopped (exit 124). The role is released only after the group
-  has exited, and the printed systemd unit's stop timeout covers `maxMin + stopGraceMin`.
+  roll back, then its group is stopped (exit 124). A stop before the command starts ends the
+  run there (exit 14). The role is released only after the group has exited, and the printed
+  systemd unit's stop timeout covers `installMaxMin + maxMin + stopGraceMin`.
 - **Policy** per project, in the role store beside the deploy targets: `off` (the default),
   `ask` (a signed approval of exactly this commit, used once) or `auto`. Policy and approvals
   are signed with `ssh-keygen -Y sign` and verified on the device against `allowedSigners`;
@@ -1170,15 +1172,18 @@ tracegate deploy run webapp [--sha <expected tip>] [-- --preflight-only]
   and the Claude Code hook blocks agents from both commands.
 - **Requests** (`deploy request`, a bus note) name a project and nothing else. A request is
   never an approval, and a note that carries a commit or arguments is ignored. The listener
-  reads only events it has not seen, deploys once for several requests of one project, and
-  answers `unchanged` for a tip it already deployed.
+  reads only events it has not seen (a failed read is retried), deploys once for several
+  requests of one project, answers `unchanged` for a tip it already deployed, `failed-before`
+  for a tip whose deploy failed here (run `deploy run` by hand to retry it), and `expired` for
+  a request older than `requestMaxAgeMin`. It records every project's signed policy on each
+  poll. A damaged state file makes run and listen refuse (exit 13).
 - **Bus.** Each deploy takes an advisory `deploy` lease, with start and end events, and
   `deploy listen` answers each request with a `deploy-result` note.
 - **Only a deploy device deploys:** a device must be in the pool with `deploy` and without
   `gate`, or it refuses to run or listen (exit 11).
 - `deploy run` exits with the deploy command's own code, or 2 refused, 3 held, 4 fenced, 6
   store, 7 not a target, 8 policy off, 9 not approved, 10 not the tip, 11 not a deploy device,
-  12 checkout, 124 stopped after the grace; `--json` gives the verdict. `--wait-min` must be a
+  12 checkout, 13 damaged state, 14 stopped before the command, 124 stopped after the grace; `--json` gives the verdict. `--wait-min` must be a
   number above 0.
 
 ## Fleet

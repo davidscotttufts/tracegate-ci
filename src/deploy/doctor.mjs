@@ -21,7 +21,7 @@ import { guardStore, settings, status as roleStatus, storeOf } from '../role/ind
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, loadDeployConfig } from './config.mjs';
 import { readPolicy } from './policy.mjs';
-import { deviceMode } from './state.mjs';
+import { deviceMode, stateProblem } from './state.mjs';
 import { signerLines } from './sign.mjs';
 
 export function doctor(project, o = {}) {
@@ -32,6 +32,8 @@ export function doctor(project, o = {}) {
   applyMachineEnv(cfg);
   const host = settings().host;
   say('ok', 'config', `${cfg.file}; device ${host}`);
+  { const bad = stateProblem(cfg);
+    if (bad) say('fail', 'state', bad.message); else say('ok', 'state', cfg.stateDir); }
 
   const v = process.versions.node;
   if (Number(v.split('.')[0]) < 22) say('fail', 'node', `${v}: Node 22 or later`);
@@ -64,16 +66,21 @@ export function doctor(project, o = {}) {
     const onPath = prog.includes('/') ? fs.existsSync(path.resolve(p.checkout, p.command.cwd, prog)) : spawnSync('/bin/sh', ['-c', `command -v "$1"`, 'sh', prog]).status === 0;
     const script = /^(bash|sh|node)$/.test(prog) && words[1] && !words[1].startsWith('-') ? words[1] : null;
     let scriptOk = true;
-    if (script && tip) scriptOk = g(['cat-file', '-e', `${tip}:${path.posix.join(p.command.cwd === '.' ? '' : p.command.cwd, script)}`]).status === 0;
+    // The remote's tip may not be fetched here yet (doctor never fetches): then the script is
+    // checked in the last fetched tip, and the detail says which commit was looked at.
+    let at = tip;
+    if (tip && g(['cat-file', '-e', `${tip}^{commit}`]).status !== 0) at = g(['rev-parse', '--verify', '-q', `refs/remotes/${p.remote}/${p.base}^{commit}`]).stdout.trim() || null;
+    if (script && at) scriptOk = g(['cat-file', '-e', `${at}:${path.posix.join(p.command.cwd === '.' ? '' : p.command.cwd, script)}`]).status === 0;
     if (!onPath) say('fail', `${n}: command`, `${prog} is not installed`);
-    else if (!scriptOk) say('fail', `${n}: command`, `${script} is not in ${tip.slice(0, 12)}`);
+    else if (!scriptOk) say('fail', `${n}: command`, `${script} is not in ${at.slice(0, 12)}${at !== tip ? ' (the last fetched tip; the remote tip is not fetched yet)' : ''}`);
     else say('ok', `${n}: command`, `${p.command.run} (args allowed: ${p.args.join(', ') || 'none'})`);
-    // The deploy's own role fence (openwop-app scripts/lib/deploy-role.sh) only WARNS and
-    // carries on when the CLI is missing from its PATH: then nothing fences the shift.
+    // The deploy's own role fence (openwop-app scripts/lib/deploy-role.sh) runs
+    // `tracegate role check`. Since openwop-app #8375 it fails closed under an epoch when the
+    // CLI is missing, so without it on the command's PATH every deploy stops before the shift.
     const cmdEnv = { ...process.env, ...p.env };
     const tg = spawnSync('/bin/sh', ['-c', 'command -v tracegate'], { encoding: 'utf8', env: cmdEnv });
     if (tg.status === 0 && tg.stdout.trim()) say('ok', `${n}: fence`, `the deploy's PATH has the tracegate CLI: ${tg.stdout.trim()}`);
-    else say('fail', `${n}: fence`, `the PATH the deploy command gets has no tracegate CLI (${cmdEnv.PATH ?? ''}): its \`role check\` would be skipped. Install tracegate-ci globally, or set PATH in projects.${n}.env`);
+    else say('fail', `${n}: fence`, `the PATH the deploy command gets has no tracegate CLI (${cmdEnv.PATH ?? ''}): its \`role check\` cannot run, so the deploy stops before its traffic shift. Install tracegate-ci globally, or set PATH in projects.${n}.env`);
     if (st) {
       try {
         const r = roleStatus(`deployer:${n}`, { store: st });

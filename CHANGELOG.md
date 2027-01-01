@@ -32,6 +32,14 @@
   without `gate` (doctor fails otherwise). The command gets `OPENWOP_DEPLOY_ROLE`, doctor fails
   when `tracegate` is not on its PATH, the policy is checked again right before the command, and
   `--wait-min` must be a number above 0.
+- **Deploy devices, second review:** the listener records each project's signed policy on every
+  poll (an unseen `off` can't be rolled back), retries an event whose read failed instead of
+  dropping it, answers `expired` for a request older than `requestMaxAgeMin` (default 60) and
+  saves its first-start state only after a listing succeeded. A damaged state file makes run and
+  listen refuse (exit 13) instead of reading as empty. A stop before the deploy command starts
+  ends the run (exit 14); install steps get `installMaxMin`, which the unit's stop timeout now
+  includes. A tip whose deploy failed on this device is answered `failed-before` on request until
+  a person runs `deploy run` by hand or a newer tip arrives.
 - The Claude Code hook blocks agents from `deploy policy set` and `deploy approve`.
 - The bus names this machine by its host name outside a repository too (it said `host`).
 

@@ -60,10 +60,14 @@ release, so neither a stop signal nor the time limit kills it:
   the canary's length). The deploy may finish or roll back in that time;
 - only when the grace runs out is the group stopped (SIGTERM, then SIGKILL); `deploy run`
   exits 124;
+- a stop that arrives before the command starts (during the checkout or the install) ends the
+  run there: the install's process group is stopped, nothing is live, exit 14. The install
+  steps together get `installMaxMin` (default 30);
 - the role is released only after every process in the group has exited.
 
 `deploy listen --print-unit` writes `KillMode=mixed` (systemd signals the listener, not the
-deploy's group) and a `TimeoutStopSec` of the longest `maxMin + stopGraceMin` plus 5 minutes,
+deploy's group) and a `TimeoutStopSec` of the longest `installMaxMin + maxMin + stopGraceMin`
+plus 5 minutes,
 so systemd's own SIGKILL never comes first.
 
 ## Policy: off, ask, auto
@@ -87,7 +91,18 @@ machines write):
   is off too;
 - each approval signature it used. `usedAt` in the store is outside the signature, so
   deleting it does not make a used approval valid again here;
-- the last tip it deployed per project, and the bus events it has read.
+- the last tip it deployed per project, and the bus events it has read;
+- the last tip whose deploy command failed per project. A bus request for that tip is answered
+  `failed-before` and deploys nothing, until a person runs `deploy run` by hand (which tries it
+  again) or a newer tip arrives.
+
+`deploy listen` records the signed policy of every configured project on every poll, so an
+`off` that no deploy ran after is still remembered, and an older `auto` put back later is a
+rollback.
+
+A missing state file is empty. Any other problem (unreadable, not JSON, the wrong shape) makes
+`deploy run` and `deploy listen` refuse (exit 13) and `deploy doctor` fail: a damaged memory
+must never read as "nothing used, nothing failed, nothing seen".
 
 ## Why signatures, and what they do and don't prove
 
@@ -121,9 +136,12 @@ never travel on the bus.
 
 The listener lists event names once per pass and reads only names it has not seen, so a
 `gs://` bus with thousands of events costs one listing and a read per new event. Several
-requests for one project in a pass are one deploy, answered to each requester. On its first
-start on a device it skips what is already on the bus (unless `--catch-up`); a restart
-answers what came while it was down.
+requests for one project in a pass are one deploy, answered to each requester. An event whose
+read failed stays unseen and is read again next poll. On its first start on a device it skips
+what is already on the bus (unless `--catch-up`), and saves that only once a listing
+succeeded. A restart answers what came while it was down, but a request older than
+`requestMaxAgeMin` (default 60, by the event's own time) is answered `expired` and never
+runs, so a long outage does not replay a backlog.
 
 ## Exit codes of `deploy run`
 
@@ -131,8 +149,10 @@ answers what came while it was down.
 config) · 3 skipped: `deployer:<project>` held by another device · 4 fenced · 6 role store
 unreachable · 7 skipped: not a deploy target · 8 policy off · 9 not approved · 10 not the tip
 (or the tip moved) · 11 not a deploy device (not in the pool, no `deploy`, or `gate`) · 12
-checkout problem · 124 the deploy was stopped after its time limit or a stop signal plus the
-grace. `deploy listen` answers `unchanged` (exit 0) for a tip already deployed here.
+checkout problem · 13 the device's state files are damaged · 14 stopped before the command
+started · 124 the deploy was stopped after its time limit or a stop signal plus the grace.
+`deploy listen` answers `unchanged` for a tip already deployed here, `failed-before` (15) for
+a tip whose deploy failed here, and `expired` for a request older than `requestMaxAgeMin`.
 `--json` prints the outcome with its `verdict`, so a script can tell a deploy command's
 exit 3 from a skip.
 

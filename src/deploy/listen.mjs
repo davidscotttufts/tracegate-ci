@@ -13,14 +13,20 @@
 // device already deployed is not deployed again.
 //
 // Requests already on the bus the first time a listener starts on a device are not
-// replayed (unless --catch-up); a restart answers what came while it was down. The answer goes back to each requester as a `deploy-result` note.
+// replayed (unless --catch-up); a restart answers what came while it was down, but a request
+// older than `requestMaxAgeMin` (default 60, by the event's own time) is answered "expired"
+// and never run, so a restart after a long outage does not replay a backlog. An event whose
+// read failed stays unseen and is tried again next poll. Each poll also records the signed
+// policy of every configured project, so an "off" is remembered even if no deploy ran after
+// it, and an older "auto" put back later is a rollback. The answer goes back to each requester as a `deploy-result` note.
 // Run it under systemd: `tracegate deploy listen --print-unit`.
 import { setTimeout as delay } from 'node:timers/promises';
 import * as busApi from '../bus.mjs';
 import { settings } from '../role/index.mjs';
 import { applyMachineEnv, loadDeployConfig, PROJECT } from './config.mjs';
 import { poolAllows, runDeploy } from './run.mjs';
-import { seenEvents } from './state.mjs';
+import { readPolicy } from './policy.mjs';
+import { STATE_EXIT, deviceMode, seenEvents, stateProblem } from './state.mjs';
 
 export const REQUEST = /^deploy-request ([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/;
 
@@ -33,14 +39,33 @@ export function requestFor(e, host) {
 }
 
 /** Read what is new on the bus, then deploy each project asked for once. Returns the outcomes. */
-export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runDeploy, max = 25 }) {
+/** Record the current signed policy of every configured project (the rollback guard's memory). */
+export function notePolicies(cfg, log) {
+  let policy;
+  try { policy = readPolicy(); } catch (e) { log(`role store: ${e.message} (policy not recorded this poll)`); return; }
+  for (const n of Object.keys(cfg.projects)) deviceMode(cfg, n, policy, { record: true });
+}
+
+export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runDeploy, max = 25, now = Date.now }) {
+  const damaged = stateProblem(cfg);
+  if (damaged) { log(damaged.message); return [{ refused: STATE_EXIT, why: damaged.message }]; }
+  notePolicies(cfg, log);
   const s = busApi.eventsSince(seen, { max });
   if (!s.ok) { log(`bus: ${s.why === 'off' ? 'no bus configured ("bus" in deploy.json, or TRACEGATE_BUS)' : `unavailable (${s.why})`}`); return []; }
   const wanted = new Map(); // project → requesters, in order
-  for (const { name, data } of s.events) {
+  const maxAgeMs = cfg.requestMaxAgeMin * 60_000;
+  for (const { name, data, bad, failed } of s.events) {
+    if (failed) { log(`bus: could not read ${name} (${String(failed).slice(0, 200)}); trying it again next poll`); continue; }
     seen.add(name);
+    if (bad) { log(`bus: ${name} is ${bad}; skipped`); continue; }
     const r = requestFor(data, host);
     if (!r) continue;
+    const at = Date.parse(data.at);
+    if (r.project && !(Number.isFinite(at) && now() - at <= maxAgeMs)) {
+      log(`ignored a request from ${data.host} for ${r.project} sent ${data.at}: older than ${cfg.requestMaxAgeMin} min`);
+      busApi.note({ to: data.host, text: `deploy-result ${r.project} - expired: the request was older than ${cfg.requestMaxAgeMin} min when ${host} read it; ask again` });
+      continue;
+    }
     if (!r.project) { log(`ignored a request from ${data.host}: a request names one project and nothing else (${JSON.stringify(data.text.slice(0, 80))})`); continue; }
     if (!cfg.projects[r.project]) {
       log(`ignored a request from ${data.host}: this device has no deploy for ${r.project}`);
@@ -68,20 +93,29 @@ export async function listen(o = {}) {
   const host = settings().host;
   const allowed = poolAllows(host);
   if (!allowed.ok) { log(allowed.why); return 11; }
-  const seen = seenEvents(cfg);
-  if (seen.first && !o['catch-up']) {
-    // The first start on this device: what is on the bus was asked before it existed. Mark
-    // it read, unread. A restart keeps its state and answers what came while it was down.
+  let seen;
+  try { seen = seenEvents(cfg); } catch (e) { log(e.message); return STATE_EXIT; }
+  const damaged = stateProblem(cfg);
+  if (damaged) { log(damaged.message); return STATE_EXIT; }
+  // The first start on this device: what is on the bus was asked before it existed. Mark it
+  // read, unread. Saved (and `first` cleared) only once a listing succeeded: until then each
+  // poll tries again, so a bus that was away never turns its backlog into requests.
+  const skipBacklog = () => {
     const s = busApi.eventsSince(seen, { max: 0 });
-    if (s.ok) for (const n of s.all) seen.add(n);
-  }
-  seen.save();
+    if (s.ok) { for (const n of s.all) seen.add(n); seen.save(); return true; }
+    log(`bus: ${s.why === 'off' ? 'no bus configured' : `unavailable (${s.why})`}; the backlog is skipped once it can be listed`);
+    return false;
+  };
   log(`listening as ${host} for ${Object.keys(cfg.projects).join(', ')} every ${cfg.pollSec} s`);
   let stop = false;
   // A stop while a deploy runs lets that deploy finish (run.mjs); the loop just ends after it.
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stop = true; });
   for (;;) {
-    await listenOnce({ cfg, host, seen, log, waitMin: o.waitMin ?? 0 });
+    if (seen.first && !o['catch-up']) { notePolicies(cfg, log); skipBacklog(); }
+    else {
+      const r = await listenOnce({ cfg, host, seen, log, waitMin: o.waitMin ?? 0 });
+      if (r[0]?.refused === STATE_EXIT) return STATE_EXIT;
+    }
     if (o.once || stop) return 0;
     await delay(cfg.pollSec * 1000);
     if (stop) return 0;
@@ -100,7 +134,7 @@ export function request(project, o = {}) {
 /** A systemd unit for the listener. `cfg` sets the stop timeout: the longest deploy plus
  * its stop grace, so systemd never SIGKILLs a deploy that is finishing its canary. */
 export function systemdUnit({ node = process.execPath, cli, user = process.env.USER || 'deploy', config, cfg } = {}) {
-  const longest = Math.max(90 + 30, ...Object.values(cfg?.projects ?? {}).map((p) => p.maxMin + p.stopGraceMin));
+  const longest = Math.max(30 + 90 + 30, ...Object.values(cfg?.projects ?? {}).map((p) => p.installMaxMin + p.maxMin + p.stopGraceMin));
   const stopSec = Math.ceil(longest * 60 + 300);
   return `[Unit]
 Description=tracegate deploy listener (deploys requested on the release bus)
@@ -116,8 +150,9 @@ RestartSec=30
 # Stopping: systemd sends SIGTERM to the listener only (KillMode=mixed). A deploy in flight
 # runs in its own process group and is NOT killed: it may finish or roll back its canary.
 # Its group is stopped only after the project's stopGraceMin, and the deployer role is
-# released only after the group has exited. TimeoutStopSec is the longest maxMin +
-# stopGraceMin in deploy.json, plus 5 minutes, so systemd's final SIGKILL never comes first.
+# released only after the group has exited. A stop during the install ends the run before
+# the command starts. TimeoutStopSec is the longest installMaxMin + maxMin + stopGraceMin in
+# deploy.json, plus 5 minutes, so systemd's final SIGKILL never comes first.
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=${stopSec}

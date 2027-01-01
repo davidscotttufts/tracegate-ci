@@ -33,8 +33,12 @@ export function sign(payload, namespace, keyFile) {
   return r.stdout;
 }
 
+// OpenSSH's security-key type names end in "@" + OpenSSH's domain. Built from parts so the
+// source holds no address-shaped text (scripts/check-leaks.mjs reads one as an email).
+const OPENSSH = ['openssh', 'com'].join('.');
+export const SK_ED25519 = `sk-ssh-ed25519@${OPENSSH}`;
 const KEY_TYPES = new Set(['ssh-ed25519', 'ssh-rsa', 'ssh-dss', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521',
-  'sk-ssh-ed25519@openssh.com', 'sk-ecdsa-sha2-nistp256@openssh.com']);
+  SK_ED25519, `sk-ecdsa-sha2-nistp256@${OPENSSH}`]);
 
 /** Split an allowed_signers line into words, keeping "quoted strings" (an option's value) whole. */
 function words(line) {

@@ -32,10 +32,10 @@ import { EX, RoleError, claim, guardStore, parseTtl, release, renew, settings, s
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, checkArgs, loadDeployConfig } from './config.mjs';
 import { approvalState, consumeApproval, readApprovals, readPolicy } from './policy.mjs';
-import { deviceMode, lastDeployed, rememberDeployed, rememberUsedApproval, usedApprovals } from './state.mjs';
+import { STATE_EXIT, deviceMode, lastDeployed, lastFailed, rememberDeployed, rememberFailed, rememberUsedApproval, stateProblem, usedApprovals } from './state.mjs';
 
 export const DEPLOY_EX = Object.freeze({ OK: 0, USAGE: 2, HELD: EX.HELD, FENCED: EX.FENCED, STORE: EX.STORE, NOT_TARGET: EX.NOT_TARGET,
-  POLICY_OFF: 8, NOT_APPROVED: 9, NOT_TIP: 10, NOT_DEPLOY_DEVICE: 11, CHECKOUT: 12, TIMEOUT: 124 });
+  POLICY_OFF: 8, NOT_APPROVED: 9, NOT_TIP: 10, NOT_DEPLOY_DEVICE: 11, CHECKOUT: 12, STATE: STATE_EXIT, STOPPED: 14, FAILED_BEFORE: 15, TIMEOUT: 124 });
 
 const SHA = /^[a-f0-9]{40}$/;
 const roleOf = (project) => `deployer:${project}`;
@@ -75,12 +75,17 @@ export function poolAllows(host, opts = {}) {
 
 const mins = (ms) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`);
 
-function runStep({ run, cwd }, { dir, env, log }) {
+/** One install step, in its own process group so a stop or the install time limit can end
+ * all of it (nothing is live yet, so stopping an install is always safe). */
+function runStep({ run, cwd }, { dir, env, log, untilMs, current }) {
   log(`▶ ${run} (in ${cwd})`);
   return new Promise((resolve) => {
-    const child = spawn('/bin/sh', ['-c', run], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', 'inherit', 'inherit'] });
-    child.once('error', (e) => { log(`could not start: ${e.message}`); resolve(127); });
-    child.once('exit', (code, signal) => resolve(code ?? (signal ? 128 : 1)));
+    const child = spawn('/bin/sh', ['-c', run], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', 'inherit', 'inherit'], detached: true });
+    const kill = () => { try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ } setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }, 10_000).unref(); };
+    current.kill = kill;
+    const limit = setTimeout(() => { log('the install time limit (installMaxMin) passed: stopping the install'); kill(); }, Math.max(0, untilMs - Date.now()));
+    child.once('error', (e) => { clearTimeout(limit); current.kill = null; log(`could not start: ${e.message}`); resolve(127); });
+    child.once('exit', (code, signal) => { clearTimeout(limit); current.kill = null; resolve(code ?? (signal ? 128 : 1)); });
   });
 }
 
@@ -135,6 +140,8 @@ export async function runDeploy(name, opts = {}) {
   const a = checkArgs(p, args);
   if (!a.ok) return out('refused', DEPLOY_EX.USAGE, { why: a.why });
   if (opts.sha !== undefined && opts.sha !== null && !SHA.test(String(opts.sha))) return out('refused', DEPLOY_EX.USAGE, { why: '--sha: the full 40-character commit' });
+  const damaged = stateProblem(cfg);
+  if (damaged) return out('refused', DEPLOY_EX.STATE, { why: damaged.message });
   const host = settings().host;
 
   try {
@@ -147,6 +154,10 @@ export async function runDeploy(name, opts = {}) {
   try { tip = fetchTip(p); } catch (e) { return out('refused', e.deploy ?? DEPLOY_EX.CHECKOUT, { why: e.message }); }
   if (opts.sha && opts.sha !== tip) return out('refused', DEPLOY_EX.NOT_TIP, { commit: opts.sha, why: `refusing: ${opts.sha} is not the tip of ${p.remote}/${p.base} (${tip})` });
   if (opts.skipUnchanged && lastDeployed(cfg, name)?.sha === tip) return out('unchanged', DEPLOY_EX.OK, { commit: tip, why: `${tip.slice(0, 12)} is already the last deploy of ${name} here` });
+  // A tip whose deploy failed here is not retried on request: a person runs `deploy run` by
+  // hand (which tries it again), or a newer tip arrives.
+  const failedHere = opts.skipUnchanged ? lastFailed(cfg, name) : null;
+  if (failedHere?.sha === tip) return out('failed-before', DEPLOY_EX.FAILED_BEFORE, { commit: tip, why: `${tip.slice(0, 12)} failed here (exit ${failedHere.code}, ${failedHere.at}); run \`tracegate deploy run ${name}\` by hand to try it again, or push a newer commit` });
 
   // 4. Policy, as this device verifies it.
   const trust = () => ({ ...cfg.trust, used: usedApprovals(cfg) });
@@ -186,7 +197,9 @@ export async function runDeploy(name, opts = {}) {
 
   const lease = busApi.claim({ kind: 'deploy', target: name, tree: tip, note: `deploy ${name} ${tip.slice(0, 12)} on ${host}${args.length ? ` (${args.join(' ')})` : ''}${opts.requestedBy ? `, requested by ${opts.requestedBy}` : ''}` });
   if (!lease.ok && lease.why !== 'off') log(`bus: ${lease.why} (advisory; carrying on)`);
+  let unhook = () => {};
   const finish = (r) => {
+    unhook();
     if (lease.ok) busApi.release(lease.id, { result: `${r.verdict} exit ${r.exitCode}`, tree: tip });
     drop();
     return r;
@@ -202,8 +215,18 @@ export async function runDeploy(name, opts = {}) {
     if (git(p.checkout, ['rev-parse', 'HEAD']) !== tip || git(p.checkout, ['status', '--porcelain', '--untracked-files=no']) !== '') throw Object.assign(new Error('the checkout is not a clean copy of the tip'), { deploy: DEPLOY_EX.CHECKOUT });
   } catch (e) { return finish(out('refused', e.deploy ?? DEPLOY_EX.CHECKOUT, { commit: tip, epoch, why: e.message })); }
   log(`deploying ${name} ${tip.slice(0, 12)} (${p.remote}/${p.base}) on ${host}`);
+  // A stop before the command starts ends the run here: the install is stopped, nothing is live.
+  const current = { kill: null };
+  let stopAsked = null;
+  const onStop = (sig) => { if (!stopAsked) log(`${sig} received before the deploy command started: stopping, nothing deployed`); stopAsked = sig; current.kill?.(); };
+  process.on('SIGTERM', onStop); process.on('SIGINT', onStop);
+  unhook = () => { process.off('SIGTERM', onStop); process.off('SIGINT', onStop); };
+  const stopped = () => { return finish(out('refused', DEPLOY_EX.STOPPED, { commit: tip, epoch, why: `stopped (${stopAsked}) before the deploy command started` })); };
+  const installUntil = Date.now() + Math.round(p.installMaxMin * 60_000);
   for (const s of p.install) {
-    const code = await runStep(s, { dir: p.checkout, env, log });
+    if (stopAsked) return stopped();
+    const code = await runStep(s, { dir: p.checkout, env, log, untilMs: installUntil, current });
+    if (stopAsked) return stopped();
     if (code !== 0) return finish(out('failed', code, { commit: tip, epoch, phase: 'install', why: `install step exited ${code}: ${s.run}` }));
   }
   try {
@@ -216,6 +239,9 @@ export async function runDeploy(name, opts = {}) {
     if (now.mode === 'off') return finish(out('refused', DEPLOY_EX.POLICY_OFF, { commit: tip, epoch, why: `the policy changed while this deploy prepared: ${now.why ?? 'off'}` }));
     if (now.mode === 'ask' && !approvedHere) return finish(out('refused', DEPLOY_EX.NOT_APPROVED, { commit: tip, epoch, why: `${name}'s policy changed to ask while this deploy prepared: approve ${tip} and run again` }));
   } catch (e) { return finish(out('refused', e.deploy ?? e.exitCode ?? DEPLOY_EX.CHECKOUT, { commit: tip, epoch, why: e.message })); }
+  // The last moment a stop can still mean "do not start": from here on it means "let it finish".
+  if (stopAsked) return stopped();
+  unhook();
 
   // 7. The deploy, holding the role.
   const every = Math.max(1000, Math.floor(parseTtl(opts.ttl ?? '30m') / 3));
@@ -228,6 +254,8 @@ export async function runDeploy(name, opts = {}) {
   } finally { clearInterval(heartbeat); }
   log(`${name} ${tip.slice(0, 12)}: deploy exit ${code}`);
   // A preflight or partial deploy (any argument) is not "this tip is deployed".
-  if (code === 0 && args.length === 0) rememberDeployed(cfg, name, tip);
+  if (args.length === 0) {
+    try { if (code === 0) rememberDeployed(cfg, name, tip); else rememberFailed(cfg, name, tip, code); } catch (e) { log(`could not record the outcome: ${e.message}`); }
+  }
   return finish(out(code === 0 ? 'deployed' : 'failed', code, { commit: tip, epoch }));
 }

@@ -92,7 +92,11 @@ function dirStore(root) {
       return names.slice(-n).map((f) => { try { return JSON.parse(fs.readFileSync(path.join(ev, f), 'utf8')); } catch { return null; } }).filter(Boolean);
     },
     eventNames() { try { return fs.readdirSync(ev).filter((f) => f.endsWith('.json')).sort(); } catch { return []; } },
-    readEvent(name) { try { return JSON.parse(fs.readFileSync(path.join(ev, path.basename(name)), 'utf8')); } catch { return null; } },
+    // { data } read; { bad } read but not JSON (skip it); { failed } not read (try again).
+    readEvent(name) {
+      let text; try { text = fs.readFileSync(path.join(ev, path.basename(name)), 'utf8'); } catch (e) { return { failed: e.code || e.message }; }
+      try { return { data: JSON.parse(text) }; } catch { return { bad: 'not JSON' }; }
+    },
   };
 }
 
@@ -146,7 +150,8 @@ function gcsStore(url, deadline) {
     },
     readEvent(name) {
       const c = g(['storage', 'cat', `${base}/events/${path.basename(name)}`]);
-      try { return c.status === 0 ? JSON.parse(c.stdout) : null; } catch { return null; }
+      if (c.status !== 0) return { failed: why(c) };
+      try { return { data: JSON.parse(c.stdout) }; } catch { return { bad: 'not JSON' }; }
     },
   };
 }
@@ -262,7 +267,9 @@ export function busStatus(o = {}) {
 /** Events not in `seen` (a Set of event names), oldest first, at most `max` read per call.
  *  One listing of names, then one read per NEW name, so a reader that remembers what it
  *  has seen stays fast on a bus with thousands of events (a deploy listener). `all` is
- *  every name listed, so a caller can mark them seen without reading them. */
+ *  every name listed, so a caller can mark them seen without reading them. Each event is
+ *  { name, data } when read, { name, bad } when read but not JSON, or { name, failed } when
+ *  the read itself failed: the caller must leave that one unseen and try it again. */
 export function eventsSince(seen, { max = 25, ms = Math.max(timeoutMs(), 60_000) } = {}) {
   return guarded((b) => {
     const all = b.store.eventNames();
@@ -270,7 +277,7 @@ export function eventsSince(seen, { max = 25, ms = Math.max(timeoutMs(), 60_000)
     const events = [];
     for (const name of fresh) {
       if (Date.now() > b.deadline - 2000) break; // the rest next time
-      events.push({ name, data: b.store.readEvent(name) });
+      events.push({ name, ...b.store.readEvent(name) });
     }
     return { all, events };
   }, { ms });

@@ -253,9 +253,9 @@ fs.writeFileSync(P('allowed_signers_named'), `sk-person ${fs.readFileSync(P('per
 writeDevice(deviceConfig({ deployers: { allowedSigners: P('allowed_signers_named') } }));
 r = device(['deploy', 'run', 'webapp']);
 check('signers: a principal named sk-… with a software key is not a security key', r.status === 8 && /sk-/.test(r.stderr), why(r));
-{ const { signerLines } = await import('../src/deploy/sign.mjs');
+{ const { SK_ED25519, signerLines } = await import('../src/deploy/sign.mjs');
   check('signers: the key type is read after the principals and options', signerLines('sk-d ssh-ed25519 AAAA').length === 0
-    && signerLines('d namespaces="a b" sk-ssh-ed25519@openssh.com AAAA').length === 1 && signerLines('d cert-authority sk-ssh-ed25519@openssh.com AAAA').length === 0); }
+    && signerLines(`d namespaces="a b" ${SK_ED25519} AAAA`).length === 1 && signerLines(`d cert-authority ${SK_ED25519} AAAA`).length === 0); }
 writeDevice();
 
 for (const v of ['abc', '0', '-1']) {
@@ -314,6 +314,8 @@ fs.appendFileSync(path.join(root, 'calls'), JSON.stringify(a) + '\\n');
 const loc = (u) => path.join(root, u.replace(/^gs:\\/\\//, '').replace(/#\\d+$/, ''));
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const miss = () => { process.stderr.write('One or more URLs matched no objects (404)'); process.exit(1); };
+if (a[0] === 'storage' && a[1] === 'ls' && process.env.FAKE_LS_FAIL) { process.stderr.write('ServiceException: 503 backend unavailable'); process.exit(1); }
+if (a[0] === 'storage' && a[1] === 'cat' && process.env.FAKE_CAT_FAIL && a[2].includes('/events/')) { process.stderr.write('ServiceException: 503 backend unavailable'); process.exit(1); }
 if (a[0] === 'storage' && a[1] === 'ls') { let n; try { n = fs.readdirSync(loc(a[2])).sort(); } catch { miss(); } for (const f of n) console.log(a[2].replace(/\\/?$/, '/') + f); process.exit(0); }
 if (a[0] === 'storage' && a[1] === 'cat') { sleep(Number(process.env.FAKE_CAT_MS || 0)); const f = loc(a[2]); if (!fs.existsSync(f)) miss(); process.stdout.write(fs.readFileSync(f)); process.exit(0); }
 if (a[0] === 'storage' && a[1] === 'objects') { const f = loc(a[3]); if (!fs.existsSync(f)) miss(); console.log(fs.readFileSync(f + '.gen', 'utf8')); process.exit(0); }
@@ -323,20 +325,110 @@ if (a[0] === 'storage' && a[1] === 'cp') { const f = loc(a[3]); const m = /--if-
 process.stderr.write('unexpected'); process.exit(2);
 `);
 fs.chmodSync(P('gcloud'), 0o755);
-fs.mkdirSync(P('gcs', 'fake', 'bus', 'events'), { recursive: true });
-for (let i = 0; i < 300; i++) fs.writeFileSync(P('gcs', 'fake', 'bus', 'events', `20261231T00${String(i).padStart(4, '0')}Z-old-${i}.json`), JSON.stringify({ at: '2026-12-31T00:00:00Z', host: 'old', kind: 'note', to: 'tower-9', text: 'hello' }));
+fs.mkdirSync(P('gcs', 'my-bucket', 'bus', 'events'), { recursive: true });
+for (let i = 0; i < 300; i++) fs.writeFileSync(P('gcs', 'my-bucket', 'bus', 'events', `20261231T00${String(i).padStart(4, '0')}Z-old-${i}.json`), JSON.stringify({ at: '2026-12-31T00:00:00Z', host: 'old', kind: 'note', to: 'tower-9', text: 'hello' }));
+const GS_BUS = 'gs://my-bucket/bus';
 const gsEnv = { TRACEGATE_GCLOUD: P('gcloud'), FAKE_GCS: P('gcs'), FAKE_CAT_MS: '60', TRACEGATE_BUS_TIMEOUT_MS: '5000' };
-writeDevice(deviceConfig({ bus: 'gs://fake/bus', stateDir: P('state-gs'), projects: { gsapp: project('gsapp') } }));
+writeDevice(deviceConfig({ bus: GS_BUS, stateDir: P('state-gs'), projects: { gsapp: project('gsapp') } }));
 person('laptop', ['deploy', 'policy', 'set', 'gsapp', 'auto']);
 r = device(['deploy', 'listen', '--once'], gsEnv);
 check('gs bus: a listener starting on 300 events lists them once and reads none', r.status === 0 && !/unavailable/.test(r.stderr)
   && fs.readFileSync(P('gcs', 'calls'), 'utf8').split('\n').filter((l) => l.includes('"cat"') && l.includes('/events/')).length === 0, why(r));
-person('mac-b', ['deploy', 'request', 'gsapp', '--to', 'tower-1'], { ...gsEnv, TRACEGATE_BUS: 'gs://fake/bus' });
+person('mac-b', ['deploy', 'request', 'gsapp', '--to', 'tower-1'], { ...gsEnv, TRACEGATE_BUS: GS_BUS });
 fs.writeFileSync(P('gcs', 'calls'), '');
 reset();
 r = device(['deploy', 'listen', '--once'], gsEnv);
 { const cats = fs.readFileSync(P('gcs', 'calls'), 'utf8').split('\n').filter((l) => l.includes('"cat"') && l.includes('/events/')).length;
   check('gs bus: the next pass reads only the new request, and deploys', r.status === 0 && deployed().includes('commit=') && cats === 1 && !/unavailable/.test(r.stderr), `${why(r)} cats=${cats}`); }
+writeDevice();
+
+// ── review round 3: A–F ─────────────────────────────────────────────────────────
+const busNotes = (to) => { const x = person('mac-b', ['bus', 'status', '--json', '--n', '80']); return JSON.parse(x.stdout).events.filter((e) => e.kind === 'note' && e.to === to).map((e) => e.text); };
+
+// B. A failed read of an event is retried, never lost.
+tip = pushCommit('gs-retry');
+person('mac-b', ['deploy', 'request', 'gsapp', '--to', 'tower-1'], { ...gsEnv, TRACEGATE_BUS: GS_BUS });
+writeDevice(deviceConfig({ bus: GS_BUS, stateDir: P('state-gs'), projects: { gsapp: project('gsapp') } }));
+reset();
+r = device(['deploy', 'listen', '--once'], { ...gsEnv, FAKE_CAT_FAIL: '1' });
+check('read failure: a request whose read failed deploys nothing and is not marked seen', r.status === 0 && deployed() === '' && /trying it again next poll/.test(r.stderr), why(r));
+r = device(['deploy', 'listen', '--once'], gsEnv);
+check('read failure: ...and the next poll reads it and deploys', r.status === 0 && deployed().includes(`commit=${tip}`), `${why(r)} ${deployed()}`);
+
+// C. A first start whose listing failed saves nothing; an old request is answered "expired".
+writeDevice(deviceConfig({ bus: GS_BUS, stateDir: P('state-c'), projects: { gsapp: project('gsapp') } }));
+r = device(['deploy', 'listen', '--once'], { ...gsEnv, FAKE_LS_FAIL: '1' });
+check('first start: a failed listing saves no state, so the backlog is still skipped later', r.status === 0 && !fs.existsSync(P('state-c', 'listen-seen.json')), why(r));
+writeDevice();
+tip = pushCommit('old-request');
+person('laptop', ['deploy', 'policy', 'set', 'webapp', 'auto']);
+fs.writeFileSync(P('bus', 'events', `20000101T000000000Z-mac-b-0ld001.json`), JSON.stringify({ at: new Date(Date.now() - 2 * 3600_000).toISOString(), host: 'mac-b', kind: 'note', to: 'tower-1', text: 'deploy-request webapp' }));
+reset();
+r = device(['deploy', 'listen', '--once']);
+check('expired: a request older than requestMaxAgeMin deploys nothing', r.status === 0 && deployed() === '' && /older than 60 min/.test(r.stderr), why(r));
+check('expired: ...and the requester is told', busNotes('mac-b').some((t) => /^deploy-result webapp - expired/.test(t)));
+
+// A. The listener records an "off" even when no deploy ran after it.
+person('laptop', ['deploy', 'policy', 'set', 'webapp', 'auto']);
+const autoA = structuredClone(roleStore.read('@deploy-policy').data.projects.webapp);
+sleep(20);
+person('laptop', ['deploy', 'policy', 'set', 'webapp', 'off']);
+writeDevice(deviceConfig({ stateDir: P('state-a') }));
+r = device(['deploy', 'listen', '--once']);
+check('listener policy: a poll records the signed off', r.status === 0 && fs.existsSync(P('state-a', 'policy-seen.json')), why(r));
+storeEdit('@deploy-policy', (d) => { d.projects.webapp = autoA; return d; });
+reset();
+r = device(['deploy', 'run', 'webapp']);
+check('listener policy: an older auto put back after an off only the listener saw is refused', r.status === 8 && /rollback/.test(r.stderr) && deployed() === '', why(r));
+writeDevice();
+person('laptop', ['deploy', 'policy', 'set', 'webapp', 'auto']);
+
+// D. A damaged state file refuses; it never reads as empty.
+fs.writeFileSync(P('state', 'last-deployed.json'), '{"webapp": ');
+reset();
+r = device(['deploy', 'run', 'webapp']);
+check('damaged state: deploy run refuses (exit 13)', r.status === 13 && /damaged/.test(r.stderr) && deployed() === '', why(r));
+r = device(['deploy', 'listen', '--once']);
+check('damaged state: deploy listen refuses (exit 13)', r.status === 13, why(r));
+fs.rmSync(P('state', 'last-deployed.json'));
+fs.writeFileSync(P('state', 'used-approvals.json'), '{}');
+r = device(['deploy', 'run', 'webapp']);
+check('damaged state: the wrong shape is damage too', r.status === 13 && deployed() === '', why(r));
+fs.rmSync(P('state', 'used-approvals.json'));
+
+// F. A tip that failed here is not retried on request.
+tip = pushCommit('will-fail');
+writeDevice(deviceConfig({ projects: { webapp: project('webapp', { env: { DEPLOY_OUT: OUT, TG_CLI: CLI, NODE: process.execPath, PATH: FENCED_PATH, DEPLOY_EXIT_CODE: '1' } }) } }));
+person('mac-b', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
+reset();
+r = device(['deploy', 'listen', '--once']);
+check('failed-before: (setup) the deploy fails once', deployed().includes(`commit=${tip}`) && busNotes('mac-b').some((t) => t.startsWith(`deploy-result webapp ${tip.slice(0, 12)} failed exit 1`)), `${why(r)} ${deployed()}`);
+writeDevice();
+person('mac-b', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
+reset();
+r = device(['deploy', 'listen', '--once']);
+check('failed-before: a request for the same failed tip deploys nothing', deployed() === '' && busNotes('mac-b').some((t) => t.startsWith(`deploy-result webapp ${tip.slice(0, 12)} failed-before`)), `${why(r)} ${deployed()}`);
+r = device(['deploy', 'run', 'webapp']);
+check('failed-before: a person running deploy run by hand tries it again', r.status === 0 && deployed().includes(`commit=${tip}`), why(r));
+
+// E. A stop during the install ends the run before the command starts.
+{ const { spawn } = await import('node:child_process');
+  writeDevice(deviceConfig({ projects: { slow: project('slow', { install: [`echo installing >> ${SLOW_OUT}; sleep 5`], command: `echo ran >> ${SLOW_OUT}` }) } }));
+  fs.rmSync(SLOW_OUT, { force: true });
+  pushCommit('install-stop');
+  const child = spawn(process.execPath, [CLI, 'deploy', 'run', 'slow'], { cwd: tmp, env: { ...baseEnv, TRACEGATE_DEPLOY_CONFIG: P('deploy.json') }, stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = ''; child.stderr.on('data', (d) => { err += d; });
+  const exited = new Promise((res) => child.once('exit', (c) => res(c)));
+  for (let i = 0; i < 400 && !/installing/.test(slowLog()); i++) await new Promise((res) => setTimeout(res, 50));
+  child.kill('SIGTERM');
+  const code = await exited;
+  check('stop: SIGTERM during the install stops before the deploy command (exit 14)', code === 14 && !/ran/.test(slowLog()) && /before the deploy command started/.test(err), `exit ${code} ${slowLog()} ${err.slice(-300)}`);
+  r = person('laptop', ['role', 'status', 'deployer:slow', '--json']);
+  check('stop: ...and releases the role', JSON.parse(r.stdout).record?.holder === null, r.stdout.slice(0, 200));
+  writeDevice(); }
+writeDevice(deviceConfig({ projects: { webapp: project('webapp', { installMaxMin: 200 }) } }));
+r = device(['deploy', 'listen', '--print-unit']);
+check('stop: the unit\'s stop timeout includes the install time', Number(/TimeoutStopSec=(\d+)/.exec(r.stdout)?.[1]) >= (200 + 90 + 30) * 60, r.stdout);
 writeDevice();
 
 // ── doctor, and the hook ────────────────────────────────────────────────────────
@@ -346,7 +438,7 @@ writeDevice();
 { let j = null; try { j = JSON.parse(r.stdout); } catch { /* printed below */ }
   const by = (w) => j?.checks.find((c) => c.what === w);
   check('doctor: git remote, command, node, bus, role store and signers are checked', !!j && by('webapp: git')?.level === 'ok' && by('webapp: command')?.level === 'ok'
-    && by('node')?.level === 'ok' && by('bus')?.level === 'ok' && by('pool')?.level === 'ok' && !!by('signers') && !!by('identity'), r.stdout.slice(0, 600));
+    && by('node')?.level === 'ok' && by('bus')?.level === 'ok' && by('pool')?.level === 'ok' && !!by('signers') && !!by('identity'), JSON.stringify(j?.checks.filter((c) => c.level !== 'ok')).slice(0, 800));
   check("doctor: fails when tracegate is not on the deploy command's PATH (its role check would be skipped)", by('webapp: fence')?.level === 'ok' && by('moving: fence')?.level === 'fail' && r.status === 1, JSON.stringify([by('webapp: fence'), by('moving: fence')])); }
 person('laptop', ['deploy-target', 'set', 'webapp', 'tower-2']);
 r = person('laptop', ['pool', 'device', 'remove', 'tower-1']);
