@@ -6,11 +6,11 @@
 // setting, and every change records the device and user that made it.
 import { EX, RoleError, guardStore, me, mutate, settings, storeOf } from './index.mjs';
 import {
-  ANY, DEFAULT_PROJECT, POOL_KEY, PoolError, clearTarget, mayDeploy, normalize, removeDevice, setDevice, setTarget, targetOf,
+  ANY, DEFAULT_PROJECT, POOL_KEY, PoolError, clearTarget, isPending, mayDeploy, normalize, removeDevice, setDevice, setTarget, targetOf,
 } from './pool.mjs';
 
 export const DEPLOY_TARGETS_SCHEMA = 'tracegate.deploy-targets/v1';
-const VALUE_FLAGS = new Set(['reason', 'capabilities', 'kind', 'note', 'project']);
+const VALUE_FLAGS = new Set(['reason', 'capabilities', 'kind', 'note', 'project', 'key', 'signature']);
 
 /** The bare words of an argv, skipping flags and the values of the flags that take one. */
 export function positionals(argv) {
@@ -62,12 +62,14 @@ export function snapshot(opts = {}) {
       reason: t.entry?.reason ?? null, updatedAt: t.entry?.updatedAt ?? null, updatedBy: t.entry?.updatedBy ?? null,
       holder, thisDevice: mayDeploy(pool, project, s.host) };
   });
-  const devices = Object.entries(pool.devices).map(([name, d]) => ({ name, capabilities: d.capabilities ?? [], kind: d.kind ?? null, note: d.note ?? null, updatedAt: d.updatedAt ?? null, updatedBy: d.updatedBy ?? null }))
+  const devices = Object.entries(pool.devices).map(([name, d]) => ({ name, capabilities: d.capabilities ?? [], kind: d.kind ?? null, note: d.note ?? null, updatedAt: d.updatedAt ?? null, updatedBy: d.updatedBy ?? null,
+    status: isPending(d) ? 'pending' : 'active', joinedAt: d.joinedAt ?? null, approvedBy: d.admit?.by ?? null, approvedAt: d.admit?.at ?? null }))
     .sort((a, b) => a.name.localeCompare(b.name));
   return {
     schema: DEPLOY_TARGETS_SCHEMA, host: s.host, repo: s.repo ?? null, store: st.kind ?? null, generatedAt: new Date(now).toISOString(),
-    devices, gateDevices: devices.filter((d) => d.capabilities.includes('gate')).map((d) => d.name),
-    deployDevices: devices.filter((d) => d.capabilities.includes('deploy')).map((d) => d.name),
+    devices, gateDevices: devices.filter((d) => d.status === 'active' && d.capabilities.includes('gate')).map((d) => d.name),
+    deployDevices: devices.filter((d) => d.status === 'active' && d.capabilities.includes('deploy')).map((d) => d.name),
+    pendingDevices: devices.filter((d) => d.status === 'pending').map((d) => d.name),
     projects: rows, history: pool.history.slice(-20),
   };
 }
@@ -105,7 +107,7 @@ export function print(snap, { json } = {}) {
   if (json) { console.log(JSON.stringify(snap, null, 2)); return; }
   console.log(`pool (${snap.store ?? '?'} store; this device: ${snap.host})`);
   if (!snap.devices.length) console.log('  no devices recorded (`tracegate pool join --capabilities gate,deploy` on each machine)');
-  for (const d of snap.devices) console.log(`  ${d.name.padEnd(24)} ${(d.capabilities.join(',') || 'none').padEnd(12)} ${d.kind ?? ''}${d.note ? `  ${d.note}` : ''}`);
+  for (const d of snap.devices) console.log(`  ${d.name.padEnd(24)} ${(d.capabilities.join(',') || 'none').padEnd(12)} ${d.status === 'pending' ? `PENDING since ${d.joinedAt} (\`tracegate pool approve ${d.name}\`) ` : ''}${d.kind ?? ''}${d.note ? `  ${d.note}` : ''}`);
   for (const p of snap.projects) console.log(`\n${describeProject(p)}`);
   if (!snap.projects.length) console.log('\nno deploy targets set: every device may deploy every project (`tracegate deploy-target set <project> <device…>`)');
 }

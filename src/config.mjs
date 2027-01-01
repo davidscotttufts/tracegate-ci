@@ -256,6 +256,7 @@ export function ctx() {
     sync: cfg.sync ?? null,
     bus: cfg.bus ?? null, // the release bus reads it (src/bus.mjs)
     roles: cfg.roles ?? null, // cross-machine roles read it (src/role/)
+    pool: cfg.pool ?? null, // `tracegate pool join` reads its device template (src/role/pool-join.mjs)
     commonDir: common,
     daemon: cfg.daemon ?? null, // `tracegate daemon` reads it (src/daemon.mjs)
     prune: cfg.prune ?? null, // `tracegate prune` reads it (src/prune.mjs)

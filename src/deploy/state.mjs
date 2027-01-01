@@ -22,7 +22,7 @@ import { sigHash } from './sign.mjs';
 
 const MAX_LIST = 5000;
 export const STATE_EXIT = 13;
-export const STATE_FILES = ['policy-seen.json', 'used-approvals.json', 'last-deployed.json', 'last-failed.json', 'listen-seen.json'];
+export const STATE_FILES = ['policy-seen.json', 'used-approvals.json', 'last-deployed.json', 'last-failed.json', 'listen-seen.json', 'pool-joined.json'];
 
 export class StateError extends Error {
   constructor(message) { super(message); this.name = 'StateError'; this.exitCode = STATE_EXIT; }
@@ -124,4 +124,12 @@ export function seenEvents(cfg) {
       write(cfg.stateDir, 'listen-seen.json', { floor, names: [...names].sort() });
     },
   };
+}
+
+/** This device joined the pool with `tracegate pool join` (role/pool.mjs): from then on it
+ * deploys only under an admission signed by one of its approvers. Set once, never cleared
+ * by tracegate: removing it is a person's choice made by hand. */
+export function poolJoined(cfg) { return read(cfg.stateDir, 'pool-joined.json', null); }
+export function rememberPoolJoined(cfg, host, joinedAt) {
+  write(cfg.stateDir, 'pool-joined.json', { host, joinedAt, at: new Date().toISOString() });
 }

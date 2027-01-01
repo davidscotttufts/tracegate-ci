@@ -135,7 +135,8 @@ const USAGE = `usage: tracegate <command> [options]
                                        ("*" is the default). Only a listed device can claim
                                        deployer:<project>; a holder dropped from the list fails
                                        its next \`role check\`. Shows who holds each role now
-  pool    show [--json] | join --capabilities gate,deploy [--kind k] [--note n]
+  pool    show [--json] | join --capabilities gate,deploy [--kind k] [--note n] [--skip-github] [--no-doctor]
+          | approve <device> [--key k] (a person: signs a pending device's admission)
           | device set <name> --capabilities gate,deploy|none | device remove <name>
                                        the devices in the pool (laptops, Linux boxes, cloud
                                        runners) and what each may do: gate, deploy

@@ -259,7 +259,7 @@ const lease = (host, args) => spawnSync(process.execPath, [CLI, 'lease', '--quie
 
 // ── the pool: which devices may deploy which project ─────────────────────────
 {
-  const cli = (host, args, extra = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: repo, env: { ...baseEnv, TRACEGATE_HOST: host, ...extra }, encoding: 'utf8', timeout: 30000 });
+  const cli = (host, args, extra = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: repo, env: { ...baseEnv, TRACEGATE_HOST: host, TRACEGATE_DEPLOY_CONFIG: path.join(tmp, 'no-deploy.json'), ...extra }, encoding: 'utf8', timeout: 30000 });
   const snap = (host = 'mac-a', project) => JSON.parse(cli(host, ['deploy-target', 'show', ...(project ? [project] : []), '--json']).stdout || '{}');
   const mark = path.join(tmp, 'shop-pf');
   writeConfig({ 'deployer:shop': { preflight: `touch ${JSON.stringify(mark)}` } });
@@ -269,6 +269,11 @@ const lease = (host, args) => spawnSync(process.execPath, [CLI, 'lease', '--quie
   const j = [cli('mac-a', ['pool', 'join', '--capabilities', 'gate,deploy']), cli('mac-b', ['pool', 'join', '--capabilities', 'gate,deploy', '--kind', 'mac']),
     cli('mac-a', ['pool', 'device', 'set', 'gate-box', '--capabilities', 'gate', '--kind', 'linux']),
     cli('mac-a', ['pool', 'device', 'set', 'cloud-runner', '--capabilities', 'deploy', '--kind', 'cloud'])];
+  const pendingB = snap().devices.find((d) => d.name === 'mac-b');
+  check('pool: a device that joins a pool with an active device is pending, with no capability yet', pendingB?.status === 'pending' && !snap().deployDevices.includes('mac-b'), JSON.stringify(pendingB));
+  fs.writeFileSync(path.join(tmp, 'admit.sig'), '-----BEGIN SSH SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\n');
+  const ap = cli('mac-a', ['pool', 'approve', 'mac-b', '--signature', path.join(tmp, 'admit.sig')]);
+  check('pool: `pool approve` admits it (the signature is checked on deploy devices, test/deploy.mjs)', ap.status === 0 && /approved with deploy, gate/.test(ap.stdout), ap.stdout + ap.stderr);
   const s0 = snap();
   check('pool: devices join with capabilities; a gate-only box and a cloud deploy runner are just devices', j.every((r) => r.status === 0) && s0.devices.length === 4 && s0.gateDevices.join() === 'gate-box,mac-a,mac-b' && s0.deployDevices.join() === 'cloud-runner,mac-a,mac-b' && s0.devices.find((d) => d.name === 'cloud-runner').kind === 'cloud', JSON.stringify(s0.devices) + j.map((r) => r.stderr).join());
   const noJoin = cli('mac-a', ['pool', 'join']);
