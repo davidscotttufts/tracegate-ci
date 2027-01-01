@@ -7,7 +7,7 @@
 // result of its own `tracegate role check`. Signatures are real `ssh-keygen -Y` ones
 // with a software ed25519 key (a security key needs a touch); the deploy device is told
 // to accept software keys except in the check that proves it refuses them by default.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -218,6 +218,35 @@ check('listen: a request for a project whose policy is off deploys nothing', r.s
 r = device(['deploy', 'listen', '--print-unit']);
 { const stop = Number(/TimeoutStopSec=(\d+)/.exec(r.stdout)?.[1]);
   check('listen: --print-unit prints a systemd unit whose stop timeout outlasts maxMin + stopGraceMin', r.status === 0 && /ExecStart=.* deploy listen/.test(r.stdout) && /KillMode=mixed/.test(r.stdout) && stop > (90 + 30) * 60, r.stdout); }
+
+// ── pool listen on a deploy device: presence, and the same deploy poller ──────
+person('laptop', ['deploy', 'policy', 'set', 'webapp', 'auto']);
+{
+  const poolEnv = { TRACEGATE_POOL_STATE: P('pool-state') };
+  tip = pushCommit('for-pool-listen');
+  reset();
+  person('mac-b', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
+  r = device(['pool', 'listen', '--once'], poolEnv);
+  const pres = JSON.parse(fs.readFileSync(P('bus', 'presence', 'tower-1.json'), 'utf8'));
+  check('pool listen: on a deploy device it answers deploy requests with the deploy listener\'s own poller', r.status === 0 && deployed().includes(`commit=${tip}`), `${why(r)} ${deployed()}`);
+  check('pool listen: ...and its presence names the projects it deploys and its capabilities', pres.host === 'tower-1' && pres.deploys?.join() === 'webapp,moving' && pres.capabilities?.join() === 'deploy', JSON.stringify(pres));
+  // one answerer per device: a live holder of the deploy lock
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' });
+  fs.writeFileSync(P('state', 'deploy-listen.lock'), JSON.stringify({ pid: holder.pid, startedAt: new Date().toISOString() }));
+  tip = pushCommit('for-lock');
+  reset();
+  person('mac-b', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
+  r = device(['pool', 'listen', '--once'], poolEnv);
+  check('pool listen: when another process already answers deploy requests, it keeps presence only', r.status === 0 && deployed() === '' && /answered by pid \d+; this listener keeps presence only/.test(r.stderr), why(r));
+  r = device(['deploy', 'listen', '--once']);
+  check('deploy listen: ...and the same lock keeps a second deploy listener from answering', r.status === 0 && deployed() === '' && /already answered by pid \d+/.test(r.stderr), why(r));
+  holder.kill();
+  // A pid whose process has exited and been reaped (a killed child here stays a zombie until
+  // this blocked event loop reaps it, and a zombie still answers kill(pid, 0)).
+  fs.writeFileSync(P('state', 'deploy-listen.lock'), JSON.stringify({ pid: spawnSync(process.execPath, ['-e', '']).pid, startedAt: new Date().toISOString() }));
+  r = device(['deploy', 'listen', '--once']);
+  check('deploy listen: a lock whose process is gone is taken over, and the waiting request is answered', r.status === 0 && deployed().includes(`commit=${tip}`) && !fs.existsSync(P('state', 'deploy-listen.lock')), `${why(r)} ${deployed()}`);
+}
 
 // ── review fixes: rollback, reuse, signer names, numeric flags ─────────────────
 const { openStore } = await import('../src/role/stores.mjs');

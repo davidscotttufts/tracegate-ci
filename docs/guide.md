@@ -1221,6 +1221,65 @@ tracegate deploy run webapp [--sha <expected tip>] [-- --preflight-only]
   12 checkout, 13 damaged state, 14 stopped before the command, 124 stopped after the grace; `--json` gives the verdict. `--wait-min` must be a
   number above 0.
 
+## Staying present in the pool
+
+`tracegate pool listen` keeps a machine present in the pool. Run one per machine, on every
+machine that gates, deploys or just takes part. Every 12 seconds (`--every`) it writes the
+machine's presence to the bus, at `<bus>/presence/<host>.json`: the host, the time, its pid and
+interval, its capabilities from the pool record, the tracegate version and, on a deploy device,
+the projects it deploys. Each machine writes only its own file, and nothing is ever deleted. It
+also copies new bus events to `<state>/bus-spool.jsonl`, one JSON line each, so tools on the
+machine can read notes without a network call. The spool keeps its last 2000 lines.
+
+`tracegate pool who` (or `--json`) lists every device: each one seen on the bus and each one
+registered in the pool, with its last-seen age. A device is **online** while its presence is
+under three of its own intervals old, **stale** after that, **stopped** once it has written a
+clean stop, and **never seen** if it is registered but has never written presence.
+
+```
+pool devices (bus gs://my-bucket/bus)
+  laptop-1                 online     seen 4s ago      gate           0.20.0
+  tower-1                  online     seen 9s ago      deploy         0.20.0
+  laptop-2                 stale      seen 3m ago      not registered 0.20.0
+```
+
+On a deploy device (one with a `deploy.json`, allowed to deploy by the pool), `pool listen` also
+answers deploy requests. It runs the same poller as `tracegate deploy listen`, on that file's
+`pollSec`, with that listener's own memory, so moving from one command to the other neither
+misses nor repeats a request. A lock in the deploy state dir means exactly one process per
+device answers requests: whichever of `deploy listen` and `pool listen` starts first. The other
+keeps presence only and says so. Presence keeps beating while a deploy runs.
+
+A second `pool listen` on the same machine exits 0 at once. SIGINT, SIGTERM, Ctrl+C, Ctrl+Break
+or closing the window stops it cleanly. A deploy in flight finishes under its own grace rules,
+the final presence is written, and only its own lock files are removed.
+
+### Starting it at login
+
+```
+tracegate pool listen --install [--bus gs://my-bucket/bus] [--dry-run]
+tracegate pool listen --status
+tracegate pool listen --uninstall
+```
+
+It installs per user, with no administrator rights. The bus, role store and host name are
+resolved when you install and written into the service, along with absolute paths to node, the
+CLI and a `PATH` that holds node and gcloud. The service then needs no repository and no shell
+profile. If no bus is configured, the install refuses: pass `--bus`. `--dry-run` prints every
+file and command and does nothing. Logs go to `<state>/listen.log`.
+
+| | What is installed | How |
+|---|---|---|
+| macOS | LaunchAgent `~/Library/LaunchAgents/dev.tracegate.pool-listen.plist`: RunAtLoad, KeepAlive, restarted at most once a minute | `launchctl bootstrap gui/<uid>`; uninstall with `bootout` |
+| Linux | systemd user unit `~/.config/systemd/user/tracegate-pool-listen.service`: Restart=always, RestartSec=60 | `systemctl --user daemon-reload` and `enable --now`. On a machine nobody logs in to, run `loginctl enable-linger "$USER"` once. Without a systemd user manager nothing is written, and it prints a crontab `@reboot` line instead |
+| Windows | Scheduled Task "tracegate pool listen" at logon for this user (restart on failure, no time limit). It runs a hidden launcher for `pool-listen.cmd`, which restarts the listener a minute after it exits | `Register-ScheduledTask` through PowerShell. If a policy refuses the task, the launcher goes in the Startup folder instead. Uninstall leaves a stop file, removes the task and stops the listener |
+
+The state dir is `~/.local/state/tracegate/pool` (`$XDG_STATE_HOME`) on macOS and Linux, and
+`%LOCALAPPDATA%\tracegate\pool` on Windows, or `$TRACEGATE_POOL_STATE`. A stop timeout for
+the service covers the longest deploy in `deploy.json` (install, run and grace, plus 5 minutes).
+A future `tracegate pool join` can offer `--install` as its last step, so a machine joins the
+pool and stays present in one go.
+
 ## Fleet
 
 Everything else here works on one repository. The fleet is the view across all of them on

@@ -6,6 +6,9 @@
 //   state     the live leases, one per running gate, deploy or release, each with the
 //             host, session, kind, lane, PRs, tree and a time it expires
 //   events/   one create-only JSON object per start, result, end or note
+//   presence/ one object per machine, <host>.json, overwritten by that machine's own
+//             `tracegate pool listen` every few seconds ("still here"); each machine
+//             writes only its own file, and a reader counts it online while it is fresh
 //
 // RULES (each has a test in test/bus.mjs and a sabotage witness):
 //   - ADVISORY. A lease never holds anything. A reader WARNS that another machine is
@@ -100,6 +103,19 @@ function dirStore(root) {
       let text; try { text = fs.readFileSync(path.join(ev, path.basename(name)), 'utf8'); } catch (e) { return { failed: e.code || e.message }; }
       try { return { data: JSON.parse(text) }; } catch { return { bad: 'not JSON' }; }
     },
+    // Overwritten in place through a rename, so a reader never sees half a file.
+    putPresence(file, data) {
+      const dir = path.join(root, 'presence');
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+      fs.writeFileSync(tmp, JSON.stringify(data));
+      fs.renameSync(tmp, path.join(dir, file));
+    },
+    presences() {
+      const dir = path.join(root, 'presence');
+      let names = []; try { names = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort(); } catch { return []; }
+      return names.map((f) => { try { return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { return null; } }).filter(Boolean);
+    },
   };
 }
 
@@ -156,6 +172,17 @@ function gcsStore(url, deadline) {
       const c = g(['storage', 'cat', `${base}/events/${path.basename(name)}`]);
       if (c.status !== 0) return { failed: why(c) };
       try { return { data: JSON.parse(c.stdout) }; } catch { return { bad: 'not JSON' }; }
+    },
+    // One call: no precondition, so each write replaces this machine's own object.
+    putPresence(file, data) {
+      const r = g(['storage', 'cp', '-', `${base}/presence/${file}`], JSON.stringify(data));
+      if (r.status !== 0) throw new Error(why(r));
+    },
+    presences() {
+      const l = g(['storage', 'ls', `${base}/presence/`]);
+      if (l.status !== 0) { if (notFound(l)) return []; throw new Error(why(l)); }
+      return l.stdout.split('\n').map((x) => x.trim()).filter((x) => x.endsWith('.json')).sort()
+        .map((u) => { const c = g(['storage', 'cat', u]); try { return c.status === 0 ? JSON.parse(c.stdout) : null; } catch { return null; } }).filter(Boolean);
     },
   };
 }
@@ -274,17 +301,54 @@ export function busStatus(o = {}) {
  *  every name listed, so a caller can mark them seen without reading them. Each event is
  *  { name, data } when read, { name, bad } when read but not JSON, or { name, failed } when
  *  the read itself failed: the caller must leave that one unseen and try it again. */
-export function eventsSince(seen, { max = 25, ms = Math.max(timeoutMs(), 60_000) } = {}) {
+export function eventsSince(seen, { max = 25, ms = Math.max(timeoutMs(), 60_000), cache = null } = {}) {
   return guarded((b) => {
     const all = b.store.eventNames();
     const fresh = all.filter((n) => !seen.has(n)).slice(0, max);
     const events = [];
     for (const name of fresh) {
+      // `cache` (a Map) lets two readers in one process (pool listen's spool and its deploy
+      // listener) read each event once. Only a successful read is kept: a failed one is retried.
+      if (cache?.has(name)) { events.push({ name, ...cache.get(name) }); continue; }
       if (Date.now() > b.deadline - 2000) break; // the rest next time
-      events.push({ name, ...b.store.readEvent(name) });
+      const r = b.store.readEvent(name);
+      if (cache && !r.failed) { cache.set(name, r); if (cache.size > 2000) cache.delete(cache.keys().next().value); }
+      events.push({ name, ...r });
     }
     return { all, events };
   }, { ms });
+}
+
+export const PRESENCE_SCHEMA = 'tracegate.presence/v1';
+/** The file a host's presence is kept in: the name made safe for a path, in lower case. */
+export const presenceFile = (host) => `${String(host).toLowerCase().replace(/[^a-z0-9._-]/g, '_').slice(0, 100) || 'unknown'}.json`;
+
+/** Write THIS machine's presence (only ever its own file). Never throws. */
+export function writePresence(fields = {}, o = {}) {
+  return guarded((b) => {
+    const host = hostName();
+    const data = { schema: PRESENCE_SCHEMA, host, at: new Date().toISOString(), ...fields };
+    b.store.putPresence(presenceFile(host), data);
+    return { presence: data };
+  }, o);
+}
+
+/** Every machine's presence, each marked online while fresher than 3 of its own intervals
+ *  (and its listener has not said it stopped). Never throws. */
+export function readPresences(o = {}) {
+  return guarded((b) => {
+    const now = o.now ?? Date.now();
+    const list = b.store.presences().filter((p) => p && typeof p.host === 'string' && typeof p.at === 'string');
+    return { url: b.url, presences: list.map((p) => presenceState(p, now)) };
+  }, o);
+}
+
+/** { ...p, ageS, online } for one presence record. */
+export function presenceState(p, now = Date.now()) {
+  const every = Number(p.listener?.everyS) > 0 ? Number(p.listener.everyS) : 12;
+  const ageS = Math.max(0, Math.round((now - Date.parse(p.at)) / 1000));
+  const online = !!p.listener && !p.stoppedAt && Number.isFinite(ageS) && ageS <= 3 * every;
+  return { ...p, ageS, online };
 }
 
 /** Live leases held by OTHER machines: what a train or deploy should warn about. */

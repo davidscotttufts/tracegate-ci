@@ -27,6 +27,8 @@ import { applyMachineEnv, loadDeployConfig, PROJECT } from './config.mjs';
 import { poolAllows, runDeploy } from './run.mjs';
 import { readPolicy } from './policy.mjs';
 import { STATE_EXIT, deviceMode, seenEvents, stateProblem } from './state.mjs';
+import path from 'node:path';
+import { instanceLock } from '../instance-lock.mjs';
 
 export const REQUEST = /^deploy-request ([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/;
 
@@ -46,11 +48,11 @@ export function notePolicies(cfg, log) {
   for (const n of Object.keys(cfg.projects)) deviceMode(cfg, n, policy, { record: true });
 }
 
-export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runDeploy, max = 25, now = Date.now }) {
+export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runDeploy, max = 25, now = Date.now, cache = null }) {
   const damaged = stateProblem(cfg);
   if (damaged) { log(damaged.message); return [{ refused: STATE_EXIT, why: damaged.message }]; }
   notePolicies(cfg, log);
-  const s = busApi.eventsSince(seen, { max });
+  const s = busApi.eventsSince(seen, { max, cache });
   if (!s.ok) { log(`bus: ${s.why === 'off' ? 'no bus configured ("bus" in deploy.json, or TRACEGATE_BUS)' : `unavailable (${s.why})`}`); return []; }
   const wanted = new Map(); // project → requesters, in order
   const maxAgeMs = cfg.requestMaxAgeMin * 60_000;
@@ -94,17 +96,16 @@ export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runD
   return outcomes;
 }
 
-export async function listen(o = {}) {
-  const log = (m) => process.stderr.write(`${new Date().toISOString()} tracegate deploy listen: ${m}\n`);
-  const cfg = loadDeployConfig();
-  applyMachineEnv(cfg);
-  const host = settings().host;
-  const allowed = poolAllows(host);
-  if (!allowed.ok) { log(allowed.why); return 11; }
-  let seen;
-  try { seen = seenEvents(cfg); } catch (e) { log(e.message); return STATE_EXIT; }
+/** The lock that makes one process per device answer deploy requests: `deploy listen` and
+ *  `pool listen` (which hosts the same poller) both take it. */
+export const deployLock = (cfg, o) => instanceLock(path.join(cfg.stateDir, 'deploy-listen.lock'), o);
+
+/** The deploy listener's loop body, so `deploy listen` and `pool listen` run the same code.
+ *  Throws StateError when the device's memory is damaged. tick() → 0, or STATE_EXIT. */
+export function deployPoller({ cfg, host, log, o = {}, cache = null, run }) {
+  const seen = seenEvents(cfg);
   const damaged = stateProblem(cfg);
-  if (damaged) { log(damaged.message); return STATE_EXIT; }
+  if (damaged) { const e = new Error(damaged.message); e.exitCode = STATE_EXIT; throw e; }
   // The first start on this device: what is on the bus was asked before it existed. Mark it
   // read, unread. Saved (and `first` cleared) only once a listing succeeded: until then each
   // poll tries again, so a bus that was away never turns its backlog into requests.
@@ -114,20 +115,38 @@ export async function listen(o = {}) {
     log(`bus: ${s.why === 'off' ? 'no bus configured' : `unavailable (${s.why})`}; the backlog is skipped once it can be listed`);
     return false;
   };
+  return {
+    async tick() {
+      if (seen.first && !o['catch-up']) { notePolicies(cfg, log); skipBacklog(); return 0; }
+      const r = await listenOnce({ cfg, host, seen, log, waitMin: o.waitMin ?? 0, cache, ...(run ? { run } : {}) });
+      return r[0]?.refused === STATE_EXIT ? STATE_EXIT : 0;
+    },
+  };
+}
+
+export async function listen(o = {}) {
+  const log = (m) => process.stderr.write(`${new Date().toISOString()} tracegate deploy listen: ${m}\n`);
+  const cfg = loadDeployConfig();
+  applyMachineEnv(cfg);
+  const host = settings().host;
+  const allowed = poolAllows(host);
+  if (!allowed.ok) { log(allowed.why); return 11; }
+  let poller;
+  try { poller = deployPoller({ cfg, host, log, o }); } catch (e) { log(e.message); return STATE_EXIT; }
+  const lock = deployLock(cfg);
+  if (!lock.ok) { log(`deploy requests on this device are already answered by pid ${lock.holder?.pid ?? '?'} (\`deploy listen\` or \`pool listen\`)`); return 0; }
   log(`listening as ${host} for ${Object.keys(cfg.projects).join(', ')} every ${cfg.pollSec} s`);
   let stop = false;
   // A stop while a deploy runs lets that deploy finish (run.mjs); the loop just ends after it.
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stop = true; });
-  for (;;) {
-    if (seen.first && !o['catch-up']) { notePolicies(cfg, log); skipBacklog(); }
-    else {
-      const r = await listenOnce({ cfg, host, seen, log, waitMin: o.waitMin ?? 0 });
-      if (r[0]?.refused === STATE_EXIT) return STATE_EXIT;
+  try {
+    for (;;) {
+      if (await poller.tick() === STATE_EXIT) return STATE_EXIT;
+      if (o.once || stop) return 0;
+      await delay(cfg.pollSec * 1000);
+      if (stop) return 0;
     }
-    if (o.once || stop) return 0;
-    await delay(cfg.pollSec * 1000);
-    if (stop) return 0;
-  }
+  } finally { lock.release(); }
 }
 
 /** Ask a deploy device, over the bus, to look at a project's tip. Never an approval. */

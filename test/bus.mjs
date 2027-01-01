@@ -153,6 +153,9 @@ else die('unsupported');
   const codes = await race(6, env);
   const s2 = B.busStatus();
   check('gcs: six machines claiming at once all land through 412 retries', codes.every((x) => x === 0) && s2.leases.filter((l) => l.host.startsWith('racer')).length === 6, JSON.stringify({ codes, n: s2.leases?.length }));
+  const w1 = B.writePresence({ listener: { pid: 1, everyS: 12 } }); const w2 = B.writePresence({ listener: { pid: 2, everyS: 12 } });
+  const pr = B.readPresences();
+  check('gcs presence: each write replaces this machine\'s one object, read back through gcloud', w1.ok && w2.ok && pr.ok && pr.presences.length === 1 && pr.presences[0].listener.pid === 2 && pr.presences[0].online, JSON.stringify(pr));
   process.env.TRACEGATE_BUS = busDir; delete process.env.TRACEGATE_GCLOUD;
 }
 
@@ -262,6 +265,44 @@ if (a[1] === 'rsync') {
   g('checkout', '-q', '-b', 'pr2', 'main'); fs.writeFileSync(path.join(repo, 'src', 'c.txt'), 'c\n'); g('add', '-A'); g('commit', '-qm', 'pr2'); g('checkout', '-q', 'main');
   console.log = () => {}; let r2; try { T.add({ pr: 'pr2' }); r2 = T.run({ gate: 'true', 'no-lease': true }); } finally { console.log = log; }
   check('train: an unreachable bus changes nothing about the train', r2.landed.join() === 'pr2' && !r2.invalidated, JSON.stringify(r2));
+}
+
+// ── presence: each machine says it is still here, in its own file ──────────
+{
+  const { resetContext } = await import('../src/config.mjs');
+  const as = (h) => { process.env.TRACEGATE_HOST = h; resetContext(); };
+  const dir = path.join(tmp, 'presence-bus');
+  process.env.TRACEGATE_BUS = dir;
+  as('laptop-2');
+  const other = B.writePresence({ listener: { pid: 22, everyS: 12 } });
+  const otherFile = path.join(dir, 'presence', 'laptop-2.json');
+  const before = fs.readFileSync(otherFile, 'utf8');
+  as('Laptop-1');
+  const a = B.writePresence({ listener: { pid: 11, everyS: 12 }, capabilities: ['deploy'], version: '9.9.9' });
+  const b = B.writePresence({ listener: { pid: 11, everyS: 12 }, capabilities: ['deploy'], version: '9.9.9' });
+  const files = fs.readdirSync(path.join(dir, 'presence')).sort();
+  check('presence: a machine writes only its own file, named by its host in lower case', other.ok && a.ok && b.ok && files.join() === 'laptop-1.json,laptop-2.json' && fs.readFileSync(otherFile, 'utf8') === before, files.join());
+  const r = B.readPresences();
+  const me = r.presences?.find((x) => x.host === 'Laptop-1');
+  check('presence: read back with the schema, capabilities and version, and online while fresh', r.ok && r.presences.length === 2 && me?.schema === 'tracegate.presence/v1' && me.capabilities.join() === 'deploy' && me.version === '9.9.9' && me.online && me.ageS <= 2, JSON.stringify(r));
+  const later = B.readPresences({ now: Date.now() + 37_000 });
+  check('presence: stale after three of its own intervals (36 s at 12 s), never deleted', later.presences.every((x) => !x.online) && later.presences.length === 2, JSON.stringify(later.presences?.map((x) => [x.host, x.ageS, x.online])));
+  B.writePresence({ listener: null, stoppedAt: new Date().toISOString() });
+  check('presence: a clean stop reads offline at once', B.readPresences().presences.find((x) => x.host === 'Laptop-1')?.online === false);
+  check('presence: an odd host name becomes a safe file name', B.presenceFile('Lab Box/7:x') === 'lab_box_7_x.json' && B.presenceFile('') === 'unknown.json');
+  fs.writeFileSync(path.join(dir, 'presence', 'broken.json'), '{not json');
+  check('presence: an unreadable file is skipped, not fatal', B.readPresences().presences.length === 2);
+  process.env.TRACEGATE_BUS = 'off';
+  check('presence: no bus is { ok: false }, never a throw', B.writePresence({}).ok === false && B.readPresences().ok === false);
+  process.env.TRACEGATE_BUS = busDir; as('here');
+  // the event cache: a second reader in the same process reads each event once
+  const seenA = new Set(); const seenB = new Set(); const cache = new Map();
+  B.note({ text: 'cache me' });
+  const r1 = B.eventsSince(seenA, { max: 500, cache });
+  const files0 = fs.readdirSync(path.join(busDir, 'events'));
+  const n = cache.size;
+  const r2 = B.eventsSince(seenB, { max: 500, cache });
+  check('events: a shared cache hands the second reader the same events without re-reading', r1.ok && r2.ok && n > 0 && r2.events.length === r1.events.length && r2.events.every((e, i) => JSON.stringify(e) === JSON.stringify(r1.events[i])) && files0.length >= n);
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
