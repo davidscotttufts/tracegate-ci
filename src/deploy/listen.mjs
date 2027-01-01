@@ -50,6 +50,7 @@ export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runD
   const damaged = stateProblem(cfg);
   if (damaged) { log(damaged.message); return [{ refused: STATE_EXIT, why: damaged.message }]; }
   notePolicies(cfg, log);
+  busApi.heartbeat('listener'); // its sign of life for `bus status --hosts`, at most every 5 min
   const s = busApi.eventsSince(seen, { max });
   if (!s.ok) { log(`bus: ${s.why === 'off' ? 'no bus configured ("bus" in deploy.json, or TRACEGATE_BUS)' : `unavailable (${s.why})`}`); return []; }
   const wanted = new Map(); // project → requesters, in order

@@ -796,6 +796,19 @@ can read:
 - `tracegate bus note --text "…"` leaves a message for the other machine's sessions.
   Anything that looks like a credential is refused.
 - `tracegate bus status` shows both machines. Agents use the `bus_status` tool.
+- When the bus can't be reached, a claim, release or note is kept in a local outbox
+  (`<ledger>/bus-outbox`, or `TRACEGATE_BUS_OUTBOX`) with its original time. The next bus
+  command on that machine sends the queue first, oldest first, before its own work. So a lease
+  end kept during an outage lands before the same machine's next lease. Event names are
+  create-only, so a resend never posts twice. A queued claim still returns its lease id.
+  Refusals, such as a note that looks like a credential, are never queued. `bus status` says
+  how many messages are waiting.
+- `tracegate bus status` also lists each host's newest sign of life: an event, a lease, a
+  deploy listener's `presence/<host>.json` (written at most every 5 minutes), or files in an
+  outside presence location (`"bus": {"url": "gs://…", "presence": "gs://…/presence"}`, or
+  `TRACEGATE_BUS_PRESENCE`). A host with a live lease or a listener that has written nothing for
+  15 minutes (`TRACEGATE_BUS_QUIET_MIN`) shows as `QUIET`. A host whose only recent sign is
+  presence while it holds a lease is flagged too: it's alive, but its work may be failing.
 - `tracegate sync --remote gs://my-bucket/ledger` shares the ledger the same way.
 
 ### Which account each bucket uses
