@@ -27,7 +27,15 @@
 //         "keep": ["node_modules", "scripts/deploy.env"],   // untracked paths `git clean` keeps
 //         "env": { "DEPLOY_ENV": "prod" },
 //         "maxMin": 90,                          // then a stop is asked for (never a kill)...
-//         "stopGraceMin": 30 } } }               // ...and the group is stopped after this (>= the canary)
+//         "stopGraceMin": 30,                    // ...and the group is stopped after this (>= the canary)
+//         "live": {                              // optional (field note 7): what is live now
+//           "probe": "bash scripts/live-sha.sh", // prints the live commit (7-40 hex) as its last line
+//           "deployable": ["backend/**", "frontend/**", "package-lock.json"],  // what a deploy ships
+//           "stamp": "bash scripts/stamp-live.sh", // moves the live stamp to TRACEGATE_DEPLOY_COMMIT
+//           "timeoutSec": 60 } } } }             // for the probe
+//   A tip that is already live is answered "already-live": nothing runs, no role, no approval
+//   used. When the live commit is an ancestor of the tip and no "deployable" path differs
+//   between them, "stamp" moves the stamp under the deployer role instead of a full deploy.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -68,7 +76,7 @@ function step(s, name) {
 export function normalizeProject(name, p) {
   if (!PROJECT.test(name)) fail(`project name ${JSON.stringify(name)}`);
   if (!isObject(p)) fail(`projects.${name}: an object`);
-  const known = ['checkout', 'remote', 'base', 'install', 'command', 'args', 'keep', 'env', 'maxMin', 'stopGraceMin', 'installMaxMin'];
+  const known = ['checkout', 'remote', 'base', 'install', 'command', 'args', 'keep', 'env', 'maxMin', 'stopGraceMin', 'installMaxMin', 'live'];
   for (const k of Object.keys(p)) if (!known.includes(k)) fail(`projects.${name}: unknown key ${k} (known: ${known.join(', ')})`);
   if (typeof p.checkout !== 'string' || !path.isAbsolute(p.checkout)) fail(`projects.${name}.checkout: an absolute path to a clone on this machine`);
   const remote = p.remote ?? 'origin';
@@ -99,7 +107,27 @@ export function normalizeProject(name, p) {
   // The install steps together get this long; then they are stopped (nothing is live yet).
   const installMaxMin = p.installMaxMin ?? 30;
   if (!(Number.isFinite(installMaxMin) && installMaxMin > 0 && installMaxMin <= 240)) fail(`projects.${name}.installMaxMin: 1..240`);
-  return { name, checkout: p.checkout, remote, base, install, command, args: [...args], keep: [...keep], env: { ...env }, maxMin, stopGraceMin, installMaxMin };
+  const live = p.live === undefined ? null : liveOf(p.live, `projects.${name}.live`);
+  return { name, checkout: p.checkout, remote, base, install, command, args: [...args], keep: [...keep], env: { ...env }, maxMin, stopGraceMin, installMaxMin, live };
+}
+
+/** A project's "live" block (field note 7), checked. */
+function liveOf(v, name) {
+  if (!isObject(v)) fail(`${name}: { "probe", "deployable"?, "stamp"?, "timeoutSec"? }`);
+  for (const k of Object.keys(v)) if (!['probe', 'deployable', 'stamp', 'timeoutSec'].includes(k)) fail(`${name}: unknown key ${k}`);
+  const probe = step(v.probe, `${name}.probe`);
+  let deployable = null;
+  if (v.deployable !== undefined) {
+    const ok = Array.isArray(v.deployable) && v.deployable.length > 0 && v.deployable.length <= 64
+      && v.deployable.every((d) => typeof d === 'string' && d && !d.startsWith('/') && !d.startsWith(':') && !d.split('/').includes('..') && !/[\x00-\x1f]/.test(d));
+    if (!ok) fail(`${name}.deployable: a non-empty list of paths or globs relative to the checkout (at most 64)`);
+    deployable = [...v.deployable];
+  }
+  const stamp = v.stamp === undefined ? null : step(v.stamp, `${name}.stamp`);
+  if (stamp && !deployable) fail(`${name}.stamp needs "deployable": the stamp may move only when no deployable path changed`);
+  const timeoutSec = v.timeoutSec ?? 60;
+  if (!(Number.isFinite(timeoutSec) && timeoutSec >= 1 && timeoutSec <= 300)) fail(`${name}.timeoutSec: 1..300`);
+  return { probe, deployable, stamp, timeoutSec };
 }
 
 /** The whole file, checked. Throws DeployConfigError, or returns null when there is none. */

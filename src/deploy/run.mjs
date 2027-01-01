@@ -23,13 +23,20 @@
 //      role is renewed while it runs. A stop signal or the time limit never kills the deploy
 //      mid-canary: it gets `stopGraceMin` to finish or roll back, and the role is released
 //      only after its whole process group has exited.
+// LIVE (field note 7, optional "live" in deploy.json), right after step 3 and before the
+// policy: a probe says which commit is live. The tip itself: "already-live", exit 0, and
+// nothing else happens (no role, no approval used, no install). A live commit that is an
+// ancestor of the tip with NO difference over the declared "deployable" paths: the "stamp"
+// command moves the live stamp, under the role (policy, approval and role check as for any
+// deploy), instead of a full cycle; verdict "stamped". Anything else, or a probe that fails:
+// a full deploy, as without the block. Only a run with no arguments takes either shortcut.
 // Start and end go to the release bus (advisory). Exit: the deploy command's own code, or
 // one of DEPLOY_EX below when it never ran.
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as busApi from '../bus.mjs';
 import { groupSpawnOptions, shellBin, stopTree, treeAlive } from '../shell.mjs';
-import { EX, RoleError, claim, guardStore, parseTtl, release, renew, settings, storeOf } from '../role/index.mjs';
+import { EX, RoleError, check as roleCheck, claim, guardStore, parseTtl, release, renew, settings, storeOf } from '../role/index.mjs';
 import { ADMIT_NAMESPACE, POOL_KEY, admittedCapabilities, deviceOf, isPending, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, checkArgs, loadDeployConfig } from './config.mjs';
 import { effectiveTrust } from './github-signers.mjs';
@@ -66,6 +73,39 @@ export function fetchTip(p) {
   const tip = git(p.checkout, ['rev-parse', '--verify', `refs/remotes/${p.remote}/${p.base}^{commit}`]);
   if (!SHA.test(tip)) throw Object.assign(new Error(`no tip for ${p.remote}/${p.base}`), { deploy: DEPLOY_EX.CHECKOUT });
   return tip;
+}
+
+const LIVE_SHA = /^[0-9a-f]{7,40}$/;
+const gitOk = (dir, args) => spawnSync('git', ['-C', dir, '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8', timeout: 5 * 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).status === 0;
+
+/** Which commit is live, by the project's probe: { ok, raw, sha (full, or null when this
+ * checkout does not have it), why }. Never throws. */
+export function probeLive(p, { env = process.env } = {}) {
+  if (!p.live) return { ok: false, why: 'no live probe configured' };
+  const r = spawnSync('/bin/sh', ['-c', p.live.probe.run], { cwd: `${p.checkout}/${p.live.probe.cwd}`, encoding: 'utf8',
+    timeout: p.live.timeoutSec * 1000, env: { ...env, ...p.env, TRACEGATE_DEPLOY_PROJECT: p.name } });
+  if (r.error) return { ok: false, why: `the live probe did not finish (${r.error.code === 'ETIMEDOUT' ? `over ${p.live.timeoutSec} s` : r.error.message})` };
+  if (r.status !== 0) return { ok: false, why: `the live probe exited ${r.status}` };
+  const raw = String(r.stdout ?? '').trim().split('\n').pop()?.trim().toLowerCase() ?? '';
+  if (!LIVE_SHA.test(raw)) return { ok: false, why: 'the live probe printed no commit (7 to 40 hex digits) on its last line' };
+  const full = git(p.checkout, ['rev-parse', '--verify', '-q', `${raw}^{commit}`], { allowFail: true });
+  return { ok: true, raw, sha: SHA.test(full) ? full : null, why: `live is ${raw.slice(0, 12)}` };
+}
+
+/** What a live probe means for deploying `tip`: { action: 'already-live'|'stamp'|'deploy', why }. */
+export function liveDecision(p, tip, probe) {
+  const t = tip.slice(0, 12);
+  if (!probe.ok) return { action: 'deploy', why: `${probe.why}: deploying in full` };
+  if (probe.sha === tip) return { action: 'already-live', why: `${t} is already live: nothing to do` };
+  if (!probe.sha) return { action: 'deploy', why: `the live commit ${probe.raw} is not in this checkout's history: deploying in full` };
+  const l = probe.sha.slice(0, 12);
+  if (!p.live.deployable) return { action: 'deploy', why: `live is ${l}, not ${t}, and no "deployable" paths are declared: deploying in full` };
+  if (!gitOk(p.checkout, ['merge-base', '--is-ancestor', probe.sha, tip])) return { action: 'deploy', why: `the live commit ${l} is not an ancestor of ${t}: deploying in full` };
+  // An empty diff over every deployable path: what a deploy would ship is byte-identical.
+  const same = gitOk(p.checkout, ['diff', '--quiet', probe.sha, tip, '--', ...p.live.deployable.map((d) => `:(glob)${d}`)]);
+  if (!same) return { action: 'deploy', why: `deployable paths changed between the live ${l} and ${t}: deploying in full` };
+  if (!p.live.stamp) return { action: 'deploy', why: `no deployable path changed since the live ${l}, but no "stamp" command is configured: deploying in full` };
+  return { action: 'stamp', why: `no deployable path changed since the live ${l}: moving the stamp to ${t} instead of a full deploy` };
 }
 
 /** May this device deploy at all? Only when the pool registers it with `deploy` and
@@ -188,6 +228,15 @@ export async function runDeploy(name, opts = {}) {
   try { tip = fetchTip(p); } catch (e) { return out('refused', e.deploy ?? DEPLOY_EX.CHECKOUT, { why: e.message }); }
   if (opts.sha && opts.sha !== tip) return out('refused', DEPLOY_EX.NOT_TIP, { commit: opts.sha, why: `refusing: ${opts.sha} is not the tip of ${p.remote}/${p.base} (${tip})` });
   if (opts.skipUnchanged && lastDeployed(cfg, name)?.sha === tip) return out('unchanged', DEPLOY_EX.OK, { commit: tip, why: `${tip.slice(0, 12)} is already the last deploy of ${name} here` });
+  // Field note 7: a commit that is already live costs nothing (see the header).
+  let stampFrom = null;
+  if (p.live && args.length === 0) {
+    const probe = probeLive(p);
+    const d = liveDecision(p, tip, probe);
+    log(`live: ${d.why}`);
+    if (d.action === 'already-live') return out('already-live', DEPLOY_EX.OK, { commit: tip, live: probe.sha, why: d.why });
+    if (d.action === 'stamp') stampFrom = probe.sha;
+  }
   // A tip whose deploy failed here is not retried on request: a person runs `deploy run` by
   // hand (which tries it again), or a newer tip arrives.
   const failedHere = opts.skipUnchanged ? lastFailed(cfg, name) : null;
@@ -249,6 +298,14 @@ export async function runDeploy(name, opts = {}) {
     OPENWOP_DEPLOY_ROLE: role, TRACEGATE_DEPLOY_PROJECT: name, TRACEGATE_DEPLOY_COMMIT: tip,
     // A hand run keeps whatever the person's own environment says; only the listener sets it.
     ...(opts.unattended ? { [UNATTENDED_ENV]: '1' } : {}) };
+  // The stamp instead of a full deploy (field note 7): under the role, checked right before.
+  if (stampFrom) {
+    try { roleCheck(role, { epoch }); } catch (e) { return finish(out('refused', e.exitCode ?? DEPLOY_EX.FENCED, { commit: tip, epoch, why: e.message })); }
+    const code = await runCommand(p.live.stamp, { dir: p.checkout, env: { ...env, TRACEGATE_LIVE_COMMIT: stampFrom }, maxMs: 10 * 60_000, graceMs: 5 * 60_000, log });
+    if (code !== 0) return finish(out('failed', code, { commit: tip, epoch, phase: 'stamp', why: `the stamp command exited ${code}; nothing recorded` }));
+    try { rememberDeployed(cfg, name, tip); } catch (e) { log(`could not record the outcome: ${e.message}`); }
+    return finish(out('stamped', DEPLOY_EX.OK, { commit: tip, epoch, live: stampFrom, why: `no deployable path changed since ${stampFrom.slice(0, 12)}: the stamp moved to ${tip.slice(0, 12)}` }));
+  }
   try {
     git(p.checkout, ['checkout', '--quiet', '--force', '--detach', tip]);
     git(p.checkout, ['clean', '-ffdxq', ...p.keep.flatMap((k) => ['-e', k])]);

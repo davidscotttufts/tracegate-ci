@@ -210,7 +210,7 @@ unreachable · 7 skipped: not a deploy target · 8 policy off · 9 not approved 
 (or the tip moved) · 11 not a deploy device (not in the pool, no `deploy`, or `gate`) · 12
 checkout problem · 13 the device's state files are damaged · 14 stopped before the command
 started · 124 the deploy was stopped after its time limit or a stop signal plus the grace.
-`deploy listen` answers `unchanged` for a tip already deployed here, `failed-before` (15) for
+`deploy listen` answers `already-live` (0) for a tip the live probe reports live, `stamped` (0) when only the stamp moved, `unchanged` for a tip already deployed here, `failed-before` (15) for
 a tip whose deploy failed here, and `expired` for a request older than `requestMaxAgeMin`.
 
 **Exit 75 means "refused for now"** (`REFUSED_FOR_NOW`, EX_TEMPFAIL). openwop-app's deploy.sh
@@ -218,6 +218,37 @@ exits 75 when the bus is unreachable or the same-target wait hits its cap. Nothi
 with the commit, so it is not recorded as a failed tip and not as a deploy. `deploy run` says
 `retry-later` and exits 75; `deploy listen` answers `retry-later` once and leaves the request
 unread, so the next poll tries again, until the request expires under `requestMaxAgeMin`.
+
+## A commit that is already live costs nothing (field note 7)
+
+A project's optional `live` block in `deploy.json` tells the device what is live, so it
+never rebuilds a commit that is already serving:
+
+```json
+"live": { "probe": "bash scripts/live-sha.sh", "deployable": ["backend/**", "frontend/**"],
+          "stamp": "bash scripts/stamp-live.sh", "timeoutSec": 60 }
+```
+
+Right after fetching the tip, and before the policy is read, `deploy run` runs the probe in
+the project's checkout. The probe prints the live commit (7 to 40 hex digits) as its last line.
+
+- **The tip is live:** the verdict is `already-live`, exit 0. Nothing else happens: no role is
+  claimed, no approval is read or used, and nothing is installed or run. `deploy listen`
+  answers `already-live` to the requester.
+- **Only non-deployable paths changed:** this applies when the live commit is an ANCESTOR of
+  the tip and `git diff live tip -- <deployable>` is empty (git glob pathspecs). Then `stamp`
+  moves the live stamp instead of a full cycle. The stamp is still a deploy action: the
+  policy, any approval and the role claim apply as for a full deploy. `role check` runs right
+  before it, and it gets `TRACEGATE_ROLE_EPOCH`, `TRACEGATE_DEPLOY_COMMIT` and
+  `TRACEGATE_LIVE_COMMIT`. The verdict is `stamped`, and the tip is recorded as deployed.
+- **Anything else deploys in full:** a deployable change, a live commit that is not an
+  ancestor or not in the checkout, no `deployable` list, no `stamp`, or a probe that fails,
+  times out or prints no commit. The log says which case applied.
+
+The condition is exact on purpose. A stamp that moved over any deployable difference would
+misstate what is live. `stamp` without `deployable` is refused by the config check. A run
+with arguments (`--preflight-only`, etc.) never takes either shortcut. `deploy doctor` shows
+what the probe says against the remote tip.
 
 ## Attended and unattended runs
 
