@@ -172,6 +172,36 @@ fs.writeFileSync(path.join(ledger, 'train.lock'), '999999');
 let stale = true; try { T.run(opts); } catch { stale = false; }
 check('...and a lock left by a dead process is taken over', stale && !fs.existsSync(path.join(ledger, 'train.lock')));
 
+// ── size at enqueue (field note 10) ─────────────────────────────────────────
+{
+  const { resetContext } = await import('../src/config.mjs');
+  const setTrain = (train) => { w('tracegate.config.json', JSON.stringify({ lanes: { app: { dir: '.', src: 'src' } }, ...(train ? { train } : {}) })); g('add', '-A'); g('commit', '-qm', 'config'); resetContext(); };
+  g('checkout', '-q', '-b', 'big', 'main');
+  for (let i = 0; i < 12; i++) w(`src/api/h${i}.txt`, `${i}\n`);
+  g('add', '-A'); g('commit', '-qm', 'big, part 1'); // two commits: the size is the whole PR, not its last commit
+  for (let i = 0; i < 5; i++) w(`web/ui/c${i}.txt`, `${'x'.repeat(400)}\n`);
+  g('add', '-A'); g('commit', '-qm', 'big'); g('checkout', '-q', 'main');
+  check('size: defaults are 150 files, 1 MB and warn; junk falls back to them', JSON.stringify(T.sizeLimits({ maxFiles: -3, oversize: 'nope' })) === JSON.stringify(T.SIZE_DEFAULTS));
+  check('size: the split groups changed files by directory, biggest first', JSON.stringify(T.splitBy(['src/api/a.ts', 'src/api/b.ts', 'web/ui/c.ts', 'README.md'])) === JSON.stringify([{ dir: 'src/api', files: 2 }, { dir: '.', files: 1 }, { dir: 'web/ui', files: 1 }].sort((a, b) => b.files - a.files || a.dir.localeCompare(b.dir))));
+  const m = T.sizeCheck(g('rev-parse', 'big').trim(), 'main', { maxFiles: 10, maxDiffBytes: 1000, oversize: 'warn' });
+  check('size: counts the files and diff bytes against the merge base, and says what is over', m.files === 17 && m.bytes > 2000 && m.over.length === 2 && /17 files \(limit 10\)/.test(m.over[0]) && m.split[0].dir === 'src/api' && m.split[0].files === 12, JSON.stringify(m));
+  setTrain({ maxFiles: 10, oversize: 'refuse' });
+  let err = ''; try { T.add({ pr: 'big' }); } catch (e) { err = e.message; }
+  check('size: "refuse" keeps an oversize PR out of the queue, with the split it needs', /too big to gate or review/.test(err) && /src\/api \(12\)/.test(err) && !T.queue().some((q) => q.pr === 'big'), err);
+  const ok = T.add({ pr: 'big', 'allow-large': 'a generated client, reviewed as one' });
+  const row = T.history(5).find((r) => r.pr === 'big' && r.event === 'add');
+  check('size: --allow-large queues it anyway and records why', ok.size.over.length === 1 && /oversize: 17 files.*allowed: a generated client/.test(row?.note ?? ''), JSON.stringify(row));
+  T.drop({ pr: 'big' });
+  setTrain({ maxFiles: 10 });
+  const warned = T.add({ pr: 'big' });
+  check('size: the default "warn" queues it and marks it oversize', T.queue().some((q) => q.pr === 'big') && warned.size.over.length === 1 && /oversize/.test(T.queue().find((q) => q.pr === 'big').note));
+  T.drop({ pr: 'big' });
+  setTrain({ maxFiles: 10, oversize: 'off' });
+  check('size: "off" measures nothing', T.add({ pr: 'big' }).size === null);
+  T.drop({ pr: 'big' });
+  setTrain(null);
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== train tests: ${fail} FAILED, ${pass} passed ==` : `\n== train tests: ${pass} passed ==`);
 process.exit(fail ? 1 : 0);

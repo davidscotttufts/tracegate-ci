@@ -867,6 +867,22 @@ tracegate train status
 The target only ever points at a commit whose exact tree passed. Nothing is pushed unless
 you ask.
 
+### Size at enqueue
+
+`train add` measures each PR against its target when it joins the queue: how many files it
+changes, and how big its patch is. A PR too big to review is better found at enqueue than after
+it has waited in line:
+
+```json
+{ "train": { "maxFiles": 150, "maxDiffBytes": 1000000, "oversize": "warn" } }
+```
+
+- `warn` (the default) queues it, prints a warning with a suggested split by directory, and
+  records `oversize: …` on its queue row.
+- `refuse` keeps it out of the queue with the same split. `--allow-large "<why>"` queues it
+  anyway and records why.
+- `off` measures nothing.
+
 ## Red Reader
 
 Every red `tracegate run` writes a packet: what failed, what Tracegate predicted, whether

@@ -88,6 +88,48 @@ export function holdStreak(pr, note) {
 }
 export const DEFAULT_MAX_HOLDS = 3;
 
+// ── size at enqueue (field note 10, 2027-01-01) ────────────────────────────────
+// A 180-file PR went past a review packet's 1 MB limit and a 385-file one was too big for GitHub
+// to return a diff; both waited in the queue before anyone found out. `train add` measures the PR
+// against its target and warns, or refuses, at once, with the split it needs.
+//   "train": { "maxFiles": 150, "maxDiffBytes": 1000000, "oversize": "warn" | "refuse" | "off" }
+export const SIZE_DEFAULTS = { maxFiles: 150, maxDiffBytes: 1_000_000, oversize: 'warn' };
+export function sizeLimits(cfg = null) {
+  const t = cfg ?? {};
+  const pos = (v, d) => (Number.isInteger(v) && v > 0 ? v : d);
+  const oversize = ['warn', 'refuse', 'off'].includes(t.oversize) ? t.oversize : SIZE_DEFAULTS.oversize;
+  return { maxFiles: pos(t.maxFiles, SIZE_DEFAULTS.maxFiles), maxDiffBytes: pos(t.maxDiffBytes, SIZE_DEFAULTS.maxDiffBytes), oversize };
+}
+
+/** Where a change could be split: changed files grouped by their first `depth` path parts, the
+ *  biggest groups first. Pure, so it is tested. */
+export function splitBy(files, depth = 2, max = 6) {
+  const groups = new Map();
+  for (const f of files) { const parts = f.split('/'); const k = parts.length === 1 ? '.' : parts.slice(0, Math.min(depth, parts.length - 1)).join('/'); groups.set(k, (groups.get(k) ?? 0) + 1); }
+  return [...groups.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, max).map(([dir, n]) => ({ dir, files: n }));
+}
+
+/** The PR's size against its target: { files, bytes, over: [why…], split } or { error }. */
+export function sizeCheck(sha, target, limits) {
+  const root = ctx().root;
+  const run = (args, max = 64 * 1024 * 1024) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: max });
+  let base = null;
+  for (const t of [target, `origin/${target}`]) { const m = run(['merge-base', t, sha]); if (m.status === 0 && m.stdout.trim()) { base = m.stdout.trim(); break; } }
+  if (!base) return { error: `no merge base with ${target}` };
+  const names = run(['diff', '--name-only', '--no-renames', `${base}..${sha}`]);
+  if (names.status !== 0) return { error: (names.stderr || '').trim().split('\n').pop() };
+  const files = names.stdout.split('\n').filter(Boolean);
+  // Bytes of the patch a reviewer or a review packet would see. A diff bigger than the buffer is
+  // over any sane limit: count it as the buffer size rather than failing.
+  const cap = Math.max(limits.maxDiffBytes * 4, 8 * 1024 * 1024);
+  const d = spawnSync('git', ['-C', root, 'diff', '--no-color', `${base}..${sha}`], { maxBuffer: cap });
+  const bytes = d.error?.code === 'ENOBUFS' ? cap : (d.stdout?.length ?? 0);
+  const over = [];
+  if (files.length > limits.maxFiles) over.push(`${files.length} files (limit ${limits.maxFiles})`);
+  if (bytes > limits.maxDiffBytes) over.push(`a ${Math.round(bytes / 1024)} KB diff${d.error?.code === 'ENOBUFS' ? ' or more' : ''} (limit ${Math.round(limits.maxDiffBytes / 1024)} KB)`);
+  return { files: files.length, bytes, over, split: over.length ? splitBy(files) : [] };
+}
+
 export function add(o) {
   const [id, ref] = String(o.pr ?? '').split('=');
   if (!id || !ID.test(id)) throw new Error('train add: --pr <id>=<ref> (or --pr <branch>)');
@@ -95,8 +137,21 @@ export function add(o) {
   const sha = git('rev-parse', '--verify', `${r}^{commit}`).trim();
   const target = o.target && o.target !== true ? o.target : 'main';
   if (queue().some((q) => q.pr === id)) throw new Error(`train add: ${id} is already queued`);
-  appendTsv('trainq-', TRAINQ_HEADER, [now(), id, r, sha, target, 'add', '']);
-  return { pr: id, ref: r, sha, target };
+  const limits = sizeLimits(ctx().train);
+  let size = null; let note = '';
+  if (limits.oversize !== 'off') {
+    size = sizeCheck(sha, target, limits);
+    if (size.over?.length) {
+      const split = size.split.map((g) => `${g.dir} (${g.files})`).join(', ');
+      const allow = o['allow-large'] && o['allow-large'] !== true ? String(o['allow-large']).replace(/[\t\n\r]/g, ' ').slice(0, 200) : null;
+      if (limits.oversize === 'refuse' && !allow) {
+        throw new Error(`train add: ${id} is too big to gate or review as one change: ${size.over.join(' and ')}. Split it, for example by ${split}; or queue it anyway with --allow-large "<why>"`);
+      }
+      note = `oversize: ${size.over.join(', ')}${allow ? `; allowed: ${allow}` : ''}`;
+    }
+  }
+  appendTsv('trainq-', TRAINQ_HEADER, [now(), id, r, sha, target, 'add', note]);
+  return { pr: id, ref: r, sha, target, size };
 }
 
 export function drop(o) {
@@ -328,9 +383,15 @@ export function status(o = {}) {
 }
 
 export function train(sub, o) {
-  if (sub === 'add') { const r = add(o); console.log(`tracegate train: ${r.pr} queued for ${r.target} at ${r.sha.slice(0, 12)}`); return 0; }
+  if (sub === 'add') {
+    const r = add(o);
+    console.log(`tracegate train: ${r.pr} queued for ${r.target} at ${r.sha.slice(0, 12)}${r.size?.files !== undefined ? ` (${r.size.files} files, ${Math.round(r.size.bytes / 1024)} KB)` : ''}`);
+    if (r.size?.over?.length) console.error(`WARN train: ${r.pr} is oversize: ${r.size.over.join(' and ')}. A review packet or GitHub's diff may not take it; consider splitting it by ${r.size.split.map((g) => `${g.dir} (${g.files})`).join(', ')}.`);
+    if (r.size?.error) console.error(`train: size not measured (${r.size.error})`);
+    return 0;
+  }
   if (sub === 'drop') { drop(o); console.log(`tracegate train: ${o.pr} dropped`); return 0; }
   if (sub === 'status') { const s = status(o); console.log(o.json ? JSON.stringify(s, null, 2) : [`queued (${s.queued.length}):`, ...s.queued.map((p) => `  ${p.pr.padEnd(16)} ${p.sha} → ${p.target}  (${p.ref})`), 'recent:', ...s.recent.map((r) => `  ${r.at}  ${r.pr.padEnd(16)} ${r.event}${r.note ? `  ${r.note}` : ''}`)].join('\n')); return 0; }
   if (sub === 'run') { const r = run(o); if (o.json) console.log(JSON.stringify(r, null, 2)); return r.invalidated || r.stopped || r.rejected.length || r.held.length ? 1 : 0; }
-  throw new Error('train: add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--max-holds n] [--push] [--remote-gate] [--json]');
+  throw new Error('train: add --pr <id>=<ref> [--target main] [--allow-large "<why>"] | drop --pr <id> | status [--json] | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--no-verdict] [--max-holds n] [--push] [--remote-gate] [--json]');
 }
