@@ -811,6 +811,34 @@ can read:
   presence while it holds a lease is flagged too: it's alive, but its work may be failing.
 - `tracegate sync --remote gs://my-bucket/ledger` shares the ledger the same way.
 
+### The bus in a git remote
+
+Collaborators who can push to a repository can share a bus with no cloud account:
+
+```json
+{ "bus": "git+https://github.com/my-org/my-repo.git" }
+```
+
+- The state is one ref (`refs/tracegate/bus/state`), written by compare-and-swap with
+  `git push --force-with-lease`. Each event is its own ref under `refs/tracegate/bus/events/`,
+  created with a lease that requires the ref not to exist, so a resend never posts twice. A
+  deploy listener's sign of life is a ref under `refs/tracegate/bus/presence/`. Add
+  `#<prefix>` to the URL to use another ref prefix.
+- Reads keep a local cache repository (under the ledger, or `~/.local/state/tracegate/git-bus`),
+  so a reader fetches only events it hasn't seen.
+- Each call takes about 1–2 s against a hosted remote, compared with tens of milliseconds for
+  Cloud Storage. That suits deploy requests and a few machines. For a busy bus, a bucket is
+  better. Every call counts against the host's rate limits, so poll a minute apart, not
+  seconds.
+- Events older than 30 days are deleted, at most once a day (`"bus": {"url": …, "keepDays": 30}`,
+  or `TRACEGATE_BUS_KEEP_DAYS`).
+- **Custom refs are not protected by branch rules.** Anyone who can push to the repository can
+  write or delete these refs. Give write access only to people you would trust with the bus.
+  The bus is advisory: a lease or a note never grants anything, and a deploy still needs its
+  device's own signed policy.
+- No credentials are stored. Git uses whatever you already use for that remote (an SSH key, or
+  `gh auth setup-git`), and never prompts: `GIT_TERMINAL_PROMPT=0`.
+
 ### Which account each bucket uses
 
 By default every Cloud Storage call runs as gcloud's active account. On a laptop that is
