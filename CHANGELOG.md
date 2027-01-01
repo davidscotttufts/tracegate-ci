@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **0.20.0: `tracegate pool listen`, presence on the bus, and auto-start on macOS, Linux and
+  Windows.** One listener per machine writes `<bus>/presence/<host>.json` every 12 s (its own
+  file only) and copies new bus events to a local spool. On a deploy device it also answers
+  deploy requests with the same poller as `deploy listen`. A per-device deploy lock means one
+  process answers, whichever of the two starts first. `tracegate pool who` lists each device as
+  online, stale, stopped or never seen. `pool listen --install | --uninstall | --status
+  [--dry-run]` starts it at login per user with no admin rights: a LaunchAgent, a systemd user
+  unit, or a logon Scheduled Task (with a Startup-folder fallback). See "Staying present in the
+  pool" in docs/guide.md.
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
   `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,

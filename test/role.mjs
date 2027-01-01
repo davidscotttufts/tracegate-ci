@@ -349,6 +349,102 @@ const lease = (host, args) => spawnSync(process.execPath, [CLI, 'lease', '--quie
   check('MCP: deploy_target_set changes the target with --allow-write, audited', !rw(1)?.result?.isError && after.devices.join() === 'mac-a,mac-b' && snap().history.at(-1).reason === 'from an agent', JSON.stringify(rw(1)));
 }
 
+// ── pool listen: presence, the spool, one per machine; pool who ─────────────
+{
+  const bus = path.join(tmp, 'listen-bus');
+  const pstate = (h) => path.join(tmp, `pool-state-${h}`);
+  const env = (h) => ({ TRACEGATE_BUS: bus, TRACEGATE_POOL_STATE: pstate(h), TRACEGATE_DEPLOY_CONFIG: path.join(tmp, 'no-deploy.json') });
+  const pl = (h, args) => spawnSync(process.execPath, [CLI, 'pool', ...args], { cwd: repo, env: { ...baseEnv, TRACEGATE_HOST: h, ...env(h) }, encoding: 'utf8', timeout: 30000 });
+  const first = pl('laptop-1', ['listen', '--once']);
+  const pres = JSON.parse(fs.readFileSync(path.join(bus, 'presence', 'laptop-1.json'), 'utf8'));
+  check('pool listen: writes this machine\'s presence (schema, pid, interval, version) and ends cleanly with --once', first.status === 0 && pres.schema === 'tracegate.presence/v1' && pres.host === 'laptop-1' && pres.stoppedAt && typeof pres.version === 'string', `${first.status} ${first.stderr}`);
+  spawnSync(process.execPath, [CLI, 'bus', 'note', '--text', 'hello laptop-1', '--to', 'laptop-1'], { cwd: repo, env: { ...baseEnv, TRACEGATE_HOST: 'laptop-2', TRACEGATE_BUS: bus }, encoding: 'utf8' });
+  pl('laptop-1', ['listen', '--once']);
+  const spool = fs.readFileSync(path.join(pstate('laptop-1'), 'bus-spool.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  check('pool listen: new bus events land in the local spool, one JSON line each, with the event name', spool.length === 1 && spool[0].text === 'hello laptop-1' && spool[0].name.endsWith('.json'), JSON.stringify(spool));
+  pl('laptop-1', ['listen', '--once']);
+  check('pool listen: an event is spooled once', fs.readFileSync(path.join(pstate('laptop-1'), 'bus-spool.jsonl'), 'utf8').trim().split('\n').length === 1);
+  // one per machine: a live lock holder (another process) makes a second copy exit 0 at once
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(pstate('laptop-1'), 'listen.lock'), JSON.stringify({ pid: holder.pid, startedAt: new Date().toISOString() }));
+  const t0 = fs.statSync(path.join(bus, 'presence', 'laptop-1.json')).mtimeMs;
+  const second = pl('laptop-1', ['listen', '--once']);
+  check('pool listen: a second copy on the same machine exits 0 and writes nothing', second.status === 0 && /already running on this machine \(pid \d+\)/.test(second.stdout) && fs.statSync(path.join(bus, 'presence', 'laptop-1.json')).mtimeMs === t0, second.stdout + second.stderr);
+  holder.kill();
+  await sleep(200);
+  const third = pl('laptop-1', ['listen', '--once']);
+  check('pool listen: a lock whose process is gone is taken over', third.status === 0 && !/already running/.test(third.stdout) && !fs.existsSync(path.join(pstate('laptop-1'), 'listen.lock')), third.stdout + third.stderr);
+  const { instanceLock } = await import('../src/instance-lock.mjs');
+  const lf = path.join(tmp, 'il', 'x.lock');
+  const a = instanceLock(lf, { pid: 101, alive: () => true });
+  const b = instanceLock(lf, { pid: 202, alive: () => true });
+  const c = instanceLock(lf, { pid: 303, alive: () => false });
+  check('instance lock: held → refused with the holder; dead holder → taken; only the owner releases', a.ok && !b.ok && b.holder.pid === 101 && c.ok && (a.release(), fs.existsSync(lf)) && (c.release(), !fs.existsSync(lf)));
+  // pool who: presence beside the pool record
+  pl('laptop-2', ['listen', '--once']);
+  const w = JSON.parse(pl('laptop-1', ['who', '--json']).stdout || '{}');
+  const d1 = w.devices?.find((d) => d.name === 'laptop-1');
+  check('pool who: lists every machine seen on the bus with its state and last-seen age', w.devices?.length >= 2 && d1?.state === 'stopped' && Number.isInteger(d1.lastSeenS), JSON.stringify(w));
+  const { whoRows } = await import('../src/role/pool-listen.mjs');
+  const rows = whoRows([{ host: 'laptop-1', online: true, ageS: 3, version: '1' }, { host: 'laptop-3', online: false, ageS: 999 }], { devices: { 'Laptop-1': { capabilities: ['deploy'] }, 'build-box': { capabilities: ['gate'] } } });
+  check('pool who: joins presence to the pool record by name (any case); registered but silent is "never seen"', rows[0].name === 'laptop-1' && rows[0].state === 'online' && rows[0].capabilities.join() === 'deploy' && rows.find((r) => r.name === 'build-box')?.state === 'never seen' && rows.find((r) => r.name === 'laptop-3')?.state === 'stale' && !rows.find((r) => r.name === 'laptop-3').registered, JSON.stringify(rows));
+}
+
+// ── pool listen --install: macOS, Linux and Windows, planned as data ─────────
+{
+  const S = await import('../src/role/pool-service.mjs');
+  const L = await import('../src/role/pool-listen.mjs');
+  const env = { TRACEGATE_BUS: 'gs://example-bus/bus', TRACEGATE_HOST: 'laptop-1', PATH: '/opt/node 22/bin:/usr/bin' }; // leak-check: allow (an example bucket)
+  // macOS
+  const mac = S.servicePlan({ platform: 'darwin', home: '/Users/you', uid: 501, node: '/opt/node 22/bin/node', cli: '/opt/tg & co/src/cli.mjs', env, stateDir: '/Users/you/.local/state/tracegate/pool', stopSec: 30 });
+  const pl = mac.files[0].content;
+  let lint = 'skipped';
+  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/plutil')) { const f = path.join(tmp, 'agent.plist'); fs.writeFileSync(f, pl); lint = spawnSync('/usr/bin/plutil', ['-lint', f], { encoding: 'utf8' }).status === 0 ? 'ok' : 'bad'; }
+  check('install (macOS): a LaunchAgent that starts at login, restarts at most once a minute, with the paths escaped', mac.file === '/Users/you/Library/LaunchAgents/dev.tracegate.pool-listen.plist' && /<key>RunAtLoad<\/key><true\/>/.test(pl) && /<key>KeepAlive<\/key><true\/>/.test(pl) && /<key>ThrottleInterval<\/key><integer>60<\/integer>/.test(pl) && pl.includes('<string>/opt/tg &amp; co/src/cli.mjs</string>') && pl.includes('<key>TRACEGATE_BUS</key>') && lint !== 'bad', `${lint}\n${pl}`);
+  check('install (macOS): loaded with launchctl bootstrap gui/<uid>, removed with bootout', mac.install.map((c) => c.argv.join(' ')).join(' | ') === 'launchctl bootout gui/501/dev.tracegate.pool-listen | launchctl bootstrap gui/501 /Users/you/Library/LaunchAgents/dev.tracegate.pool-listen.plist' && mac.install[0].mayFail && mac.uninstall[0].argv.join(' ') === 'launchctl bootout gui/501/dev.tracegate.pool-listen');
+  // Linux
+  const lin = S.servicePlan({ platform: 'linux', home: '/home/you', node: '/opt/node 22/bin/node', cli: '/opt/tg/src/cli.mjs', env: { ...env, TRACEGATE_ROLES_STORE: 'file:///srv/100%/roles' }, stateDir: '/home/you/.local/state/tracegate/pool', stopSec: 9300 });
+  const unit = lin.files[0].content;
+  check('install (Linux): a systemd user unit, Restart=always every 60 s, arguments quoted and % escaped', lin.file === '/home/you/.config/systemd/user/tracegate-pool-listen.service' && unit.includes('ExecStart="/opt/node 22/bin/node" "/opt/tg/src/cli.mjs" pool listen') && /^Restart=always$/m.test(unit) && /^RestartSec=60$/m.test(unit) && unit.includes('Environment="TRACEGATE_ROLES_STORE=file:///srv/100%%/roles"') && /^TimeoutStopSec=9300$/m.test(unit) && /^WantedBy=default.target$/m.test(unit), unit);
+  check('install (Linux): daemon-reload then enable --now, after checking for a user manager; the linger hint is printed', lin.precheck.argv.join(' ') === 'systemctl --user show-environment' && lin.install.map((c) => c.argv.join(' ')).join(' | ') === 'systemctl --user daemon-reload | systemctl --user enable --now tracegate-pool-listen.service' && lin.notes.some((n) => /loginctl enable-linger/.test(n)));
+  // Windows: a path with a space and an apostrophe
+  const wenv = { TRACEGATE_BUS: 'gs://example-bus/bus', PATH: 'C:\\Program Files\\nodejs;C:\\Windows\\System32' }; // leak-check: allow (an example bucket)
+  const win = S.servicePlan({ platform: 'win32', home: "C:\\Users\\o'neil sam", node: 'C:\\Program Files\\nodejs\\node.exe', cli: "C:\\Users\\o'neil sam\\AppData\\Roaming\\npm\\node_modules\\tracegate-ci\\src\\cli.mjs", env: wenv, stateDir: "C:\\Users\\o'neil sam\\AppData\\Local\\tracegate\\pool", appData: "C:\\Users\\o'neil sam\\AppData\\Roaming" });
+  const [cmd, vbs] = win.files.map((f) => f.content);
+  check('install (Windows): a .cmd loop with quoted paths that stops on the stop file and restarts after 60 s', cmd.includes(`"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\o'neil sam\\AppData\\Roaming\\npm\\node_modules\\tracegate-ci\\src\\cli.mjs" pool listen >> "C:\\Users\\o'neil sam\\AppData\\Local\\tracegate\\pool\\listen.log" 2>&1`) && cmd.includes('set "TRACEGATE_BUS=gs://example-bus/bus"') && /timeout \/t 60/.test(cmd) && (cmd.match(/if exist "[^"]+\\stop" goto end/g) ?? []).length === 2 && cmd.includes('\r\n'), cmd); // leak-check: allow (an example bucket)
+  check('install (Windows): a hidden launcher (wscript, window 0, no wait)', vbs.startsWith('CreateObject("WScript.Shell").Run """C:\\Users\\o\'neil sam\\AppData\\Local\\tracegate\\pool\\pool-listen.cmd""", 0, False'), vbs);
+  const ps = win.install[0];
+  const decoded = Buffer.from(ps.argv.at(-1), 'base64').toString('utf16le');
+  check('install (Windows): a per-user logon task through Register-ScheduledTask, with the launcher path quoted for PowerShell', ps.argv.slice(0, 6).join(' ') === 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand' && decoded === ps.script && decoded.includes(`-Argument '"C:\\Users\\o''neil sam\\AppData\\Local\\tracegate\\pool\\pool-listen.vbs"'`) && /-AtLogOn -User \$me/.test(decoded) && /-RunLevel Limited/.test(decoded) && /-RestartCount 999/.test(decoded) && decoded.includes("-TaskName 'tracegate pool listen'"), decoded);
+  check('install (Windows): a % in a value is doubled for cmd.exe, and a quote is refused', S.windowsLoop({ node: 'n', cli: 'c', env: { X: '50%' }, logFile: 'l', stopFile: 's' }).includes('set "X=50%%"') && (() => { try { S.windowsLoop({ node: 'n"', cli: 'c', env: {}, logFile: 'l', stopFile: 's' }); return false; } catch { return true; } })());
+  // carrying it out, with fake runners
+  const fake = (fails = []) => { const d = { ran: [], wrote: {}, removed: [], lines: [], stopped: 0 }; Object.assign(d, { run: (argv) => { d.ran.push(argv[0] === 'powershell.exe' ? 'powershell' : argv.join(' ')); return { status: fails.some((f) => argv.join(' ').startsWith(f)) ? 1 : 0, stdout: '', stderr: 'Access is denied.' }; }, write: (f, c) => { d.wrote[f] = c; }, remove: (f) => { d.removed.push(f); }, exists: (f) => f in d.wrote || f.endsWith('.plist'), print: (l) => d.lines.push(l), stopRunning: () => { d.stopped++; } }); return d; };
+  const dm = fake();
+  const code = S.carryOut('install', mac, dm);
+  check('install: writes the file, then runs the commands in order, and prints both', code === 0 && Object.keys(dm.wrote).join() === mac.file && dm.ran.join(' | ') === mac.install.map((c) => c.argv.join(' ')).join(' | ') && dm.lines.some((l) => l.startsWith(`wrote ${mac.file}`)) && dm.lines.some((l) => l.startsWith('$ launchctl bootstrap')), dm.lines.join('\n'));
+  const dd = fake();
+  S.carryOut('install', win, dd, { dryRun: true });
+  check('install --dry-run: prints every file and command (the PowerShell too), writes and runs nothing', !Object.keys(dd.wrote).length && !dd.ran.length && dd.lines.some((l) => l.startsWith('would write') && l.endsWith('pool-listen.cmd:')) && dd.lines.some((l) => l.includes('Register-ScheduledTask')), dd.lines.join('\n'));
+  const dw = fake(['powershell.exe']);
+  const wcode = S.carryOut('install', win, dw);
+  check('install (Windows): a task that cannot be registered falls back to the Startup folder', wcode === 0 && win.startup in dw.wrote && dw.ran.at(-1).startsWith('wscript.exe ') && dw.removed.includes(win.stopFile) && win.startup.endsWith('\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\tracegate-pool-listen.vbs'), JSON.stringify(dw));
+  const dl = fake(['systemctl --user show-environment']);
+  check('install (Linux): no systemd user manager → nothing written, exit 1, and what to do instead', S.carryOut('install', lin, dl) === 1 && !Object.keys(dl.wrote).length && dl.lines.some((l) => /@reboot/.test(l)), dl.lines.join('\n'));
+  const du = fake(); du.wrote[win.cmdFile ?? win.files[0].path] = 'x'; du.wrote[win.startup] = 'x';
+  S.carryOut('uninstall', win, du);
+  check('uninstall (Windows): leaves the stop file first, unregisters the task, stops the running listener, removes the files', du.wrote[win.stopFile] === 'stop\n' && du.ran[0] === 'powershell' && du.stopped === 1 && du.removed.includes(win.startup) && du.removed.includes(win.files[0].path));
+  const dmu = fake(); S.carryOut('uninstall', mac, dmu);
+  check('uninstall (macOS): bootout, then the plist is removed', dmu.ran[0] === 'launchctl bootout gui/501/dev.tracegate.pool-listen' && dmu.removed.includes(mac.file));
+  // the environment the service gets
+  let refused = ''; try { L.serviceEnv({ bus: null, s: { host: 'h', url: null } }); } catch (e) { refused = e.message; }
+  const se = L.serviceEnv({ env: { PATH: '/opt/gc/bin:/usr/bin' }, platform: 'linux', exists: (f) => f === '/opt/gc/bin/gcloud', node: '/opt/node/bin/node', bus: 'file:///srv/bus', s: { host: 'laptop-1', url: 'file:///srv/roles' } });
+  const sw = L.serviceEnv({ env: { Path: 'C:\\Program Files\\nodejs;C:\\sdk\\bin', PATHEXT: '.EXE;.CMD', SystemRoot: 'C:\\Windows' }, platform: 'win32', exists: (f) => f === 'C:\\sdk\\bin\\gcloud.cmd', node: 'C:\\Program Files\\nodejs\\node.exe', bus: 'file:///srv/bus', s: { host: 'pc-1', url: null } });
+  check('install: the service gets the bus, role store and host resolved now, and a PATH with node and gcloud; no bus is refused', /no bus to listen on/.test(refused) && se.TRACEGATE_BUS === 'file:///srv/bus' && se.TRACEGATE_ROLES_STORE === 'file:///srv/roles' && se.TRACEGATE_HOST === 'laptop-1' && se.PATH.split(':').slice(0, 2).join() === '/opt/node/bin,/opt/gc/bin' && sw.PATH.startsWith('C:\\Program Files\\nodejs;C:\\sdk\\bin;C:\\Windows\\System32'), JSON.stringify({ se, sw }));
+  check('install: the stop timeout covers the longest deploy (install + run + grace, plus 5 min)', L.stopSecFor(null) === 30 && L.stopSecFor({ projects: { a: { installMaxMin: 30, maxMin: 90, stopGraceMin: 30 }, b: { installMaxMin: 10, maxMin: 200, stopGraceMin: 10 } } }) === 220 * 60 + 300);
+  const poolDirs = [L.poolStateDir({ env: {}, home: '/home/you', platform: 'linux' }), L.poolStateDir({ env: { LOCALAPPDATA: 'C:\\Users\\sam\\AppData\\Local' }, home: 'C:\\Users\\sam', platform: 'win32' }), L.poolStateDir({ env: { TRACEGATE_POOL_STATE: '/x' }, home: '/h', platform: 'darwin' })];
+  check('pool state dir: per user, per platform, or TRACEGATE_POOL_STATE', poolDirs.join(' | ') === '/home/you/.local/state/tracegate/pool | C:\\Users\\sam\\AppData\\Local\\tracegate\\pool | /x', poolDirs.join(' | '));
+}
+
 stopBroker();
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== role tests: ${fail} FAILED, ${pass} passed ==` : `\n== role tests: ${pass} passed ==`);

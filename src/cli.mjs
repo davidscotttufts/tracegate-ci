@@ -137,6 +137,14 @@ const USAGE = `usage: tracegate <command> [options]
           | device set <name> --capabilities gate,deploy|none | device remove <name>
                                        the devices in the pool (laptops, Linux boxes, cloud
                                        runners) and what each may do: gate, deploy
+  pool    who [--json]                 every device: online, stale or stopped, from each one's
+                                       presence on the bus, beside the pool record
+  pool    listen [--every 12] [--bus url]
+                                       keep this machine present in the pool (and answer deploy
+                                       requests on a deploy device); one per machine
+  pool    listen --install|--uninstall|--status [--dry-run]
+                                       start it at every login: a LaunchAgent (macOS), a systemd
+                                       user unit (Linux) or a Scheduled Task (Windows); no admin
 
 Broker (one queue for the machine's CI work; see docs/design/broker.md):
   lease   [--class c] [--tokens n] [--min-tokens m] [--mem-per-token MB] [--exclusive]
@@ -272,7 +280,7 @@ try {
   else if (cmd === 'pr') process.exitCode = (await import('./pr.mjs')).prCli(o, process.argv.slice(3));
   else if (cmd === 'deploy') process.exitCode = await (await import('./deploy/cli.mjs')).deployCli(process.argv.slice(3), o, rest);
   else if (cmd === 'deploy-target') process.exitCode = (await import('./role/pool-cli.mjs')).deployTargetCli(process.argv[3], process.argv.slice(3), o);
-  else if (cmd === 'pool') process.exitCode = (await import('./role/pool-cmd.mjs')).poolCli(process.argv[3], process.argv.slice(3), o);
+  else if (cmd === 'pool') process.exitCode = await (await import('./role/pool-cmd.mjs')).poolCli(process.argv[3], process.argv.slice(3), o);
   else if (cmd === 'role') { const n = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined; process.exitCode = await (await import('./role/index.mjs')).roleCli(process.argv[3], n, o); }
   else if (cmd === 'lease') process.exitCode = await (await import('./broker/client.mjs')).lease(o, rest);
   else if (cmd === 'observe') process.exitCode = await (await import('./broker/client.mjs')).observe(o);
