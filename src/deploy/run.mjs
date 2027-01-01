@@ -203,11 +203,11 @@ export async function runDeploy(name, opts = {}) {
   }
 
   const lease = busApi.claim({ kind: 'deploy', target: name, tree: tip, note: `deploy ${name} ${tip.slice(0, 12)} on ${host}${args.length ? ` (${args.join(' ')})` : ''}${opts.requestedBy ? `, requested by ${opts.requestedBy}` : ''}` });
-  if (!lease.ok && lease.why !== 'off') log(`bus: ${lease.why} (advisory; carrying on)`);
+  if (!lease.ok && lease.why !== 'off') log(`bus: ${lease.why}${lease.queued ? '; the lease is queued and sent when the bus is back' : ''} (advisory; carrying on)`);
   let unhook = () => {};
   const finish = (r) => {
     unhook();
-    if (lease.ok) busApi.release(lease.id, { result: `${r.verdict} exit ${r.exitCode}`, tree: tip });
+    if (lease.ok || lease.queued) busApi.release(lease.id, { result: `${r.verdict} exit ${r.exitCode}`, tree: tip });
     drop();
     return r;
   };

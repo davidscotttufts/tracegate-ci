@@ -224,7 +224,7 @@ export function run(o = {}) {
     // running, and let them see this train. Advisory both ways; it never stops the train.
     for (const w of busWarnings()) say(w);
     const l = busClaim({ kind: 'train', target, lane: o.lane, prs: q.map((p) => p.pr) });
-    if (l.ok) lease = l.id;
+    if (l.ok || l.queued) lease = l.id; // a queued lease is released by id like any other
     // 1. advice: which PRs go alone. Advice only; an error here just means one batch.
     let alone = [];
     try {

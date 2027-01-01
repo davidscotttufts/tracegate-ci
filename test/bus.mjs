@@ -264,6 +264,91 @@ if (a[1] === 'rsync') {
   check('train: an unreachable bus changes nothing about the train', r2.landed.join() === 'pr2' && !r2.invalidated, JSON.stringify(r2));
 }
 
+// ── the outbox: nothing is lost while the bus is away (field note 2) ───────────
+{
+  const saved = { ...process.env };
+  const away = path.join(tmp, 'away-bus'); const box = path.join(tmp, 'outbox');
+  fs.writeFileSync(away, 'a file where the bus directory should be'); // every write fails: ENOTDIR/EEXIST
+  Object.assign(process.env, { TRACEGATE_BUS: away, TRACEGATE_BUS_OUTBOX: box });
+  const c1 = B.claim({ kind: 'deploy', target: 'web' });
+  const n1 = B.note({ text: 'written while the bus was away', to: '*' });
+  const r1 = B.release(c1.id, { result: 'GREEN' });
+  check('outbox: a claim, a note and a release the bus could not take are queued, with the lease id', !c1.ok && c1.queued && c1.id && n1.queued && r1.queued && B.outbox(away).length === 3, JSON.stringify({ c1, n1, r1 }));
+  const bad = B.note({ text: 'ghp_' + 'a'.repeat(36) });
+  check('outbox: a refusal (the credential scan) is never queued', !bad.ok && !bad.queued && /credential/.test(bad.why) && B.outbox(away).length === 3, JSON.stringify(bad));
+  const st = cli(['bus', 'status']);
+  check('outbox: `bus status` says how many wait here, and since when', st.code === 0 && /3 queued here since/.test(st.out), st.out);
+  const cq = cli(['bus', 'claim', '--kind', 'gate']);
+  check('outbox: `bus claim` while away still prints the lease id and exits 0', cq.code === 0 && /^away-bus|^here-/m.test(cq.out.trim()) && B.outbox(away).length === 4, cq.out);
+  B.release(cq.out.trim().split('\n').pop()); // queued too: 5
+  fs.rmSync(away); // the bus is back
+  const c2 = B.claim({ kind: 'deploy', target: 'web' });
+  const leftAfterClaim = B.outbox(away).length; // the claim itself drained the queue, not a later status
+  const s = B.busStatus({ n: 50, drain: false });
+  const ev = s.events;
+  const late = ev.filter((e) => e.sentAt);
+  const i = (pred) => ev.findIndex(pred);
+  check('outbox: the next call sends everything queued first, then its own work', c2.ok && leftAfterClaim === 0 && late.length === 5 && !ev.find((e) => e.lease === c2.id).sentAt, JSON.stringify(ev.map((e) => [e.kind, e.lease, !!e.sentAt])));
+  check('outbox: the queued lease end is on the bus before the same host\'s new lease starts', i((e) => e.kind === 'end' && e.lease === c1.id) >= 0 && s.leases.every((l) => l.id !== c1.id) && s.leases.some((l) => l.id === c2.id), JSON.stringify(s.leases.map((l) => l.id)));
+  check('outbox: each queued event keeps its original time', ev.filter((e) => e.sentAt).every((e) => e.at <= e.sentAt) && ev.find((e) => e.lease === c1.id && e.kind === 'start').at === c1.lease.startedAt);
+  B.release(c2.id);
+  const goAway = () => { fs.rmSync(away, { recursive: true, force: true }); fs.writeFileSync(away, 'x'); };
+  // A lease that expired while it waited is history, never a live lease.
+  goAway();
+  const old = B.claim({ kind: 'gate', leaseMin: 0.0001 });
+  const t = Date.now(); while (Date.now() - t < 30) { /* let it expire */ }
+  fs.rmSync(away);
+  B.note({ text: 'drain' });
+  const s3 = B.busStatus({ n: 50 });
+  check('outbox: a queued lease that expired meanwhile posts its start but holds nothing', old.queued && !s3.leases.some((l) => l.id === old.id) && s3.events.some((e) => e.kind === 'start' && e.lease === old.id), JSON.stringify(s3.leases));
+  // A resend of an event that already landed counts as done: create-only names never post twice.
+  goAway();
+  const dup = B.note({ text: 'sent twice?' });
+  const q = B.outbox(away)[0];
+  fs.rmSync(away);
+  fs.mkdirSync(path.join(away, 'events'), { recursive: true });
+  fs.writeFileSync(path.join(away, 'events', q.op.name), JSON.stringify({ at: q.op.at, host: 'here', kind: 'note', text: 'sent twice?' }));
+  B.note({ text: 'after' });
+  const s4 = B.busStatus({ n: 100 });
+  check('outbox: a resend of an event that already landed is done, not an error or a second copy', dup.queued && B.outbox(away).length === 0 && s4.events.filter((e) => e.text === 'sent twice?').length === 1, JSON.stringify(B.outbox(away)));
+  for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+  Object.assign(process.env, saved);
+}
+
+// ── quiet devices: each host's newest sign of life ───────────────────────────
+{
+  const now = Date.parse('2027-01-01T12:00:00Z');
+  const at = (min) => new Date(now - min * 60_000).toISOString();
+  const name = (min, host) => `${at(min).replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${host}-abc123.json`;
+  const hosts = B.hostsOf({
+    eventNames: [name(40, 'mac-b'), name(60, 'mac-a'), name(30, 'pc-1')],
+    leases: [{ host: 'mac-b', startedAt: at(40), leaseUntil: at(-20) }, { host: 'pc-1', startedAt: at(30), leaseUntil: at(-30) }],
+    listeners: [{ host: 'box', at: at(50) }],
+    presence: [{ host: 'pc-1', at: at(1) }],
+    now, quietMin: 15,
+  });
+  const H = Object.fromEntries(hosts.map((h) => [h.host, h]));
+  check('hosts: a host with a live lease and nothing for 40 min is quiet', H['mac-b'].quiet && ['event', 'lease'].includes(H['mac-b'].last.kind), JSON.stringify(H['mac-b']));
+  check('hosts: a listener that stopped writing its presence is quiet', H.box.quiet && H.box.listener, JSON.stringify(H.box));
+  check('hosts: an idle host with no lease and no listener is never quiet', !H['mac-a'].quiet && !H['mac-a'].liveLease);
+  check('hosts: fresh presence is alive, and says presence was the newest signal (its work may be failing)', !H['pc-1'].quiet && H['pc-1'].last.kind === 'presence' && H['pc-1'].signals.event === at(30), JSON.stringify(H['pc-1']));
+  // The listener writes its presence; status lists it.
+  process.env.TRACEGATE_BUS = busDir; delete process.env.TRACEGATE_GCLOUD; delete process.env.TRACEGATE_BUS_TIMEOUT_MS;
+  const hb = B.heartbeat('listener', { everyMs: 0 });
+  const s = B.busStatus({ hosts: true });
+  check('hosts: a listener\'s heartbeat is its sign of life in `bus status`', hb.ok && s.hosts.some((h) => h.host === 'here' && h.listener && h.signals.listener), JSON.stringify(s.hosts));
+  const skip = B.heartbeat('listener', { everyMs: 60_000 });
+  check('hosts: the heartbeat writes at most once per interval', skip.skipped === true);
+  // An outside presence location (another tool's per-host files) counts too.
+  const pres = path.join(tmp, 'presence'); fs.mkdirSync(pres, { recursive: true }); fs.writeFileSync(path.join(pres, 'other-mac.json'), '{}');
+  process.env.TRACEGATE_BUS_PRESENCE = pres;
+  const s2 = B.busStatus({ hosts: true });
+  check('hosts: an outside presence location is read as a sign of life', s2.hosts.some((h) => h.host === 'other-mac' && h.last.kind === 'presence'), JSON.stringify(s2.hosts));
+  delete process.env.TRACEGATE_BUS_PRESENCE;
+  const out = cli(['bus', 'status']);
+  check('hosts: `bus status` prints a line per host with its newest signal', /host\s+here\s+last (listener|event|lease)/.test(out.out), out.out);
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== bus tests: ${fail} FAILED, ${pass} passed ==` : `\n== bus tests: ${pass} passed ==`);
 process.exit(fail ? 1 : 0);

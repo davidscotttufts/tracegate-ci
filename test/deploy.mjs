@@ -194,6 +194,7 @@ person('mac-b', ['bus', 'note', '--to', 'tower-1', '--text', `deploy-request web
 person('mac-b', ['bus', 'note', '--to', 'tower-2', '--text', 'deploy-request webapp']);
 r = device(['deploy', 'listen', '--once', '--catch-up']);
 check('listen: a request carrying a commit (or anything else) is ignored', r.status === 0 && deployed() === '' && /nothing else/.test(r.stderr), why(r));
+check('listen: each poll leaves the device\'s sign of life on the bus (presence/<device>.json)', fs.existsSync(P('bus', 'presence', 'tower-1.json')) && JSON.parse(fs.readFileSync(P('bus', 'presence', 'tower-1.json'), 'utf8')).role === 'listener');
 r = person('mac-b', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
 person('mac-c', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
 r = device(['deploy', 'listen', '--once', '--catch-up']);

@@ -13,6 +13,16 @@
 - A brand-new bus on Cloud Storage with no events read as `unavailable` ("matched no objects");
   it now reads as empty. Bus and role-store errors quote gcloud's `ERROR` line, not the
   suggested command printed after it.
+- **Nothing is lost while the bus is away.** A claim, release or note the store could not take
+  goes to a local outbox (`<ledger>/bus-outbox`, or `TRACEGATE_BUS_OUTBOX`) with its original time
+  and event name. The next bus command on that machine sends the queue first, oldest first,
+  before its own work. A queued claim returns its id, and trains and deploys release it by that id.
+  A queued lease that expired meanwhile posts its start but holds nothing. Refusals are never
+  queued. `bus status` shows what is waiting.
+- **Quiet devices are loud.** `bus status` lists each host's newest sign of life (event, lease,
+  listener presence, or an outside presence location) and marks a host `QUIET` when it holds a live
+  lease or runs a listener but has written nothing for 15 minutes. `deploy listen` writes
+  `presence/<device>.json` at most every 5 minutes.
 
 ## 0.18.0 (2027-01-01)
 
