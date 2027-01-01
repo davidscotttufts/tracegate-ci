@@ -20,7 +20,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as busApi from '../bus.mjs';
 import { bucketOf } from '../accounts.mjs';
-import { checkIdentity } from '../gcloud.mjs';
+import { checkIdentity, gcloudCommand } from '../gcloud.mjs';
+import { shellBin } from '../shell.mjs';
 import { guardStore, settings, status as roleStatus, storeOf } from '../role/index.mjs';
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, loadDeployConfig } from './config.mjs';
@@ -69,7 +70,7 @@ export function doctor(project, o = {}) {
     else say('fail', `${n}: git`, `${p.remote} does not answer for ${p.base}: ${(ls.stderr || '').trim().split('\n').pop() ?? ''}`);
     const words = p.command.run.trim().split(/\s+/);
     const prog = words[0];
-    const onPath = prog.includes('/') ? fs.existsSync(path.resolve(p.checkout, p.command.cwd, prog)) : spawnSync('/bin/sh', ['-c', `command -v "$1"`, 'sh', prog]).status === 0;
+    const onPath = prog.includes('/') ? fs.existsSync(path.resolve(p.checkout, p.command.cwd, prog)) : spawnSync(shellBin(), ['-c', `command -v "$1"`, 'sh', prog], { windowsHide: true }).status === 0;
     const script = /^(bash|sh|node)$/.test(prog) && words[1] && !words[1].startsWith('-') ? words[1] : null;
     let scriptOk = true;
     // The remote's tip may not be fetched here yet (doctor never fetches): then the script is
@@ -84,7 +85,7 @@ export function doctor(project, o = {}) {
     // `tracegate role check`. Since openwop-app #8375 it fails closed under an epoch when the
     // CLI is missing, so without it on the command's PATH every deploy stops before the shift.
     const cmdEnv = { ...process.env, ...p.env };
-    const tg = spawnSync('/bin/sh', ['-c', 'command -v tracegate'], { encoding: 'utf8', env: cmdEnv });
+    const tg = spawnSync(shellBin(), ['-c', 'command -v tracegate'], { encoding: 'utf8', env: cmdEnv, windowsHide: true });
     if (tg.status === 0 && tg.stdout.trim()) say('ok', `${n}: fence`, `the deploy's PATH has the tracegate CLI: ${tg.stdout.trim()}`);
     else say('fail', `${n}: fence`, `the PATH the deploy command gets has no tracegate CLI (${cmdEnv.PATH ?? ''}): its \`role check\` cannot run, so the deploy stops before its traffic shift. Install tracegate-ci globally, or set PATH in projects.${n}.env`);
     if (st) {
@@ -130,8 +131,9 @@ export function doctor(project, o = {}) {
     } catch (e) { say('fail', `signers:${what}`, e.message); }
   }
 
-  const gcloud = process.env.TRACEGATE_GCLOUD || 'gcloud';
-  const id = spawnSync(gcloud, ['auth', 'list', '--filter=status:ACTIVE', '--format=value(account)'], { encoding: 'utf8', timeout: 30_000 });
+  // Through gcloudCommand: on Windows gcloud is gcloud.cmd, which Node cannot start by name.
+  const [gfile, gargs, gextra] = gcloudCommand(process.env.TRACEGATE_GCLOUD || 'gcloud', ['auth', 'list', '--filter=status:ACTIVE', '--format=value(account)']);
+  const id = spawnSync(gfile, gargs, { encoding: 'utf8', timeout: 30_000, ...gextra });
   if (id.error?.code === 'ENOENT') say('warn', 'identity', 'gcloud is not installed (skip if this device deploys nowhere on Google Cloud)');
   else if (id.status === 0 && id.stdout.trim()) say('ok', 'identity', id.stdout.trim().split('\n')[0]);
   else say('fail', 'identity', 'no active gcloud account (on a VM: its service account; check the access scopes)');

@@ -521,6 +521,18 @@ r = person('laptop', ['pool', 'device', 'remove', 'tower-1']);
 check('doctor: (setup) tower-1 leaves the pool', r.status === 0, why(r));
 r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });
 check('doctor: a device that is not in the pool is an error', (() => { try { return JSON.parse(r.stdout).checks.find((c) => c.what === 'pool')?.level === 'fail'; } catch { return false; } })(), r.stdout.slice(0, 300));
+// ── Windows: no /bin/sh for Node, no process groups ─────────────────────────────
+{
+  const sh = await import('../src/shell.mjs');
+  check('windows: commands run with Git Bash sh, or TRACEGATE_SHELL; elsewhere /bin/sh', sh.shellBin({}, 'win32') === 'sh' && sh.shellBin({ TRACEGATE_SHELL: 'C:/Program Files/Git/bin/bash.exe' }, 'win32') === 'C:/Program Files/Git/bin/bash.exe' && sh.shellBin({}, 'darwin') === '/bin/sh');
+  check('windows: no detached process group there (it would open a console); POSIX keeps its group', !sh.groupSpawnOptions('win32').detached && sh.groupSpawnOptions('win32').windowsHide === true && sh.groupSpawnOptions('linux').detached === true);
+  const calls = []; const run = (cmd, args) => { calls.push([cmd, ...args].join(' ')); return { status: 0 }; };
+  sh.stopTree(4242, { platform: 'win32', run }); sh.stopTree(4242, { platform: 'win32', run, hard: true });
+  check('windows: a stop ends the whole process tree (taskkill /T), the hard stop forces it (/F)', calls[0] === 'taskkill /PID 4242 /T' && calls[1] === 'taskkill /PID 4242 /T /F', calls.join(' | '));
+  const { gcloudCommand } = await import('../src/gcloud.mjs');
+  const [f, a] = gcloudCommand('gcloud', ['auth', 'list'], { platform: 'win32', env: { PATH: 'C:\\sdk\\bin', PATHEXT: '.EXE;.CMD' }, exists: (p) => p === 'C:\\sdk\\bin\\gcloud.cmd' });
+  check("windows: doctor's gcloud check goes through gcloud.cmd via cmd.exe", /cmd\.exe$/i.test(f) && a.join(' ').includes('gcloud.cmd'), `${f} ${a.join(' ')}`);
+}
 const { verdict } = await import('../hooks/lease-guard.mjs');
 check('hook: an agent cannot run `deploy approve`, `deploy policy set` or `deploy policy cosign`', !!verdict('npx tracegate deploy approve webapp abc', { env: {} }) && !!verdict('tracegate deploy policy set webapp auto', { env: {} }) && !!verdict('tracegate deploy policy cosign webapp', { env: {} }) && !verdict('tracegate deploy run webapp', { env: {}, hasTracegate: () => true }));
 
