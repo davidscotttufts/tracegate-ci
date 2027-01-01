@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.18.0 (2027-01-01)
+
 - **Deploy devices: `tracegate deploy`.** `deploy run <project>` deploys ON the machine it runs
   on (the tower of a release line): it fetches the project's base from its real remote, checks the
   tip out clean and detached, runs the install steps and the command from that machine's own
@@ -44,7 +46,14 @@
   `retry-later`, never a failed tip or a deploy; a listener request stays retryable until it
   expires. Runs `deploy listen` starts set `OPENWOP_DEPLOY_UNATTENDED=1` (openwop-app ADR 0991
   D9); a hand `deploy run` does not, and `deploy.json` cannot set it. `deploy doctor` reports it.
-- The Claude Code hook blocks agents from `deploy policy set` and `deploy approve`.
+- **Whose signature counts on which device.** `deploy.json` can list `policySigners` and
+  `approvalSigners`, narrower allowed-signers files for policies and for approvals (else
+  `allowedSigners`). `deploy policy cosign <project>` adds a second person's signature to the
+  current policy (up to 10); a policy counts on a device when any of its signatures is trusted
+  there, so a device can honor `auto` only with its own owner's signature. `policy show --json`
+  names the co-signers; `deploy doctor` reports each list.
+- The Claude Code hook blocks agents from `deploy policy set`, `deploy policy cosign` and
+  `deploy approve`.
 - The bus names this machine by its host name outside a repository too (it said `host`).
 
 ## 0.17.1 (2026-12-31)
