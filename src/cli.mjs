@@ -138,8 +138,11 @@ const USAGE = `usage: tracegate <command> [options]
   pool    show [--json] | join --capabilities gate,deploy [--kind k] [--note n] [--skip-github] [--no-doctor]
           | approve <device> [--key k] (a person: signs a pending device's admission)
           | device set <name> --capabilities gate,deploy|none | device remove <name>
+          | set peers equal [--reason r] | unset peers [--reason r]
                                        the devices in the pool (laptops, Linux boxes, cloud
-                                       runners) and what each may do: gate, deploy
+                                       runners) and what each may do: gate, deploy; and the
+                                       pool-wide settings (peers equal: no device waits on
+                                       another's answer; person-only)
 
 Broker (one queue for the machine's CI work; see docs/design/broker.md):
   lease   [--class c] [--tokens n] [--min-tokens m] [--mem-per-token MB] [--exclusive]

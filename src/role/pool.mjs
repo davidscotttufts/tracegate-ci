@@ -7,6 +7,7 @@
 //     devices: { "<name>": { capabilities: ["gate", "deploy"], kind, note, updatedAt, updatedBy,
 //                            status?: "pending", joinedAt?, admit?: { payload, signature, by, at } } },
 //     deploy:  { "<project>": { devices: ["<name>", …] | "any", reason, updatedAt, updatedBy } },
+//     settings: { peers: "equal" },   (optional; a setting that is not set has no key)
 //     history: [ { at, host, user, action, subject, from, to, reason } ] }
 //
 // A DEVICE is anything that can run tracegate under a name: a laptop, a Linux box, a
@@ -38,6 +39,12 @@
 // deploys only while its entry carries an admission signed by one of ITS approvers: a repo
 // writer who edits the record to drop "pending" does not make it deploy.
 //
+// POOL SETTINGS apply to every device. `peers: "equal"` says the devices are equal
+// members: each one, and the agent on it, acts within its own deploy authority and its own
+// signed policy, and never waits for another device's (or its owner's) answer. Notes
+// between devices are information, not requests for permission. It changes no check: it
+// is what `pool show`, `deploy doctor` and the agents' session brief (hooks/pool-brief.mjs) say.
+//
 // Everything here is pure: the store and the clock come from the caller.
 
 export const POOL_KEY = '@pool';
@@ -45,11 +52,21 @@ export const SCHEMA = 'tracegate.pool/v1';
 export const CAPABILITIES = Object.freeze(['gate', 'deploy']);
 export const ANY = 'any';
 export const DEFAULT_PROJECT = '*';
+export const PEER_MODES = Object.freeze(['equal']);
+export const SETTINGS = Object.freeze({ peers: PEER_MODES });
 const HISTORY_MAX = 200;
 const DEVICE_RE = /^[A-Za-z0-9][\w.-]{0,99}$/;
 const PROJECT_RE = /^(?:\*|[\w.@][\w.@-]{0,99})$/;
 
 export class PoolError extends Error {}
+
+/** Only the settings this version knows, with values it knows; null when none is set. */
+function cleanSettings(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  for (const [k, modes] of Object.entries(SETTINGS)) if (modes.includes(v[k])) out[k] = v[k];
+  return Object.keys(out).length ? out : null;
+}
 
 /** A record read from the store (or null) as a whole pool. */
 export function normalize(data) {
@@ -58,6 +75,7 @@ export function normalize(data) {
     schema: SCHEMA,
     devices: p.devices && typeof p.devices === 'object' ? p.devices : {},
     deploy: p.deploy && typeof p.deploy === 'object' ? p.deploy : {},
+    ...(cleanSettings(p.settings) ? { settings: cleanSettings(p.settings) } : {}),
     history: Array.isArray(p.history) ? p.history : [],
   };
 }
@@ -153,6 +171,20 @@ export function setDevice(pool, name, { capabilities, kind, note } = {}, by, now
     updatedAt: new Date(now).toISOString(), updatedBy: by.host };
   const next = { ...pool, devices: { ...pool.devices, [nm]: dev } };
   return stamp(next, by, now, { action: had ? 'device-set' : 'device-add', subject: nm, from: had ? had.capabilities : null, to: caps, reason: null });
+}
+
+/** Set (or, with value null, unset) a pool-wide setting. */
+export function setSetting(pool, name, value, { reason } = {}, by, now) {
+  const k = String(name ?? '');
+  if (!Object.hasOwn(SETTINGS, k)) throw new PoolError(`unknown pool setting ${JSON.stringify(name)} (known: ${Object.keys(SETTINGS).join(', ')})`);
+  if (value !== null && !SETTINGS[k].includes(value)) throw new PoolError(`bad value ${JSON.stringify(value)} for ${k} (known: ${SETTINGS[k].join(', ')})`);
+  const from = pool.settings?.[k] ?? null;
+  const rest = { ...(pool.settings ?? {}) }; delete rest[k];
+  const merged = value === null ? rest : { ...rest, [k]: value };
+  const next = { ...pool }; delete next.settings;
+  if (Object.keys(merged).length) next.settings = merged;
+  return stamp(next, by, now, { action: value === null ? 'pool-unset' : 'pool-set', subject: k, from, to: value,
+    reason: reason && reason !== true ? String(reason).slice(0, 300) : null });
 }
 
 export function removeDevice(pool, name, { reason } = {}, by, now) {

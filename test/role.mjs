@@ -336,6 +336,27 @@ const lease = (host, args) => spawnSync(process.execPath, [CLI, 'lease', '--quie
   const both = snap();
   check('pool race: two simultaneous changes both land; neither overwrites the other', codes.join() === '0,0' && both.projects.some((p) => p.project === 'p1') && both.projects.some((p) => p.project === 'p2'), `${codes} ${both.projects.map((p) => p.project)}`);
 
+  // Pool-wide settings: peers=equal, set and unset by compare-and-swap, in the history.
+  const unsetShow = cli('mac-a', ['pool', 'show']);
+  check('pool settings: `pool show` says peers is not set at first, and the snapshot carries settings', /peers: not set/.test(unsetShow.stdout) && JSON.stringify(snap().settings) === '{}', unsetShow.stdout.slice(0, 200));
+  const setPeers = cli('mac-a', ['pool', 'set', 'peers', 'equal', '--reason', 'equal members']);
+  const sp = snap();
+  const showEq = cli('mac-b', ['pool', 'show']);
+  check('pool settings: `pool set peers equal` lands for every device, with a history entry and its reason', setPeers.status === 0 && sp.settings.peers === 'equal' && /peers: equal — every device acts within its own deploy authority; none waits for another device's answer/.test(showEq.stdout)
+    && sp.history.some((h) => h.action === 'pool-set' && h.subject === 'peers' && h.to === 'equal' && h.from === null && h.reason === 'equal members' && h.host === 'mac-a'), `${setPeers.stderr} ${JSON.stringify(sp.settings)}`);
+  const badVal = cli('mac-a', ['pool', 'set', 'peers', 'boss']);
+  const badKey = cli('mac-a', ['pool', 'set', 'leader', 'mac-a']);
+  check('pool settings: an unknown setting or value is refused (exit 2) and changes nothing', badVal.status === 2 && /bad value "boss" for peers/.test(badVal.stderr) && badKey.status === 2 && /unknown pool setting "leader"/.test(badKey.stderr) && snap().settings.peers === 'equal', `${badVal.stderr} ${badKey.stderr}`);
+  const unset = cli('mac-b', ['pool', 'unset', 'peers', '--reason', 'trial over']);
+  const su = snap();
+  check('pool settings: `pool unset peers` removes it (no key left) and is recorded', unset.status === 0 && !('peers' in su.settings) && su.history.some((h) => h.action === 'pool-unset' && h.from === 'equal' && h.to === null && h.host === 'mac-b'), `${unset.stderr} ${JSON.stringify(su.settings)}`);
+  cli('mac-a', ['pool', 'set', 'peers', 'equal']);
+  const { normalize: normalizePool } = await import('../src/role/pool.mjs');
+  check('pool settings: normalize keeps known settings only, and adds no key when none is set', normalizePool({ settings: { peers: 'equal', boss: 'x' } }).settings?.peers === 'equal' && !('boss' in normalizePool({ settings: { peers: 'equal', boss: 'x' } }).settings)
+    && !('settings' in normalizePool({ settings: { peers: 'nope' } })) && !('settings' in normalizePool({})), JSON.stringify(normalizePool({ settings: { peers: 'equal', boss: 'x' } })));
+  const { verdict: guard } = await import('../hooks/lease-guard.mjs');
+  check('pool settings: an agent cannot run `pool set` or `pool unset` (person-only); `pool show` passes', !!guard('npx tracegate pool set peers equal', { env: {} }) && !!guard('tracegate pool unset peers', { env: {} }) && !guard('tracegate pool show', { env: {}, hasTracegate: () => true }));
+
   // MCP: read always; set only with --allow-write.
   const mcpCall = async (args, calls) => {
     const p = spawn(process.execPath, [CLI, 'mcp', ...args], { cwd: repo, env: { ...baseEnv, TRACEGATE_HOST: 'mac-a' }, stdio: ['pipe', 'pipe', 'pipe'] });

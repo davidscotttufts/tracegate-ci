@@ -451,6 +451,16 @@ const BUILTIN = [
   ['hook-blocks-bare-runs', 'hooks/lease-guard.mjs',
     "if (typeof command !== 'string' || !TEST_CMD.test(command)) return null;", 'return null;',
     'hook: a bare vitest run is blocked', 'onboarding.mjs'],
+  // Pool-wide settings (test/role.mjs, test/deploy.mjs): peers, person-only, the session brief.
+  ['peers-person-only', 'hooks/lease-guard.mjs',
+    '|pool\\s+(?:set|unset))\\b/;', ')\\b/;',
+    'pool settings: an agent cannot run `pool set` or `pool unset`', 'role.mjs'],
+  ['peers-setting-validated', 'src/role/pool.mjs',
+    "  if (value !== null && !SETTINGS[k].includes(value)) throw", "  if (false) throw",
+    'pool settings: an unknown setting or value is refused', 'role.mjs'],
+  ['pool-brief-silent-on-error', 'hooks/pool-brief.mjs',
+    '    return briefFor(settings);\n  } catch { return null; }', '    return briefFor(settings);\n  } catch (e) { throw e; }',
+    'brief: a failing store', 'deploy.mjs'],
   // Evidence (test/evidence.mjs): savings and the report card.
   ['a-miss-is-not-a-saving', 'src/predictor.mjs',
     "if (r && r.status === 'failed') misses.push(f); else savedMs += ms;", "savedMs += ms; if (r && r.status === 'failed') misses.push(f);",

@@ -729,12 +729,32 @@ writeDevice();
   check('doctor: git remote, command, node, bus, role store and signers are checked', !!j && by('webapp: git')?.level === 'ok' && by('webapp: command')?.level === 'ok'
     && by('node')?.level === 'ok' && by('bus')?.level === 'ok' && by('pool')?.level === 'ok' && !!by('signers') && !!by('identity'), JSON.stringify(j?.checks.filter((c) => c.level !== 'ok')).slice(0, 800));
   check('doctor: reports which mode a listener-started run uses', /OPENWOP_DEPLOY_UNATTENDED=1/.test(by('unattended')?.detail ?? ''), JSON.stringify(by('unattended')));
-  check("doctor: fails when tracegate is not on the deploy command's PATH (its role check would be skipped)", by('webapp: fence')?.level === 'ok' && by('moving: fence')?.level === 'fail' && r.status === 1, JSON.stringify([by('webapp: fence'), by('moving: fence')])); }
+  check("doctor: fails when tracegate is not on the deploy command's PATH (its role check would be skipped)", by('webapp: fence')?.level === 'ok' && by('moving: fence')?.level === 'fail' && r.status === 1, JSON.stringify([by('webapp: fence'), by('moving: fence')]));
+  check('doctor: shows the pool-wide peers setting, as ok when it is not set', by('peers')?.level === 'ok' && by('peers')?.detail === 'peers: not set', JSON.stringify(by('peers'))); }
 person('laptop', ['deploy-target', 'set', 'webapp', 'tower-2']);
 r = person('laptop', ['pool', 'device', 'remove', 'tower-1']);
 check('doctor: (setup) tower-1 leaves the pool', r.status === 0, why(r));
+person('laptop', ['pool', 'set', 'peers', 'equal']);
 r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });
 check('doctor: a device that is not in the pool is an error', (() => { try { return JSON.parse(r.stdout).checks.find((c) => c.what === 'pool')?.level === 'fail'; } catch { return false; } })(), r.stdout.slice(0, 300));
+check('doctor: shows peers equal once a person sets it', (() => { try { return /^peers: equal — /.test(JSON.parse(r.stdout).checks.find((c) => c.what === 'peers')?.detail); } catch { return false; } })(), r.stdout.slice(0, 300));
+{ // The SessionStart brief (hooks/pool-brief.mjs).
+  const { brief, briefFor, CACHE_MS, PEERS_EQUAL_BRIEF } = await import('../hooks/pool-brief.mjs');
+  const cacheDir = fs.mkdtempSync(P('brief-')); let reads = 0;
+  const env = { ...baseEnv, TRACEGATE_HOOK: '', TRACEGATE_HOST: 'laptop', TRACEGATE_ROLES_STORE: `file://${P('roles')}`, TRACEGATE_DEPLOY_CONFIG: P('none.json') };
+  const real = brief({ root: tmp, env, cacheDir, read: undefined });
+  check('brief: with peers=equal, a session in a tracegate repo gets the SessionStart brief (read through the role store)', real?.hookSpecificOutput?.hookEventName === 'SessionStart' && real.hookSpecificOutput.additionalContext === PEERS_EQUAL_BRIEF && /Never wait for an answer from another device/.test(PEERS_EQUAL_BRIEF), JSON.stringify(real));
+  const counting = () => { reads++; return {}; };
+  const c2 = fs.mkdtempSync(P('brief-'));
+  brief({ root: tmp, env, cacheDir: c2, read: counting, now: 1_000 }); const cached = brief({ root: tmp, env, cacheDir: c2, read: counting, now: 1_000 + CACHE_MS - 1 }); brief({ root: tmp, env, cacheDir: c2, read: counting, now: 1_000 + CACHE_MS + 1 });
+  check('brief: the answer is cached for 10 minutes, then read again; peers not set prints nothing', reads === 2 && cached === null && briefFor({}) === null, `reads=${reads}`);
+  let boom; try { boom = brief({ root: tmp, env, cacheDir: fs.mkdtempSync(P('brief-')), read: () => { throw new Error('store down'); } }); } catch (e) { boom = `threw: ${e.message}`; }
+  const off = brief({ root: tmp, env: { ...env, TRACEGATE_HOOK: 'off' }, cacheDir: fs.mkdtempSync(P('brief-')), read: () => ({ peers: 'equal' }) });
+  const noRepo = brief({ root: null, env, read: () => ({ peers: 'equal' }) });
+  const hook = spawnSync(process.execPath, [path.join(path.dirname(CLI), '..', 'hooks', 'pool-brief.mjs')], { input: JSON.stringify({ cwd: P('not-a-repo') }), encoding: 'utf8', timeout: 20_000 });
+  check('brief: a failing store, TRACEGATE_HOOK=off or a repo without tracegate prints nothing, and the hook exits 0', boom === null && off === null && noRepo === null && hook.status === 0 && hook.stdout === '', `${JSON.stringify(boom)} ${hook.status} ${hook.stdout}`);
+}
+
 // ── Windows: no /bin/sh for Node, no process groups ─────────────────────────────
 {
   const sh = await import('../src/shell.mjs');

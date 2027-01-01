@@ -6,7 +6,8 @@
 // the command to use instead, so it queues with everything else.
 //
 // It also blocks the commands that record a PERSON's decision: `tracegate silence
-// allow`, `tracegate triage`, `tracegate deploy policy set`, `tracegate deploy policy cosign` and `tracegate deploy approve`.
+// allow`, `tracegate triage`, `tracegate deploy policy set`, `tracegate deploy policy cosign`, `tracegate deploy approve`
+// and `tracegate pool set|unset` (a pool-wide setting, such as peers).
 //
 // It blocks nothing else: commands that already go through `tracegate`, a run
 // inside a lease (TRACEGATE_LEASE is set), repositories without Tracegate, and
@@ -24,13 +25,13 @@ const TEST_CMD = /(^|[;&|(]\s*|\benv\s+(?:\w+=\S*\s+)*|^\s*(?:\w+=\S*\s+)+)(?:(?
 // triaging a miss, and a project's deploy policy or a deploy approval (src/deploy/).
 // An agent may record an opinion (`red annotate`), never these. For deploys the real
 // control is the security-key signature the deploy device verifies; this only says so early.
-const PERSON_ONLY = /\btracegate\s+(?:silence\s+allow|triage|pool\s+approve|deploy\s+(?:policy\s+(?:set|cosign)|approve|signers\s+pin))\b/;
+const PERSON_ONLY = /\btracegate\s+(?:silence\s+allow|triage|pool\s+(?:approve|set|unset)|deploy\s+(?:policy\s+(?:set|cosign)|approve|signers\s+pin))\b/;
 
 /** The reason to block a command, or null to let it run. */
 export function verdict(command, { cwd, env = process.env, hasTracegate } = {}) {
   if (env.TRACEGATE_HOOK === 'off') return null;
   if (typeof command === 'string' && PERSON_ONLY.test(command)) {
-    return `\`${command.trim()}\` records a person's decision (allowing a test to stop running, triaging a miss, a deploy policy, a deploy approval or trusting a signer's new key), so an agent must not run it.
+    return `\`${command.trim()}\` records a person's decision (allowing a test to stop running, triaging a miss, a deploy policy, a deploy approval, trusting a signer's new key, admitting a device or a pool-wide setting), so an agent must not run it.
 Tell the user what you found and ask them to run it themselves if they agree. If you think a red is a flake, record that as an opinion instead:
   npx tracegate red annotate <packet id> --verdict flake-suspect --escalate false --confidence … --reasons "…"`;
   }

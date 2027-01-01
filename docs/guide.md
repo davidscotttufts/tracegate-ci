@@ -1199,6 +1199,28 @@ A deploy script uses it in three steps: `tracegate role claim deployer:<project>
 or 7 means another device deploys it: skip), export the epoch, and run `tracegate role
 check deployer:<project> --epoch N` right before the irreversible step.
 
+### Pool settings
+
+Settings that apply to every device live in the pool record beside the devices and deploy targets.
+There is one today:
+
+| Setting | Values | What it says |
+|---|---|---|
+| `peers` | `equal` | Every device, and the agent on it, acts within its own deploy authority and its own signed policy. None waits for another device's or its owner's answer; notes between devices are information, not requests for permission. |
+
+```sh
+tracegate pool set peers equal --reason "equal members"
+tracegate pool unset peers --reason "…"
+tracegate pool show            # peers: equal — …
+```
+
+Setting or unsetting is a person's decision: the Claude Code hook blocks agents from running
+`pool set` and `pool unset`. Each change is a compare-and-swap with a history entry. `deploy doctor`
+shows the setting, and the plugin's SessionStart hook (`hooks/pool-brief.mjs`) briefs each agent
+session in a Tracegate repository when `peers` is `equal`; it reads the pool with a short timeout,
+caches it for 10 minutes and stays silent on any error. The setting changes no check: a device
+still deploys only under its own signed policy and approvals.
+
 ## Deploy devices
 
 A deploy device is a machine that deploys and does nothing else: the always-on "tower" of a

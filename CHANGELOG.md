@@ -57,6 +57,14 @@
   as `load-refused` (class `load`). It is recorded in `last-load.json`, not as a failed tip,
   so the listener keeps the request retryable. Other failures are class `product`, as before.
   `deploy doctor` shows the settings.
+- **A pool-wide `peers` setting.** `tracegate pool set peers equal` says every device in the pool
+  is an equal member: each one, and the agent on it, acts within its own deploy authority and its
+  own signed policy, and never waits for another device's or its owner's answer. `pool unset peers`
+  removes it. Both are compare-and-swap edits of the pool record, recorded in its history, and
+  person-only (the Claude Code hook blocks agents from running them). `pool show` and
+  `deploy doctor` display it, and a new SessionStart hook (`hooks/pool-brief.mjs`) tells each agent
+  session in a Tracegate repository what it means. The hook caches the pool for 10 minutes and
+  prints nothing on any error. The setting changes no check: policy and approvals decide as before.
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
   `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,

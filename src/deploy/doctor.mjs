@@ -27,6 +27,7 @@ import { shellBin } from '../shell.mjs';
 import { effectiveTrust, githubLogins, showPins } from './github-signers.mjs';
 import { guardStore, settings, status as roleStatus, storeOf } from '../role/index.mjs';
 import { POOL_KEY, deviceOf, isPending, normalize as normalizePool } from '../role/pool.mjs';
+import { describePeers } from '../role/pool-cli.mjs';
 import { applyMachineEnv, loadDeployConfig } from './config.mjs';
 import { readPolicy } from './policy.mjs';
 import { UNATTENDED_ENV, admissionHolds, probeLive } from './run.mjs';
@@ -65,6 +66,7 @@ export function doctor(project, o = {}) {
     else if (dev.capabilities?.includes('gate')) say('fail', 'pool', `${host} has the gate capability: a deploy device never runs pull-request code (\`tracegate pool device set ${host} --capabilities deploy\`)`);
     else if (!dev.capabilities?.includes('deploy')) say('fail', 'pool', `${host} lacks the deploy capability`);
     else { const a = admissionHolds(dev, cfg); if (a.ok) say('ok', 'pool', `${host}: ${dev.capabilities.join(', ')} (${a.why})`); else say('fail', 'pool', a.why); }
+    say('ok', 'peers', describePeers(pool.settings));
   } catch (e) { say('fail', 'roles', `role store unreachable: ${e.message}`); st = null; }
 
   const names = project ? [project] : Object.keys(cfg.projects);
