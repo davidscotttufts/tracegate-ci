@@ -12,6 +12,8 @@
 //   roles      the role store is reachable, and who holds deployer:<project>
 //   policy     each project's mode as this device verifies it (unsigned counts as off)
 //   signers    the allowed_signers file exists and holds a security-key (sk-) signer
+//   github:<login>  each GitHub signer: its pinned key fingerprints, new keys waiting for a pin,
+//              keys removed on GitHub (no longer trusted), GitHub unreachable
 //   identity   the cloud identity deploys run as (gcloud's active account), when gcloud exists
 //   identity:<bucket>  each bucket the bus and role store use, the account it resolves to
 //              (~/.config/tracegate/accounts.json, else gcloud's active one), and a token for it
@@ -22,6 +24,7 @@ import * as busApi from '../bus.mjs';
 import { bucketOf } from '../accounts.mjs';
 import { checkIdentity, gcloudCommand } from '../gcloud.mjs';
 import { shellBin } from '../shell.mjs';
+import { effectiveTrust, githubLogins, showPins } from './github-signers.mjs';
 import { guardStore, settings, status as roleStatus, storeOf } from '../role/index.mjs';
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, loadDeployConfig } from './config.mjs';
@@ -41,6 +44,11 @@ export function doctor(project, o = {}) {
   say('ok', 'unattended', `a run \`deploy listen\` starts sets ${UNATTENDED_ENV}=1 (unattended: under openwop-app ADR 0991 D9 it refuses when the bus is away); a hand \`deploy run\` ${process.env[UNATTENDED_ENV] ? `gets ${UNATTENDED_ENV}=${process.env[UNATTENDED_ENV]} from this environment` : 'does not set it'}`);
   { const bad = stateProblem(cfg);
     if (bad) say('fail', 'state', bad.message); else say('ok', 'state', cfg.stateDir); }
+
+  // GitHub signers are read fresh first, so the policy rows and the signer rows below see the
+  // same keys a deploy would.
+  let t = cfg.trust; let tErr = null;
+  try { t = effectiveTrust(cfg, { maxAgeMs: 0 }); } catch (e) { tErr = e; }
 
   const v = process.versions.node;
   if (Number(v.split('.')[0]) < 22) say('fail', 'node', `${v}: Node 22 or later`);
@@ -111,22 +119,34 @@ export function doctor(project, o = {}) {
     say(r.ok ? 'ok' : 'fail', `identity:${bkt}`, r.line);
   }
 
-  if (!cfg.trust.allowedSigners) say('warn', 'signers', 'no deployers.allowedSigners: every project is off or unapproved here');
+  if (tErr) say('fail', 'signers', `GitHub signers: ${tErr.message}`);
+  for (const w of t.problems ?? []) say('warn', 'signers', w);
+  const pins = showPins(cfg);
+  for (const login of githubLogins(cfg.trust)) {
+    const p = pins[login];
+    if (!p || !p.checkedAt) { say('fail', `github:${login}`, p?.why ? `never read from GitHub (${p.why}): nothing trusted yet` : 'never read from GitHub: nothing trusted yet'); continue; }
+    const fp = p.keys.map((k) => k.fingerprint).join(', ');
+    if (p.status === 'gone') say('fail', `github:${login}`, 'no such GitHub user any more: no key trusted');
+    else say(p.keys.length ? 'ok' : 'fail', `github:${login}`, p.keys.length ? `${p.keys.length} pinned signing key(s): ${fp}${p.status === 'offline' ? ` (GitHub unreachable: ${p.why})` : ''}` : 'no pinned signing key: add one on GitHub (Settings, SSH and GPG keys, as a Signing Key), then a person runs `tracegate deploy signers pin ' + login + '`');
+    if (p.pending?.length) say('warn', `github:${login}`, `${p.pending.length} new key(s) on GitHub not pinned (${p.pending.map((k) => k.fingerprint).join(', ')}): a person runs \`tracegate deploy signers pin ${login}\` if they are theirs`);
+    if (p.removed?.length) say('warn', `github:${login}`, `key removed on GitHub: no longer trusted (${p.removed.map((k) => k.fingerprint).join(', ')})`);
+  }
+  if (!t.allowedSigners) say('warn', 'signers', 'no deployers.allowedSigners: every project is off or unapproved here');
   else {
     try {
-      const all = signerLines(fs.readFileSync(cfg.trust.allowedSigners, 'utf8'), { allowSoftwareKeys: true });
-      const sk = signerLines(fs.readFileSync(cfg.trust.allowedSigners, 'utf8'));
-      if (!sk.length && !cfg.trust.allowSoftwareKeys) say('fail', 'signers', `${cfg.trust.allowedSigners} has no security-key (sk-) signer`);
-      else say(cfg.trust.allowSoftwareKeys ? 'warn' : 'ok', 'signers', `${all.length} signer(s)${cfg.trust.allowSoftwareKeys ? '; software keys allowed: approval is a convention, not a control' : ', security keys only'}`);
+      const all = signerLines(fs.readFileSync(t.allowedSigners, 'utf8'), { allowSoftwareKeys: true });
+      const sk = signerLines(fs.readFileSync(t.allowedSigners, 'utf8'));
+      if (!sk.length && !t.allowSoftwareKeys) say('fail', 'signers', `${t.allowedSigners} has no security-key (sk-) signer`);
+      else say(t.allowSoftwareKeys ? 'warn' : 'ok', 'signers', `${all.length} signer(s)${t.allowSoftwareKeys ? '; software keys allowed: approval is a convention, not a control' : ', security keys only'}`);
     } catch (e) { say('fail', 'signers', e.message); }
   }
   // A narrower list for one kind of decision: who may turn on auto here, or approve here.
   for (const [k, what] of [['policySigners', 'policy'], ['approvalSigners', 'approvals']]) {
-    const f = cfg.trust[k];
+    const f = t[k];
     if (!f) continue;
     try {
-      const n = signerLines(fs.readFileSync(f, 'utf8'), { allowSoftwareKeys: cfg.trust.allowSoftwareKeys }).length;
-      const names = [...new Set(signerLines(fs.readFileSync(f, 'utf8'), { allowSoftwareKeys: cfg.trust.allowSoftwareKeys }).map((l) => l.trim().split(/\s+/)[0]))];
+      const n = signerLines(fs.readFileSync(f, 'utf8'), { allowSoftwareKeys: t.allowSoftwareKeys }).length;
+      const names = [...new Set(signerLines(fs.readFileSync(f, 'utf8'), { allowSoftwareKeys: t.allowSoftwareKeys }).map((l) => l.trim().split(/\s+/)[0]))];
       say(n ? 'ok' : 'fail', `signers:${what}`, n ? `${what} here only from ${names.join(', ')} (${f})` : `${f} has no usable signer: ${what === 'policy' ? 'every project is off' : 'nothing can be approved'} here`);
     } catch (e) { say('fail', `signers:${what}`, e.message); }
   }

@@ -32,6 +32,7 @@ import { groupSpawnOptions, shellBin, stopTree, treeAlive } from '../shell.mjs';
 import { EX, RoleError, claim, guardStore, parseTtl, release, renew, settings, storeOf } from '../role/index.mjs';
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, checkArgs, loadDeployConfig } from './config.mjs';
+import { effectiveTrust } from './github-signers.mjs';
 import { approvalState, consumeApproval, readApprovals, readPolicy } from './policy.mjs';
 import { STATE_EXIT, deviceMode, lastDeployed, lastFailed, rememberDeployed, rememberFailed, rememberUsedApproval, stateProblem, usedApprovals } from './state.mjs';
 
@@ -168,7 +169,11 @@ export async function runDeploy(name, opts = {}) {
   if (failedHere?.sha === tip) return out('failed-before', DEPLOY_EX.FAILED_BEFORE, { commit: tip, why: `${tip.slice(0, 12)} failed here (exit ${failedHere.code}, ${failedHere.at}); run \`tracegate deploy run ${name}\` by hand to try it again, or push a newer commit` });
 
   // 4. Policy, as this device verifies it.
-  const trust = () => ({ ...cfg.trust, used: usedApprovals(cfg) });
+  // GitHub signers are read fresh for a deploy (a key removed there is untrusted now), falling back
+  // to the pinned keys when GitHub is away; deviceMode below then uses the same fresh pins.
+  const signers = effectiveTrust(cfg, { maxAgeMs: 0 });
+  for (const w of signers.problems) log(`signers: ${w}`);
+  const trust = () => ({ ...signers, used: usedApprovals(cfg) });
   let mode;
   try { mode = deviceMode(cfg, name, readPolicy(), { record: true }); } catch (e) { return out('refused', e.exitCode ?? DEPLOY_EX.STORE, { why: e.message }); }
   if (mode.mode === 'off') return out('refused', DEPLOY_EX.POLICY_OFF, { commit: tip, why: mode.why ?? `${name}'s deploy policy is off` });

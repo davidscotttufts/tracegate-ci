@@ -37,7 +37,7 @@ export function sign(payload, namespace, keyFile) {
 // source holds no address-shaped text (scripts/check-leaks.mjs reads one as an email).
 const OPENSSH = ['openssh', 'com'].join('.');
 export const SK_ED25519 = `sk-ssh-ed25519@${OPENSSH}`;
-const KEY_TYPES = new Set(['ssh-ed25519', 'ssh-rsa', 'ssh-dss', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521',
+export const KEY_TYPES = new Set(['ssh-ed25519', 'ssh-rsa', 'ssh-dss', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521',
   SK_ED25519, `sk-ecdsa-sha2-nistp256@${OPENSSH}`]);
 
 /** Split an allowed_signers line into words, keeping "quoted strings" (an option's value) whole. */

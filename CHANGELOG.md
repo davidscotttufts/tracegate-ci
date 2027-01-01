@@ -15,6 +15,14 @@
   with `taskkill /T` (forced with `/F` for the hard stop). Doctor's gcloud check goes through
   `gcloud.cmd` like the bus and the role store. The broker and the remote-gate runner, which run on
   macOS and Linux, are unchanged.
+- **Signers from GitHub.** A deploy device's signer lists (`allowedSigners`, `policySigners`,
+  `approvalSigners`) may now be lists of `"github:<login>"` entries and file paths. A login's
+  keys are its public GitHub SSH signing keys, read through `gh api` or a plain request, with a
+  timeout. The device pins them on first use in its stateDir. A key removed on GitHub is untrusted
+  at once. A new key waits until a person runs `tracegate deploy signers pin <login>|--all`,
+  which the Claude Code hook blocks for agents. When GitHub is unreachable, the device uses the
+  pin and never more. Decisions are signed `by` `<login>@github`. `deploy doctor` shows a row per
+  login, and `tracegate deploy signers show [--json]` lists the pins.
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
   `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,

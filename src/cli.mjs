@@ -119,15 +119,17 @@ const USAGE = `usage: tracegate <command> [options]
           | listen [--once] [--catch-up] [--print-unit] | doctor [<project>] [--json]
           | request <project> --to <device> | approvals [--json]
           | policy show [<project>] | policy set <project> auto|ask|off [--key f] [--reason r] | policy cosign <project>
-          | approve <project> <sha> [--ttl 2h] [--key f]
+          | approve <project> <sha> [--ttl 2h] [--key f] | signers show [--json] | signers pin <login>…|--all
                                        deploy ON this machine (a deploy device, never a gate
                                        worker): the fetched tip of the project's base, its
                                        configured command and allowed args only, holding
                                        deployer:<project>. Policy off (default) | ask | auto;
                                        policy and approvals are signed by a person's SSH key (a
                                        security key unless the device allows software keys) and
-                                       verified on the device, against its own signer lists. A
-                                       bus request is never an approval (docs/design/deploy-device.md)
+                                       verified on the device, against its own signer lists (key
+                                       files, or "github:<login>": their GitHub signing keys, pinned
+                                       on first use; a new key needs \`signers pin\`). A bus
+                                       request is never an approval (docs/design/deploy-device.md)
   deploy-target show [<project>] [--json] | set <project> <device…>|any [--reason r]
           | clear <project>            which devices may deploy each project, in the role store
                                        ("*" is the default). Only a listed device can claim

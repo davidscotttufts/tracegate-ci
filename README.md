@@ -336,7 +336,9 @@ tracegate role check deployer --epoch "$TRACEGATE_ROLE_EPOCH"      # right befor
   `ask`, `auto`) and commit-bound approvals are signed by a person's SSH key (a security key by
   default) and verified on the device against its own signer lists, so a device's owner can be
   the only one whose approvals count there (`policySigners`, `approvalSigners`,
-  `deploy policy cosign`); `deploy listen` serves requests from the bus, which are never approvals. A
+  `deploy policy cosign`). A signer list can name GitHub logins (`"github:<login>"`): their
+  GitHub signing keys, pinned on first use, with a new key trusted only after
+  `deploy signers pin`. `deploy listen` serves requests from the bus, which are never approvals. A
   deploy device is never a gate worker. See [Deploy devices](docs/guide.md#deploy-devices).
 
 ## Unattended deploy machines: sign-ins

@@ -20,7 +20,8 @@ const USAGE = `usage: tracegate deploy run <project> [--sha s] [--wait-min n] [-
        | listen [--once] [--catch-up] [--wait-min n] [--print-unit] | doctor [<project>] [--json]
        | request <project> --to <device>
        | policy show [<project>] | policy set <project> auto|ask|off [--key f] [--reason r] | policy cosign <project> [--key f]
-       | approve <project> <sha> [--ttl 2h] [--key f] [--reason r] | approvals [--json]`;
+       | approve <project> <sha> [--ttl 2h] [--key f] [--reason r] | approvals [--json]
+       | signers show [--json] | signers pin <login>… | signers pin --all`;
 
 function words(argv) {
   const out = [];
@@ -89,6 +90,26 @@ export async function deployCli(argv, o, rest = []) {
       const a = pol.approve(w[0], w[1], o);
       console.log(`tracegate deploy: approved ${a.project} ${a.sha} until ${a.expiresAt} (signed; one deploy, this commit only)`);
       return 0;
+    }
+    if (sub === 'signers') {
+      // GitHub signers: show what is pinned, or (a person) pin what GitHub lists now.
+      const gs = await import('./github-signers.mjs');
+      const cfg = loadDeployConfig();
+      if (w[0] === 'pin') {
+        const logins = o.all ? gs.githubLogins(cfg.trust) : w.slice(1);
+        if (!logins.length) { console.error('tracegate deploy: signers pin <login>… | --all'); return 2; }
+        for (const r of gs.pinSigners(cfg, logins)) console.log(`tracegate deploy: pinned ${r.keys.length} signing key(s) for ${r.login}@github${r.keys.length ? `: ${r.keys.map((k) => k.fingerprint).join(', ')}` : ''}`);
+        return 0;
+      }
+      if (w[0] === 'show' || w[0] === undefined) {
+        gs.refreshPins(cfg, { maxAgeMs: 0 });
+        const pins = gs.showPins(cfg);
+        const rows = gs.githubLogins(cfg.trust).map((l) => ({ login: l, ...(pins[l] ?? { keys: [], pending: [], status: 'never read' }) }));
+        if (o.json) console.log(JSON.stringify(rows, null, 2));
+        else if (!rows.length) console.log('no GitHub signers in deploy.json ("deployers": { "approvalSigners": ["github:<login>"] })');
+        else for (const r of rows) console.log(`${r.login}@github  ${r.status}  ${r.keys.length} pinned${r.keys.length ? ` (${r.keys.map((k) => k.fingerprint).join(', ')})` : ''}${r.pending?.length ? `, ${r.pending.length} new on GitHub, not pinned` : ''}${r.removed?.length ? `, ${r.removed.length} removed on GitHub` : ''}${r.why ? ` [${r.why}]` : ''}`);
+        return 0;
+      }
     }
     if (sub === 'approvals') {
       const a = pol.readApprovals();
