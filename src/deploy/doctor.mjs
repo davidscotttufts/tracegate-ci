@@ -107,6 +107,16 @@ export function doctor(project, o = {}) {
       else say(cfg.trust.allowSoftwareKeys ? 'warn' : 'ok', 'signers', `${all.length} signer(s)${cfg.trust.allowSoftwareKeys ? '; software keys allowed: approval is a convention, not a control' : ', security keys only'}`);
     } catch (e) { say('fail', 'signers', e.message); }
   }
+  // A narrower list for one kind of decision: who may turn on auto here, or approve here.
+  for (const [k, what] of [['policySigners', 'policy'], ['approvalSigners', 'approvals']]) {
+    const f = cfg.trust[k];
+    if (!f) continue;
+    try {
+      const n = signerLines(fs.readFileSync(f, 'utf8'), { allowSoftwareKeys: cfg.trust.allowSoftwareKeys }).length;
+      const names = [...new Set(signerLines(fs.readFileSync(f, 'utf8'), { allowSoftwareKeys: cfg.trust.allowSoftwareKeys }).map((l) => l.trim().split(/\s+/)[0]))];
+      say(n ? 'ok' : 'fail', `signers:${what}`, n ? `${what} here only from ${names.join(', ')} (${f})` : `${f} has no usable signer: ${what === 'policy' ? 'every project is off' : 'nothing can be approved'} here`);
+    } catch (e) { say('fail', `signers:${what}`, e.message); }
+  }
 
   const gcloud = process.env.TRACEGATE_GCLOUD || 'gcloud';
   const id = spawnSync(gcloud, ['auth', 'list', '--filter=status:ACTIVE', '--format=value(account)'], { encoding: 'utf8', timeout: 30_000 });

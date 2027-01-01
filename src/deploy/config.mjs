@@ -11,7 +11,10 @@
 //     "requireNode": "^v?22\\.",                 // optional: a regular expression for `node --version`
 //     "deployers": { "allowedSigners": "/etc/tracegate/deployers" },  // who may sign policy and
 //                                                 // approvals (ssh allowed_signers; sk- keys only unless
-//                                                 // "allowSoftwareKeys": true)
+//                                                 // "allowSoftwareKeys": true). Optional
+//                                                 // "policySigners" / "approvalSigners" narrow one
+//                                                 // kind on this device: a device's owner can say
+//                                                 // only they turn on auto, or approve, here
 //     "projects": {
 //       "webapp": {
 //         "checkout": "/srv/deploy/webapp",      // a clone on this machine, used only for deploys
@@ -115,9 +118,9 @@ export function loadDeployConfig({ env = process.env, home = os.homedir(), requi
   const projects = {};
   for (const [n, p] of Object.entries(raw.projects)) projects[n] = normalizeProject(n, p);
   const d = raw.deployers ?? {};
-  if (!isObject(d)) fail('deployers: { "allowedSigners": "/abs/path", "allowSoftwareKeys"?: false }');
-  for (const k of Object.keys(d)) if (!['allowedSigners', 'allowSoftwareKeys'].includes(k)) fail(`deployers: unknown key ${k}`);
-  if (d.allowedSigners !== undefined && !(typeof d.allowedSigners === 'string' && path.isAbsolute(d.allowedSigners))) fail('deployers.allowedSigners: an absolute path');
+  if (!isObject(d)) fail('deployers: { "allowedSigners": "/abs/path", "policySigners"?: "/abs/path", "approvalSigners"?: "/abs/path", "allowSoftwareKeys"?: false }');
+  for (const k of Object.keys(d)) if (!['allowedSigners', 'policySigners', 'approvalSigners', 'allowSoftwareKeys'].includes(k)) fail(`deployers: unknown key ${k}`);
+  for (const k of ['allowedSigners', 'policySigners', 'approvalSigners']) if (d[k] !== undefined && !(typeof d[k] === 'string' && path.isAbsolute(d[k]))) fail(`deployers.${k}: an absolute path`);
   if (d.allowSoftwareKeys !== undefined && typeof d.allowSoftwareKeys !== 'boolean') fail('deployers.allowSoftwareKeys: true or false');
   const pollSec = raw.pollSec ?? 30;
   if (!(Number.isFinite(pollSec) && pollSec >= 1)) fail('pollSec: a number of seconds');
@@ -126,7 +129,7 @@ export function loadDeployConfig({ env = process.env, home = os.homedir(), requi
   if (!(Number.isFinite(requestMaxAgeMin) && requestMaxAgeMin > 0 && requestMaxAgeMin <= 24 * 60)) fail('requestMaxAgeMin: 1..1440 minutes');
   return { file, device: raw.device ?? null, rolesStore: raw.rolesStore ?? null, bus: raw.bus ?? null,
     requireNode: raw.requireNode ?? null, projects, pollSec, requestMaxAgeMin,
-    trust: { allowedSigners: d.allowedSigners ?? null, allowSoftwareKeys: d.allowSoftwareKeys === true },
+    trust: { allowedSigners: d.allowedSigners ?? null, policySigners: d.policySigners ?? null, approvalSigners: d.approvalSigners ?? null, allowSoftwareKeys: d.allowSoftwareKeys === true },
     stateDir: raw.stateDir ?? path.join(home, '.local', 'state', 'tracegate', 'deploy') };
 }
 

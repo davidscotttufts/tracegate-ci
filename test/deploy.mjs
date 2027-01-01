@@ -258,6 +258,47 @@ check('signers: a principal named sk-… with a software key is not a security k
     && signerLines(`d namespaces="a b" ${SK_ED25519} AAAA`).length === 1 && signerLines(`d cert-authority ${SK_ED25519} AAAA`).length === 0); }
 writeDevice();
 
+// ── narrower signers: a device's owner keeps auto and approvals there to themselves ──
+spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'owner', '-f', P('owner')], { env: baseEnv });
+fs.writeFileSync(P('owner_signers'), `owner@example.invalid ${fs.readFileSync(P('owner.pub'), 'utf8').trim()}\n`);
+const owned = () => deviceConfig({ deployers: { allowedSigners: P('allowed_signers'), policySigners: P('owner_signers'), approvalSigners: P('owner_signers'), allowSoftwareKeys: true } });
+const owner = (args) => person('owner-pc', args, { TRACEGATE_DEPLOY_SIGNING_KEY: P('owner') });
+person('laptop', ['deploy', 'policy', 'set', 'webapp', 'ask']);
+writeDevice(owned());
+tip = pushCommit('owned');
+reset();
+r = device(['deploy', 'run', 'webapp']);
+check("owner: a policy the device's owner did not sign is off there (exit 8)", r.status === 8 && /for this device/.test(r.stderr) && deployed() === '', why(r));
+r = owner(['deploy', 'policy', 'cosign', 'webapp']);
+check('owner: the owner co-signs the same policy entry', r.status === 0 && roleStore.read('@deploy-policy').data.projects.webapp.cosigns?.length === 1, why(r));
+r = owner(['deploy', 'policy', 'cosign', 'webapp']);
+r = person('laptop', ['deploy', 'policy', 'show', 'webapp', '--json']);
+check('owner: policy show --json names the co-signers', (() => { try { return JSON.parse(r.stdout)[0].cosignedBy.length === 1; } catch { return false; } })(), r.stdout.slice(0, 300));
+check('owner: ...once (a second co-sign by the same key adds nothing)', r.status === 0 && roleStore.read('@deploy-policy').data.projects.webapp.cosigns.length === 1, why(r));
+person('laptop', ['deploy', 'approve', 'webapp', tip]);
+reset();
+r = device(['deploy', 'run', 'webapp']);
+check("owner: ...then ask holds there, and another person's approval is not enough (exit 9)", r.status === 9 && deployed() === '', why(r));
+r = owner(['deploy', 'approve', 'webapp', tip]);
+reset();
+r = device(['deploy', 'run', 'webapp']);
+check("owner: the owner's own approval deploys", r.status === 0 && deployed().includes(`commit=${tip}`), why(r));
+writeDevice();
+tip = pushCommit('elsewhere');
+person('laptop', ['deploy', 'approve', 'webapp', tip]);
+reset();
+r = device(['deploy', 'run', 'webapp']);
+check("owner: a device without narrower lists still takes the other person's policy and approval", r.status === 0 && deployed().includes(`commit=${tip}`), why(r));
+person('laptop', ['deploy', 'policy', 'set', 'webapp', 'auto']);
+writeDevice(owned());
+tip = pushCommit('new-mode');
+reset();
+r = device(['deploy', 'run', 'webapp']);
+check("owner: a new mode drops the co-signatures, so auto without the owner's signature is off there", r.status === 8 && !roleStore.read('@deploy-policy').data.projects.webapp.cosigns && deployed() === '', why(r));
+r = person('laptop', ['deploy', 'policy', 'cosign', 'nosuch']);
+check('owner: co-signing a project with no policy is refused', r.status !== 0 && /no policy to co-sign/.test(r.stderr), why(r));
+writeDevice();
+
 for (const v of ['abc', '0', '-1']) {
   r = device(['deploy', 'run', 'webapp', '--wait-min', v]);
   check(`flags: --wait-min ${v} is refused (exit 2)`, r.status === 2 && /above 0/.test(r.stderr), why(r));
@@ -480,7 +521,7 @@ check('doctor: (setup) tower-1 leaves the pool', r.status === 0, why(r));
 r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });
 check('doctor: a device that is not in the pool is an error', (() => { try { return JSON.parse(r.stdout).checks.find((c) => c.what === 'pool')?.level === 'fail'; } catch { return false; } })(), r.stdout.slice(0, 300));
 const { verdict } = await import('../hooks/lease-guard.mjs');
-check('hook: an agent cannot run `deploy approve` or `deploy policy set`', !!verdict('npx tracegate deploy approve webapp abc', { env: {} }) && !!verdict('tracegate deploy policy set webapp auto', { env: {} }) && !verdict('tracegate deploy run webapp', { env: {}, hasTracegate: () => true }));
+check('hook: an agent cannot run `deploy approve`, `deploy policy set` or `deploy policy cosign`', !!verdict('npx tracegate deploy approve webapp abc', { env: {} }) && !!verdict('tracegate deploy policy set webapp auto', { env: {} }) && !!verdict('tracegate deploy policy cosign webapp', { env: {} }) && !verdict('tracegate deploy run webapp', { env: {}, hasTracegate: () => true }));
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\n${fail ? `== deploy: ${fail} of ${pass + fail} checks FAILED ==` : `== deploy: ${pass} of ${pass} checks passed ==`}`);

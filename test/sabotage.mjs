@@ -703,7 +703,7 @@ const WITNESSES = [
     "export const DEFAULT_MODE = 'off';", "export const DEFAULT_MODE = 'auto';",
     'policy: a project with no policy is off', 'deploy.mjs'],
   ['deploy-policy-signed', 'src/deploy/policy.mjs',
-    "if (!v.ok) return { mode: DEFAULT_MODE, from: 'unverified'", "if (false) return { mode: DEFAULT_MODE, from: 'unverified'",
+    "if (v.ok) return { mode: e.mode, from: 'signed'", "if (true) return { mode: e.mode, from: 'signed'",
     'policy: an entry signed by a key that is not an allowed signer counts as off', 'deploy.mjs'],
   ['deploy-security-keys-only', 'src/deploy/sign.mjs',
     "return allowSoftwareKeys || type.startsWith('sk-');", 'return true;',
