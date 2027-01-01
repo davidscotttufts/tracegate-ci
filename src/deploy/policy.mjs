@@ -1,6 +1,6 @@
 // Per-project deploy policy and approvals, in the role store beside the deploy targets.
 //
-//   @deploy-policy     { schema, projects: { "<project>": { mode, payload, signature, updatedAt, updatedBy } }, history }
+//   @deploy-policy     { schema, projects: { "<project>": { mode, payload, signature, cosigns?, updatedAt, updatedBy } }, history }
 //   @deploy-approvals  { schema, approvals: [ { id, project, sha, expiresAt, payload, signature, by, at, usedAt? } ], history }
 //
 // mode is one of:
@@ -17,6 +17,13 @@
 // or unapproved). The store's compare-and-swap and audit trail record who wrote what, but
 // writing the store is not the control: the signature is.
 //
+// Each device checks policies against its "policySigners" and approvals against its
+// "approvalSigners" (both default to "allowedSigners"). So a device's owner can keep auto and
+// approvals on their own machine to themselves while other devices accept other people. A
+// policy entry can carry CO-SIGNATURES over the same payload (`deploy policy cosign`): the
+// entry counts on a device when its signature or any co-signature verifies there. Setting a
+// new mode makes a new payload, which drops every co-signature.
+//
 // Nothing on the bus is ever a decision. A bus deploy request carries a project name and
 // nothing else; the commit, the arguments and the policy all come from this machine.
 import crypto from 'node:crypto';
@@ -31,6 +38,14 @@ const HISTORY_MAX = 200;
 const APPROVALS_MAX = 200;
 const SHA = /^[a-f0-9]{40}$/;
 const PROJECT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+const COSIGNS_MAX = 10;
+
+/** The signers this device accepts for one kind of decision: 'policy' or 'approval'. */
+export function trustFor(trust, kind) {
+  const narrow = trust?.[`${kind}Signers`];
+  return narrow ? { ...trust, allowedSigners: narrow } : { ...(trust ?? {}) };
+}
 
 const open = (opts = {}) => { const s = settings(); return { s, st: storeOf(opts, s) }; };
 const audit = (prev, entry) => [...(Array.isArray(prev?.history) ? prev.history : []), entry].slice(-HISTORY_MAX);
@@ -53,9 +68,15 @@ export function modeOf(policy, project, trust) {
   const e = policy.projects[project];
   if (!e) return { mode: DEFAULT_MODE, from: 'default', why: `no policy for ${project}: off until a person sets one` };
   if (!MODES.includes(e.mode) || e.payload !== policyPayload(project, e.mode, e.updatedAt)) return { mode: DEFAULT_MODE, from: 'invalid', why: `the policy entry for ${project} is malformed: off` };
-  const v = verify(e.payload, e.signature, NAMESPACE.policy, trust);
-  if (!v.ok) return { mode: DEFAULT_MODE, from: 'unverified', why: `the policy entry for ${project} is not validly signed (${v.why}): off` };
-  return { mode: e.mode, from: 'signed', by: v.principal, entry: e };
+  const t = trustFor(trust, 'policy');
+  const sigs = [e.signature, ...(Array.isArray(e.cosigns) ? e.cosigns.map((c) => c?.signature) : [])].filter((x) => typeof x === 'string');
+  let first = null;
+  for (const sig of sigs) {
+    const v = verify(e.payload, sig, NAMESPACE.policy, t);
+    if (v.ok) return { mode: e.mode, from: 'signed', by: v.principal, entry: e };
+    first ??= v;
+  }
+  return { mode: DEFAULT_MODE, from: 'unverified', why: `the policy entry for ${project} is not validly signed for this device (${first?.why ?? 'unsigned'}): off` };
 }
 
 export function readPolicy(opts = {}) {
@@ -78,6 +99,30 @@ export function setPolicy(project, mode, opts = {}) {
     const from = p.projects[project]?.mode ?? null;
     return { ...p, projects: { ...p.projects, [project]: { mode, payload, signature, reason, updatedAt: at, updatedBy: `${by.host} (${by.user})` } },
       history: audit(p, { at: new Date(now).toISOString(), host: by.host, user: by.user, action: 'policy', subject: project, from, to: mode, reason }) };
+  }));
+}
+
+/** A person adds their signature to a project's CURRENT policy entry, unchanged: it then
+ * counts on devices that accept them as a policy signer. Refused when there is no entry, or
+ * when the entry changed between reading and writing (the signature would be over an old
+ * payload). */
+export function cosignPolicy(project, opts = {}) {
+  if (!PROJECT.test(String(project ?? ''))) throw new RoleError(EX.USAGE, `deploy policy cosign: bad project ${JSON.stringify(project)}`);
+  const { s, st } = open(opts);
+  const cur = normalizePolicy(guardStore(() => st.read(POLICY_KEY)).data).projects[project];
+  if (!cur) throw new RoleError(EX.USAGE, `deploy policy cosign: ${project} has no policy to co-sign (set one first)`);
+  const signature = sign(cur.payload, NAMESPACE.policy, opts.key && opts.key !== true ? opts.key : defaultSigningKey());
+  const by = me(s);
+  return normalizePolicy(mutate(st, POLICY_KEY, (data, now) => {
+    const p = normalizePolicy(data);
+    const e = p.projects[project];
+    if (!e || e.payload !== cur.payload) throw new RoleError(EX.HELD, `deploy policy cosign: ${project}'s policy changed while signing; read it again and co-sign the new one`);
+    const at = new Date(now).toISOString();
+    const have = Array.isArray(e.cosigns) ? e.cosigns : [];
+    if (have.some((c) => c?.signature === signature)) return null;
+    const cosigns = [...have, { signature, by: `${by.host} (${by.user})`, at }].slice(-COSIGNS_MAX);
+    return { ...p, projects: { ...p.projects, [project]: { ...e, cosigns } },
+      history: audit(p, { at, host: by.host, user: by.user, action: 'cosign', subject: project, to: e.mode, reason: null }) };
   }));
 }
 
@@ -110,7 +155,7 @@ export function approvalValid(x, project, sha, trust, now = Date.now()) {
   // `usedAt` lives outside the signature, so the store alone cannot say an approval is
   // unused: the device remembers each one it used (state.mjs) and refuses it again.
   if (trust?.used?.has(sigHash(x.signature))) return { ok: false, why: 'already used for a deploy on this device' };
-  return verify(x.payload, x.signature, NAMESPACE.approval, trust);
+  return verify(x.payload, x.signature, NAMESPACE.approval, trustFor(trust, 'approval'));
 }
 
 /** Why there is no usable approval for `sha`: names approvals for OTHER commits of the

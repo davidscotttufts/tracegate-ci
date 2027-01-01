@@ -5,6 +5,7 @@
 //   doctor [<project>] [--json]                                          on the deploy device
 //   request <project> --to <device>       anyone: a bus note "look at <project>'s tip now"
 //   policy show [<project>] [--json] | policy set <project> auto|ask|off [--key f] [--reason r]
+//   policy cosign <project> [--key f]                              a person adds their signature
 //   approve <project> <sha> [--ttl 2h] [--key f] [--reason r]      a person, with a security key
 //   approvals [--json]
 import path from 'node:path';
@@ -18,7 +19,7 @@ const VALUED = new Set(['sha', 'wait-min', 'to', 'key', 'reason', 'ttl', 'user']
 const USAGE = `usage: tracegate deploy run <project> [--sha s] [--wait-min n] [--json] [-- <allowed args>]
        | listen [--once] [--catch-up] [--wait-min n] [--print-unit] | doctor [<project>] [--json]
        | request <project> --to <device>
-       | policy show [<project>] | policy set <project> auto|ask|off [--key f] [--reason r]
+       | policy show [<project>] | policy set <project> auto|ask|off [--key f] [--reason r] | policy cosign <project> [--key f]
        | approve <project> <sha> [--ttl 2h] [--key f] [--reason r] | approvals [--json]`;
 
 function words(argv) {
@@ -75,6 +76,12 @@ export async function deployCli(argv, o, rest = []) {
     if (sub === 'policy' && w[0] === 'set') {
       const p = pol.setPolicy(w[1], w[2], o);
       console.log(`tracegate deploy: ${w[1]} is ${p.projects[w[1]].mode} (signed)`);
+      return 0;
+    }
+    if (sub === 'policy' && w[0] === 'cosign') {
+      const p = pol.cosignPolicy(w[1], o);
+      const e = p.projects[w[1]];
+      console.log(`tracegate deploy: co-signed ${w[1]}'s policy (${e.mode}); ${(e.cosigns ?? []).length} co-signature(s). It counts on devices that accept you as a policy signer`);
       return 0;
     }
     if (sub === 'approve') {

@@ -6,7 +6,7 @@
 // the command to use instead, so it queues with everything else.
 //
 // It also blocks the commands that record a PERSON's decision: `tracegate silence
-// allow`, `tracegate triage`, `tracegate deploy policy set` and `tracegate deploy approve`.
+// allow`, `tracegate triage`, `tracegate deploy policy set`, `tracegate deploy policy cosign` and `tracegate deploy approve`.
 //
 // It blocks nothing else: commands that already go through `tracegate`, a run
 // inside a lease (TRACEGATE_LEASE is set), repositories without Tracegate, and
@@ -24,7 +24,7 @@ const TEST_CMD = /(^|[;&|(]\s*|\benv\s+(?:\w+=\S*\s+)*|^\s*(?:\w+=\S*\s+)+)(?:(?
 // triaging a miss, and a project's deploy policy or a deploy approval (src/deploy/).
 // An agent may record an opinion (`red annotate`), never these. For deploys the real
 // control is the security-key signature the deploy device verifies; this only says so early.
-const PERSON_ONLY = /\btracegate\s+(?:silence\s+allow|triage|deploy\s+(?:policy\s+set|approve))\b/;
+const PERSON_ONLY = /\btracegate\s+(?:silence\s+allow|triage|deploy\s+(?:policy\s+(?:set|cosign)|approve))\b/;
 
 /** The reason to block a command, or null to let it run. */
 export function verdict(command, { cwd, env = process.env, hasTracegate } = {}) {

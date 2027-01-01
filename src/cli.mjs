@@ -118,7 +118,7 @@ const USAGE = `usage: tracegate <command> [options]
   deploy  run <project> [--sha s] [--wait-min n] [--json] [-- <allowed args>]
           | listen [--once] [--catch-up] [--print-unit] | doctor [<project>] [--json]
           | request <project> --to <device> | approvals [--json]
-          | policy show [<project>] | policy set <project> auto|ask|off [--key f] [--reason r]
+          | policy show [<project>] | policy set <project> auto|ask|off [--key f] [--reason r] | policy cosign <project>
           | approve <project> <sha> [--ttl 2h] [--key f]
                                        deploy ON this machine (a deploy device, never a gate
                                        worker): the fetched tip of the project's base, its
