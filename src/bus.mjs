@@ -145,7 +145,7 @@ function gcsStore(url, deadline) {
   const g = gcsRunner(deadline);
   // gcloud's ERROR line says what failed; the lines after it are often only a suggested command.
   const why = (r) => { const l = (r.stderr || r.stdout || `exit ${r.status}`).trim().split('\n'); return (l.find((x) => /^ERROR/.test(x)) ?? l.pop()).slice(0, 200); };
-  const notFound = (r) => /not ?found|404|No URLs matched|matched no objects|does not exist/i.test(r.stderr || '');
+  const notFound = (r) => GCS_MISSING.test(r.stderr || '');
   const obj = `${base}/state.json`;
   return {
     read() {
@@ -206,6 +206,9 @@ function open({ ms = timeoutMs() } = {}) {
   return { url, store, deadline };
 }
 
+// A missing object, or a listing of nothing (a new bus has no events/ yet): empty, not an error.
+const GCS_MISSING = /not ?found|404|No URLs matched|matched no objects|does not exist/i;
+
 // ── presence listings: { host, at } from file names and modification times ─────────
 const hostOfFile = (f) => path.basename(f).replace(/\.json$/, '');
 function listTimes(dir) {
@@ -224,7 +227,7 @@ function outsidePresence(url, deadline) {
   if (url.startsWith('gs://')) {
     const g = gcsRunner(deadline);
     const why = (r) => { const l = (r.stderr || r.stdout || `exit ${r.status}`).trim().split('\n'); return (l.find((x) => /^ERROR/.test(x)) ?? l.pop()).slice(0, 200); };
-    return gcsTimes(g, `${url.replace(/\/+$/, '')}/`, (r) => /not ?found|404|No URLs matched|matched no objects|does not exist/i.test(r.stderr || ''), why);
+    return gcsTimes(g, `${url.replace(/\/+$/, '')}/`, (r) => GCS_MISSING.test(r.stderr || ''), why);
   }
   return listTimes(url.replace(/^file:\/\//, ''));
 }
