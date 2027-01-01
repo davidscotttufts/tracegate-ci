@@ -802,7 +802,7 @@ const WITNESSES = [
     "const onSignal = (sig) => startGrace(`${sig} received`);", "const onSignal = () => { killGroup('SIGTERM'); };",
     'stop: SIGTERM during the deploy lets it finish', 'deploy.mjs'],
   ['deploy-stop-kills-group-after-grace', 'src/deploy/run.mjs',
-    "const killGroup = (sig) => { try { process.kill(-child.pid, sig); }", "const killGroup = (sig) => { try { child.kill(sig); }",
+    "const killGroup = (sig) => stopTree(child.pid, { hard: sig === 'SIGKILL' });", "const killGroup = (sig) => { try { child.kill(sig); } catch { /* gone */ } };",
     'stop: once the grace runs out, the whole process group is stopped', 'deploy.mjs'],
   ['deploy-skip-unchanged-tip', 'src/deploy/run.mjs',
     "if (opts.skipUnchanged && lastDeployed(cfg, name)?.sha === tip) return", 'if (false) return',
