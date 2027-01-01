@@ -272,6 +272,8 @@ check("owner: a policy the device's owner did not sign is off there (exit 8)", r
 r = owner(['deploy', 'policy', 'cosign', 'webapp']);
 check('owner: the owner co-signs the same policy entry', r.status === 0 && roleStore.read('@deploy-policy').data.projects.webapp.cosigns?.length === 1, why(r));
 r = owner(['deploy', 'policy', 'cosign', 'webapp']);
+r = person('laptop', ['deploy', 'policy', 'show', 'webapp', '--json']);
+check('owner: policy show --json names the co-signers', (() => { try { return JSON.parse(r.stdout)[0].cosignedBy.length === 1; } catch { return false; } })(), r.stdout.slice(0, 300));
 check('owner: ...once (a second co-sign by the same key adds nothing)', r.status === 0 && roleStore.read('@deploy-policy').data.projects.webapp.cosigns.length === 1, why(r));
 person('laptop', ['deploy', 'approve', 'webapp', tip]);
 reset();

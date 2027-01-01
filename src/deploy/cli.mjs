@@ -67,6 +67,7 @@ export async function deployCli(argv, o, rest = []) {
       const cfg = loadDeployConfig({ required: false });
       const names = w[1] ? [w[1]] : Object.keys(p.projects).sort();
       const rows = names.map((n) => ({ project: n, stored: p.projects[n]?.mode ?? null, by: p.projects[n]?.updatedBy ?? null, at: p.projects[n]?.updatedAt ?? null,
+        cosignedBy: (p.projects[n]?.cosigns ?? []).map((c) => c?.by).filter(Boolean),
         ...(cfg ? { here: deviceMode(cfg, n, p) } : {}) }));
       if (o.json) console.log(JSON.stringify(rows, null, 2));
       else if (!rows.length) console.log(`no deploy policy is set: every project is ${pol.DEFAULT_MODE}`);
