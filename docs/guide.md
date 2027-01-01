@@ -1177,6 +1177,10 @@ tracegate deploy run webapp [--sha <expected tip>] [-- --preflight-only]
   for a tip whose deploy failed here (run `deploy run` by hand to retry it), and `expired` for
   a request older than `requestMaxAgeMin`. It records every project's signed policy on each
   poll. A damaged state file makes run and listen refuse (exit 13).
+- **Unattended.** Runs the listener starts get `OPENWOP_DEPLOY_UNATTENDED=1` (openwop-app ADR
+  0991 D9: refuse when the bus is away); a hand `deploy run` does not, unless you pass it.
+- **Exit 75 is "refused for now"**, not a bad commit: `retry-later`, never recorded as a failed
+  tip, and a bus request stays retryable until it expires.
 - **Bus.** Each deploy takes an advisory `deploy` lease, with start and end events, and
   `deploy listen` answers each request with a `deploy-result` note.
 - **Only a deploy device deploys:** a device must be in the pool with `deploy` and without

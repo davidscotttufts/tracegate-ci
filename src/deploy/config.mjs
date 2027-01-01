@@ -41,7 +41,9 @@ const ARG = /^--[a-z0-9][a-z0-9-]{0,63}$/;
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
 // Set by `deploy run` itself; a project's env cannot replace them.
 const RESERVED_ENV = new Set(['TRACEGATE_ROLE', 'TRACEGATE_ROLE_EPOCH', 'TRACEGATE_HOST', 'TRACEGATE_ROLES_STORE',
-  'TRACEGATE_DEPLOY_PROJECT', 'TRACEGATE_DEPLOY_COMMIT', 'TRACEGATE_BUS']);
+  'TRACEGATE_DEPLOY_PROJECT', 'TRACEGATE_DEPLOY_COMMIT', 'TRACEGATE_BUS',
+  // Set only for runs `deploy listen` starts (unattended); a hand run never gets it from config.
+  'OPENWOP_DEPLOY_UNATTENDED']);
 
 export class DeployConfigError extends Error {}
 const fail = (m) => { throw new DeployConfigError(`deploy config: ${m}`); };

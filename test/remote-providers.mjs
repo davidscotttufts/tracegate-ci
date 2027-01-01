@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -24,6 +24,8 @@ function edKey(fill) {
   const blob = Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from('ssh-ed25519'), Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, fill)]);
   return `ssh-ed25519 ${blob.toString('base64')}`;
 }
+/** Replace a fake's state.json atomically, as the fakes do: they poll it while a test edits it. */
+function setState(dir, state) { const t = join(dir, 'state.json.test'); writeFileSync(t, JSON.stringify(state)); renameSync(t, join(dir, 'state.json')); }
 function privateTmp(prefix) { const d = mkdtempSync(join(tmpdir(), prefix)); chmodSync(d, 0o700); return d; }
 
 // Shared by every fake: state in state.json, each call appended to `calls`, and a
@@ -34,7 +36,9 @@ const fs = require('node:fs'); const net = require('node:net'); const { spawn } 
 const dir = __dirname; const argv = process.argv.slice(2);
 fs.appendFileSync(dir + '/calls', JSON.stringify([require('node:path').basename(__filename), ...argv]) + '\\n');
 const st = JSON.parse(fs.readFileSync(dir + '/state.json', 'utf8'));
-const save = () => fs.writeFileSync(dir + '/state.json', JSON.stringify(st));
+// Replace state.json in one step (write a temporary file, then rename): a fake polled every
+// 50 ms must never read it half-written (CI, #80: "fakecloud status failed: Node.js v24").
+const save = () => { const t = dir + '/state.json.' + process.pid; fs.writeFileSync(t, JSON.stringify(st)); fs.renameSync(t, dir + '/state.json'); };
 const out = (v) => { process.stdout.write(typeof v === 'string' ? v : JSON.stringify(v)); process.exit(0); };
 const fail = (m) => { process.stderr.write(m + '\\n'); process.exit(1); };
 const relay = (port) => {
@@ -87,7 +91,7 @@ function fakeClouds(state) {
   for (const [name, body] of [['aws', FAKE_AWS], ['az', FAKE_AZ], ['fakecloud', FAKE_CMD]]) {
     writeFileSync(join(dir, name), body); chmodSync(join(dir, name), 0o755);
   }
-  writeFileSync(join(dir, 'state.json'), JSON.stringify(state));
+  setState(dir, state);
   const savedPath = process.env.PATH;
   process.env.PATH = `${dir}:${savedPath}`;
   const lines = () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
@@ -191,7 +195,7 @@ for (const c of CASES) {
       assert.equal(await p.disabled(ctx), null);
       const starting = p.start(ctx);
       await delay(300);
-      writeFileSync(join(f.dir, 'state.json'), JSON.stringify({ state: c.running }));
+      setState(f.dir, { state: c.running });
       await starting;
       assert.equal(c.verbs(f.calls()).filter((v) => v === c.startVerb).length, 1, 'one start request, not one per poll');
       const at = await p.reach(ctx);
@@ -231,7 +235,7 @@ for (const c of CASES) {
       assert(pids, 'the relay ran');
       assert(await allDead(pids), 'the silent relay and its child were killed');
 
-      writeFileSync(join(f.dir, 'state.json'), JSON.stringify({ state: c.running, relay: 'dies' }));
+      setState(f.dir, { state: c.running, relay: 'dies' });
       const d = await c.make().reach(ctxFor(5000));
       assert.match(d.fallback, /^remote gate relay ended before it listened \(.*could not connect to the host\)$/);
     } finally { f.cleanup(); }

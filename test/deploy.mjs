@@ -35,7 +35,7 @@ spawnSync('git', ['init', '-q', '--bare', '-b', 'main', P('origin.git')], { env:
 spawnSync('git', ['clone', '-q', P('origin.git'), P('pusher')], { env: baseEnv });
 fs.mkdirSync(P('pusher', 'scripts'));
 fs.writeFileSync(P('pusher', 'scripts', 'deploy.sh'), `#!/bin/bash
-{ echo "args=$*"; echo "epoch=$TRACEGATE_ROLE_EPOCH"; echo "commit=$TRACEGATE_DEPLOY_COMMIT"; echo "head=$(git rev-parse HEAD)"; echo "owrole=$OPENWOP_DEPLOY_ROLE"
+{ echo "args=$*"; echo "epoch=$TRACEGATE_ROLE_EPOCH"; echo "commit=$TRACEGATE_DEPLOY_COMMIT"; echo "head=$(git rev-parse HEAD)"; echo "owrole=$OPENWOP_DEPLOY_ROLE"; echo "unattended=\${OPENWOP_DEPLOY_UNATTENDED:-}"
   "$NODE" "$TG_CLI" role check "deployer:$TRACEGATE_DEPLOY_PROJECT" --epoch "$TRACEGATE_ROLE_EPOCH" >/dev/null 2>&1; echo "check=$?"; } >> "$DEPLOY_OUT"
 exit "\${DEPLOY_EXIT_CODE:-0}"
 `);
@@ -431,6 +431,39 @@ r = device(['deploy', 'listen', '--print-unit']);
 check('stop: the unit\'s stop timeout includes the install time', Number(/TimeoutStopSec=(\d+)/.exec(r.stdout)?.[1]) >= (200 + 90 + 30) * 60, r.stdout);
 writeDevice();
 
+// ── H: exit 75 is "refused for now"; listener runs are unattended ──────────────
+const envWith = (extra) => ({ DEPLOY_OUT: OUT, TG_CLI: CLI, NODE: process.execPath, PATH: FENCED_PATH, ...extra });
+tip = pushCommit('hand-run');
+reset();
+r = device(['deploy', 'run', 'webapp']);
+check('unattended: a hand deploy run does not set OPENWOP_DEPLOY_UNATTENDED', r.status === 0 && /unattended=\n/.test(deployed()), `${why(r)} ${deployed()}`);
+reset();
+r = device(['deploy', 'run', 'webapp'], { OPENWOP_DEPLOY_UNATTENDED: '1' });
+check('unattended: ...unless the person passes it in their own env', /unattended=1\n/.test(deployed()), deployed());
+writeDevice(deviceConfig({ projects: { webapp: project('webapp', { env: envWith({ OPENWOP_DEPLOY_UNATTENDED: '1' }) }) } }));
+r = device(['deploy', 'run', 'webapp']);
+check('unattended: deploy.json cannot set it for hand runs', r.status === 2 && /OPENWOP_DEPLOY_UNATTENDED is not allowed/.test(r.stderr), why(r));
+
+tip = pushCommit('refused-for-now');
+writeDevice(deviceConfig({ projects: { webapp: project('webapp', { env: envWith({ DEPLOY_EXIT_CODE: '75' }) }) } }));
+person('mac-b', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
+reset();
+r = device(['deploy', 'listen', '--once']);
+check('unattended: a run the listener starts sets OPENWOP_DEPLOY_UNATTENDED=1', /unattended=1\n/.test(deployed()), deployed());
+check('exit 75: answered retry-later', busNotes('mac-b').some((t) => t.startsWith(`deploy-result webapp ${tip.slice(0, 12)} retry-later exit 75`)), why(r));
+check('exit 75: not recorded as a failed tip', !JSON.stringify((() => { try { return JSON.parse(fs.readFileSync(P('state', 'last-failed.json'), 'utf8')); } catch { return {}; } })()).includes(tip));
+writeDevice();
+reset();
+r = device(['deploy', 'listen', '--once']);
+check('exit 75: the request stays retryable: the next poll deploys it', r.status === 0 && deployed().includes(`commit=${tip}`), `${why(r)} ${deployed()}`);
+writeDevice(deviceConfig({ projects: { webapp: project('webapp', { env: envWith({ DEPLOY_EXIT_CODE: '75' }) }) } }));
+tip = pushCommit('hand-75');
+r = device(['deploy', 'run', 'webapp', '--json']);
+{ let j = null; try { j = JSON.parse(r.stdout); } catch { /* shown */ }
+  check('exit 75: a hand run says retry-later and keeps the exit code', r.status === 75 && j?.verdict === 'retry-later', `${why(r)} ${r.stdout.slice(0, 200)}`); }
+check('exit 75: ...and a hand run records no failed tip either', !JSON.stringify((() => { try { return JSON.parse(fs.readFileSync(P('state', 'last-failed.json'), 'utf8')); } catch { return {}; } })()).includes(tip));
+writeDevice();
+
 // ── doctor, and the hook ────────────────────────────────────────────────────────
 writeDevice(deviceConfig({ projects: { webapp: project('webapp'), moving: project('moving', { env: { PATH: '/usr/bin:/bin' } }) } }));
 r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });
@@ -439,6 +472,7 @@ writeDevice();
   const by = (w) => j?.checks.find((c) => c.what === w);
   check('doctor: git remote, command, node, bus, role store and signers are checked', !!j && by('webapp: git')?.level === 'ok' && by('webapp: command')?.level === 'ok'
     && by('node')?.level === 'ok' && by('bus')?.level === 'ok' && by('pool')?.level === 'ok' && !!by('signers') && !!by('identity'), JSON.stringify(j?.checks.filter((c) => c.level !== 'ok')).slice(0, 800));
+  check('doctor: reports which mode a listener-started run uses', /OPENWOP_DEPLOY_UNATTENDED=1/.test(by('unattended')?.detail ?? ''), JSON.stringify(by('unattended')));
   check("doctor: fails when tracegate is not on the deploy command's PATH (its role check would be skipped)", by('webapp: fence')?.level === 'ok' && by('moving: fence')?.level === 'fail' && r.status === 1, JSON.stringify([by('webapp: fence'), by('moving: fence')])); }
 person('laptop', ['deploy-target', 'set', 'webapp', 'tower-2']);
 r = person('laptop', ['pool', 'device', 'remove', 'tower-1']);

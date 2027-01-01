@@ -72,16 +72,24 @@ export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runD
       busApi.note({ to: data.host, text: `deploy-result ${r.project} - refused: ${host} has no deploy for ${r.project}` });
       continue;
     }
-    if (!wanted.has(r.project)) wanted.set(r.project, []);
-    if (!wanted.get(r.project).includes(data.host)) wanted.get(r.project).push(data.host);
+    if (!wanted.has(r.project)) wanted.set(r.project, { from: [], names: [] });
+    const w = wanted.get(r.project);
+    w.names.push(name);
+    if (!w.from.includes(data.host)) w.from.push(data.host);
   }
   seen.save();
   const outcomes = [];
-  for (const [project, from] of wanted) {
+  for (const [project, { from, names }] of wanted) {
     log(`request${from.length > 1 ? 's' : ''} from ${from.join(', ')}: deploy ${project}`);
-    const o = await run(project, { cfg, waitMin, requestedBy: from.join(', '), skipUnchanged: true, log });
+    const o = await run(project, { cfg, waitMin, requestedBy: from.join(', '), skipUnchanged: true, unattended: true, log });
     outcomes.push({ project, from, outcome: o });
-    for (const to of from) busApi.note({ to, text: `deploy-result ${project} ${o.commit ? o.commit.slice(0, 12) : '-'} ${o.verdict} exit ${o.exitCode}${o.why ? `: ${String(o.why).slice(0, 300)}` : ''}` });
+    const retry = o.verdict === 'retry-later';
+    // Refused for now: the requests stay unseen, so the next poll tries again (until they
+    // expire under requestMaxAgeMin). Each requester hears "retry-later" once.
+    if (retry) { for (const n of names) seen.delete(n); seen.save(); }
+    const quiet = retry && names.every((n) => seen.retryNoted.has(n));
+    if (retry) for (const n of names) seen.retryNoted.add(n);
+    if (!quiet) for (const to of from) busApi.note({ to, text: `deploy-result ${project} ${o.commit ? o.commit.slice(0, 12) : '-'} ${o.verdict} exit ${o.exitCode}${o.why ? `: ${String(o.why).slice(0, 300)}` : ''}` });
   }
   return outcomes;
 }

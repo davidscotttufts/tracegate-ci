@@ -113,6 +113,9 @@ export function seenEvents(cfg) {
     get first() { return first; }, // no state yet: this listener has never listed the bus here
     has: (n) => (floor !== '' && n <= floor) || names.has(n),
     add: (n) => { names.add(n); },
+    delete: (n) => { names.delete(n); },
+    // Requests already answered retry-later in this process (so a retry is not re-announced).
+    retryNoted: new Set(),
     save() {
       const list = [...names].sort();
       if (list.length > MAX_LIST) { const cut = list.length - MAX_LIST; floor = list[cut - 1] > floor ? list[cut - 1] : floor; for (const n of list.slice(0, cut)) names.delete(n); }

@@ -21,6 +21,7 @@ import { guardStore, settings, status as roleStatus, storeOf } from '../role/ind
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, loadDeployConfig } from './config.mjs';
 import { readPolicy } from './policy.mjs';
+import { UNATTENDED_ENV } from './run.mjs';
 import { deviceMode, stateProblem } from './state.mjs';
 import { signerLines } from './sign.mjs';
 
@@ -32,6 +33,7 @@ export function doctor(project, o = {}) {
   applyMachineEnv(cfg);
   const host = settings().host;
   say('ok', 'config', `${cfg.file}; device ${host}`);
+  say('ok', 'unattended', `a run \`deploy listen\` starts sets ${UNATTENDED_ENV}=1 (unattended: under openwop-app ADR 0991 D9 it refuses when the bus is away); a hand \`deploy run\` ${process.env[UNATTENDED_ENV] ? `gets ${UNATTENDED_ENV}=${process.env[UNATTENDED_ENV]} from this environment` : 'does not set it'}`);
   { const bad = stateProblem(cfg);
     if (bad) say('fail', 'state', bad.message); else say('ok', 'state', cfg.stateDir); }
 

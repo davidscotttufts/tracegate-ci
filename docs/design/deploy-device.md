@@ -153,6 +153,21 @@ checkout problem · 13 the device's state files are damaged · 14 stopped before
 started · 124 the deploy was stopped after its time limit or a stop signal plus the grace.
 `deploy listen` answers `unchanged` for a tip already deployed here, `failed-before` (15) for
 a tip whose deploy failed here, and `expired` for a request older than `requestMaxAgeMin`.
+
+**Exit 75 means "refused for now"** (`REFUSED_FOR_NOW`, EX_TEMPFAIL). openwop-app's deploy.sh
+exits 75 when the bus is unreachable or the same-target wait hits its cap. Nothing is wrong
+with the commit, so it is not recorded as a failed tip and not as a deploy. `deploy run` says
+`retry-later` and exits 75; `deploy listen` answers `retry-later` once and leaves the request
+unread, so the next poll tries again, until the request expires under `requestMaxAgeMin`.
+
+## Attended and unattended runs
+
+A run `deploy listen` starts has no person watching it: the command gets
+`OPENWOP_DEPLOY_UNATTENDED=1`, and under openwop-app ADR 0991 D9 an unattended deploy refuses
+(exit 75) when the bus is away. A hand `deploy run` does not set it; a person who wants the
+unattended rules passes it in their own environment. `deploy.json` cannot set it (a project's
+`env` refuses the name), so the config never makes a hand run unattended. `deploy doctor`
+reports both modes.
 `--json` prints the outcome with its `verdict`, so a script can tell a deploy command's
 exit 3 from a skip.
 

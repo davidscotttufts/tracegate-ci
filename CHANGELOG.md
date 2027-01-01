@@ -40,6 +40,10 @@
   ends the run (exit 14); install steps get `installMaxMin`, which the unit's stop timeout now
   includes. A tip whose deploy failed on this device is answered `failed-before` on request until
   a person runs `deploy run` by hand or a newer tip arrives.
+- **Deploy exit 75 is "refused for now"** (the bus is away, or the same-target wait hit its cap):
+  `retry-later`, never a failed tip or a deploy; a listener request stays retryable until it
+  expires. Runs `deploy listen` starts set `OPENWOP_DEPLOY_UNATTENDED=1` (openwop-app ADR 0991
+  D9); a hand `deploy run` does not, and `deploy.json` cannot set it. `deploy doctor` reports it.
 - The Claude Code hook blocks agents from `deploy policy set` and `deploy approve`.
 - The bus names this machine by its host name outside a repository too (it said `host`).
 

@@ -38,6 +38,13 @@ export const DEPLOY_EX = Object.freeze({ OK: 0, USAGE: 2, HELD: EX.HELD, FENCED:
   POLICY_OFF: 8, NOT_APPROVED: 9, NOT_TIP: 10, NOT_DEPLOY_DEVICE: 11, CHECKOUT: 12, STATE: STATE_EXIT, STOPPED: 14, FAILED_BEFORE: 15, TIMEOUT: 124 });
 
 const SHA = /^[a-f0-9]{40}$/;
+/** The deploy command's "refused for now" (EX_TEMPFAIL): openwop-app's deploy.sh exits 75 when
+ * the bus is unreachable or the same-target wait hits its cap. Nothing was wrong with the
+ * commit: it is not a failed tip, not a deploy, and a bus request for it stays retryable. */
+export const REFUSED_FOR_NOW = 75;
+/** Set in the command's environment for runs `deploy listen` starts: no person is watching, so
+ * under openwop-app ADR 0991 D9 the deploy refuses when the bus is away. */
+export const UNATTENDED_ENV = 'OPENWOP_DEPLOY_UNATTENDED';
 const roleOf = (project) => `deployer:${project}`;
 // After the deploy's own shell has exited, how long stray members of its group get before
 // they are stopped, so the role is never released while one of them could still act.
@@ -208,7 +215,9 @@ export async function runDeploy(name, opts = {}) {
   // 6. A clean, detached checkout of the tip; install; the tip again; the policy again.
   const env = { ...process.env, ...p.env, TRACEGATE_ROLE: role, TRACEGATE_ROLE_EPOCH: String(epoch),
     // openwop-app's scripts/lib/deploy-role.sh reads the role name from this one.
-    OPENWOP_DEPLOY_ROLE: role, TRACEGATE_DEPLOY_PROJECT: name, TRACEGATE_DEPLOY_COMMIT: tip };
+    OPENWOP_DEPLOY_ROLE: role, TRACEGATE_DEPLOY_PROJECT: name, TRACEGATE_DEPLOY_COMMIT: tip,
+    // A hand run keeps whatever the person's own environment says; only the listener sets it.
+    ...(opts.unattended ? { [UNATTENDED_ENV]: '1' } : {}) };
   try {
     git(p.checkout, ['checkout', '--quiet', '--force', '--detach', tip]);
     git(p.checkout, ['clean', '-ffdxq', ...p.keep.flatMap((k) => ['-e', k])]);
@@ -254,6 +263,9 @@ export async function runDeploy(name, opts = {}) {
   } finally { clearInterval(heartbeat); }
   log(`${name} ${tip.slice(0, 12)}: deploy exit ${code}`);
   // A preflight or partial deploy (any argument) is not "this tip is deployed".
+  if (code === REFUSED_FOR_NOW) {
+    return finish(out('retry-later', code, { commit: tip, epoch, why: `the deploy refused for now (exit ${REFUSED_FOR_NOW}: the bus is away, or the same-target wait hit its cap); nothing deployed, try again` }));
+  }
   if (args.length === 0) {
     try { if (code === 0) rememberDeployed(cfg, name, tip); else rememberFailed(cfg, name, tip, code); } catch (e) { log(`could not record the outcome: ${e.message}`); }
   }
