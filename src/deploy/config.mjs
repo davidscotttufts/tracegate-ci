@@ -32,7 +32,12 @@
 //           "probe": "bash scripts/live-sha.sh", // prints the live commit (7-40 hex) as its last line
 //           "deployable": ["backend/**", "frontend/**", "package-lock.json"],  // what a deploy ships
 //           "stamp": "bash scripts/stamp-live.sh", // moves the live stamp to TRACEGATE_DEPLOY_COMMIT
-//           "timeoutSec": 60 } } } }             // for the probe
+//           "timeoutSec": 60 },                 // for the probe
+//         "retry": {                             // optional (field note 8); a top-level "retry" is the default
+//           "exitCodes": [75],                   // these exits are a LOAD refusal, not a product failure
+//           "patterns": ["conformance refused: load"],  // ...or a failing run whose output tail matches one
+//           "noRetryAfter": ["traffic shifted"], // never re-run once any output line matched one of these
+//           "max": 2, "waitSec": 60 } } } }      // re-runs, under the same role, with a role check first
 //   A tip that is already live is answered "already-live": nothing runs, no role, no approval
 //   used. When the live commit is an ancestor of the tip and no "deployable" path differs
 //   between them, "stamp" moves the stamp under the deployer role instead of a full deploy.
@@ -73,10 +78,10 @@ function step(s, name) {
 }
 
 /** One project's deploy, checked, with defaults. */
-export function normalizeProject(name, p) {
+export function normalizeProject(name, p, defaults = {}) {
   if (!PROJECT.test(name)) fail(`project name ${JSON.stringify(name)}`);
   if (!isObject(p)) fail(`projects.${name}: an object`);
-  const known = ['checkout', 'remote', 'base', 'install', 'command', 'args', 'keep', 'env', 'maxMin', 'stopGraceMin', 'installMaxMin', 'live'];
+  const known = ['checkout', 'remote', 'base', 'install', 'command', 'args', 'keep', 'env', 'maxMin', 'stopGraceMin', 'installMaxMin', 'live', 'retry'];
   for (const k of Object.keys(p)) if (!known.includes(k)) fail(`projects.${name}: unknown key ${k} (known: ${known.join(', ')})`);
   if (typeof p.checkout !== 'string' || !path.isAbsolute(p.checkout)) fail(`projects.${name}.checkout: an absolute path to a clone on this machine`);
   const remote = p.remote ?? 'origin';
@@ -108,7 +113,8 @@ export function normalizeProject(name, p) {
   const installMaxMin = p.installMaxMin ?? 30;
   if (!(Number.isFinite(installMaxMin) && installMaxMin > 0 && installMaxMin <= 240)) fail(`projects.${name}.installMaxMin: 1..240`);
   const live = p.live === undefined ? null : liveOf(p.live, `projects.${name}.live`);
-  return { name, checkout: p.checkout, remote, base, install, command, args: [...args], keep: [...keep], env: { ...env }, maxMin, stopGraceMin, installMaxMin, live };
+  const retry = p.retry === undefined ? (defaults.retry ?? null) : p.retry === null ? null : retryOf(p.retry, `projects.${name}.retry`);
+  return { name, checkout: p.checkout, remote, base, install, command, args: [...args], keep: [...keep], env: { ...env }, maxMin, stopGraceMin, installMaxMin, live, retry };
 }
 
 /** A project's "live" block (field note 7), checked. */
@@ -130,6 +136,26 @@ function liveOf(v, name) {
   return { probe, deployable, stamp, timeoutSec };
 }
 
+/** A "retry" block (field note 8), checked: which outcomes are a load refusal, and how many
+ * re-runs it gets. */
+export function retryOf(v, name) {
+  if (!isObject(v)) fail(`${name}: { "exitCodes"?, "patterns"?, "noRetryAfter"?, "max"?, "waitSec"? }`);
+  for (const k of Object.keys(v)) if (!['exitCodes', 'patterns', 'noRetryAfter', 'max', 'waitSec'].includes(k)) fail(`${name}: unknown key ${k}`);
+  const exitCodes = v.exitCodes ?? [75];
+  if (!Array.isArray(exitCodes) || exitCodes.length > 16 || !exitCodes.every((c) => Number.isInteger(c) && c >= 1 && c <= 255)) fail(`${name}.exitCodes: exit codes 1..255 (0 is success)`);
+  const res = (k) => {
+    const list = v[k] ?? [];
+    if (!Array.isArray(list) || list.length > 32 || !list.every((x) => typeof x === 'string' && x && x.length <= 500)) fail(`${name}.${k}: a list of regular expressions`);
+    return list.map((x) => { try { return new RegExp(x); } catch { return fail(`${name}.${k}: ${JSON.stringify(x)} is not a regular expression`); } });
+  };
+  const patterns = res('patterns'); const noRetryAfter = res('noRetryAfter');
+  const max = v.max ?? 2;
+  if (!(Number.isInteger(max) && max >= 0 && max <= 10)) fail(`${name}.max: 0..10 re-runs`);
+  const waitSec = v.waitSec ?? 60;
+  if (!(Number.isFinite(waitSec) && waitSec >= 0 && waitSec <= 3600)) fail(`${name}.waitSec: 0..3600`);
+  return { exitCodes: [...exitCodes], patterns, noRetryAfter, max, waitSec };
+}
+
 /** The whole file, checked. Throws DeployConfigError, or returns null when there is none. */
 export function loadDeployConfig({ env = process.env, home = os.homedir(), required = true } = {}) {
   const file = configPath(env, home);
@@ -140,14 +166,15 @@ export function loadDeployConfig({ env = process.env, home = os.homedir(), requi
   let raw;
   try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { fail(`${file}: ${e.message}`); }
   if (!isObject(raw)) fail(`${file}: an object`);
-  const known = ['device', 'rolesStore', 'bus', 'requireNode', 'deployers', 'projects', 'pollSec', 'stateDir', 'requestMaxAgeMin'];
+  const known = ['device', 'rolesStore', 'bus', 'requireNode', 'deployers', 'projects', 'pollSec', 'stateDir', 'requestMaxAgeMin', 'retry'];
   for (const k of Object.keys(raw)) if (!known.includes(k)) fail(`unknown key ${k} (known: ${known.join(', ')})`);
   if (raw.device !== undefined && !(typeof raw.device === 'string' && DEVICE.test(raw.device))) fail('device: letters, digits, . _ - (max 64)');
   for (const k of ['rolesStore', 'bus']) if (raw[k] !== undefined && !(typeof raw[k] === 'string' && raw[k] && !/[\x00-\x1f]/.test(raw[k]))) fail(`${k}: a store URL`);
   if (raw.requireNode !== undefined) { try { new RegExp(raw.requireNode); } catch { fail('requireNode: a regular expression'); } }
   if (!isObject(raw.projects) || !Object.keys(raw.projects).length) fail('projects: at least one project');
   const projects = {};
-  for (const [n, p] of Object.entries(raw.projects)) projects[n] = normalizeProject(n, p);
+  const retry = raw.retry === undefined ? null : retryOf(raw.retry, 'retry');
+  for (const [n, p] of Object.entries(raw.projects)) projects[n] = normalizeProject(n, p, { retry });
   const d = raw.deployers ?? {};
   if (!isObject(d)) fail('deployers: { "allowedSigners": "/abs/path", "policySigners"?: "/abs/path", "approvalSigners"?: "/abs/path", "allowSoftwareKeys"?: false }');
   for (const k of Object.keys(d)) if (!['allowedSigners', 'policySigners', 'approvalSigners', 'allowSoftwareKeys'].includes(k)) fail(`deployers: unknown key ${k}`);

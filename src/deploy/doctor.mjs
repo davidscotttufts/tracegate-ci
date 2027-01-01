@@ -96,6 +96,7 @@ export function doctor(project, o = {}) {
       if (!pr.ok) say('warn', `${n}: live`, `${pr.why}: every deploy runs in full`);
       else say('ok', `${n}: live`, `${pr.raw.slice(0, 12)}${tip ? (pr.sha === tip ? ` — the tip ${tip.slice(0, 12)} is already live` : ` — the tip is ${tip.slice(0, 12)}`) : ''}${pr.sha ? '' : ' (not in this checkout yet)'}; deployable: ${p.live.deployable ? p.live.deployable.join(', ') : 'not declared'}; stamp: ${p.live.stamp ? p.live.stamp.run : 'none'}`);
     }
+    if (p.retry) say('ok', `${n}: retry`, `a load refusal is exit ${p.retry.exitCodes.join('/')}${p.retry.patterns.length ? ` or output matching ${p.retry.patterns.map((r) => `/${r.source}/`).join(', ')}` : ''}; up to ${p.retry.max} re-run(s), ${p.retry.waitSec} s apart${p.retry.noRetryAfter.length ? `, never after ${p.retry.noRetryAfter.map((r) => `/${r.source}/`).join(', ')}` : ''}`);
     // The deploy's own role fence (openwop-app scripts/lib/deploy-role.sh) runs
     // `tracegate role check`. Since openwop-app #8375 it fails closed under an epoch when the
     // CLI is missing, so without it on the command's PATH every deploy stops before the shift.

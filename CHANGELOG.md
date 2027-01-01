@@ -49,6 +49,14 @@
   paths (git glob pathspecs); then the `stamp` command moves the live stamp under the deployer
   role, verdict `stamped`, instead of a full build and canary. Any other case, or a probe that
   fails, deploys in full. `deploy doctor` shows the probe's answer.
+- **Deploy failures are classed like gate reds: load or product (field note 8).** An optional
+  `retry` block in `deploy.json`, per project or as a top-level default, names the exit codes
+  (exit 0 never) and output patterns that mean "refused under load". Such a run is re-run up
+  to `max` times, `waitSec` apart, under the same role, with a role check before each re-run.
+  It is never re-run after an output line matches `noRetryAfter`. One that stays refused ends
+  as `load-refused` (class `load`). It is recorded in `last-load.json`, not as a failed tip,
+  so the listener keeps the request retryable. Other failures are class `product`, as before.
+  `deploy doctor` shows the settings.
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
   `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,

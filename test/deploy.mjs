@@ -666,6 +666,60 @@ writeDevice();
   writeDevice();
 }
 
+// ── field note 8: a load refusal re-runs and is not a failed tip ──────────────
+{
+  const COUNT = P('load-count');
+  fs.writeFileSync(P('loady.sh'), `#!/bin/sh
+n=$(cat "${COUNT}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${COUNT}"
+"$NODE" "$TG_CLI" role check "deployer:$TRACEGATE_DEPLOY_PROJECT" --epoch "$TRACEGATE_ROLE_EPOCH" >/dev/null 2>&1; c=$?
+echo "run=$n check=$c commit=$TRACEGATE_DEPLOY_COMMIT" >> "$DEPLOY_OUT"
+[ "$n" = 1 ] && [ -n "$RELEASE_ON_FIRST" ] && "$NODE" "$TG_CLI" role release "deployer:$TRACEGATE_DEPLOY_PROJECT" >/dev/null 2>&1
+if [ "$n" -le "\${FAIL_TIMES:-0}" ]; then echo "\${FAIL_LINE:-}" >&2; exit "\${FAIL_CODE:-76}"; fi
+exit 0
+`);
+  const loady = (retry, envx = {}) => { fs.rmSync(COUNT, { force: true }); reset(); writeDevice(deviceConfig({ projects: { webapp: project('webapp', { command: `sh ${P('loady.sh')}`, retry, env: envWith(envx) }) } })); };
+  const runs = () => (deployed().match(/^run=/gm) ?? []).length;
+  const j = (x) => { try { return JSON.parse(x.stdout); } catch { return {}; } };
+  const fileHas = (f, sha) => { try { return JSON.stringify(JSON.parse(fs.readFileSync(P('state', f), 'utf8'))).includes(sha); } catch { return false; } };
+
+  tip = pushCommit('load-1');
+  loady({ exitCodes: [76], max: 2, waitSec: 0 }, { FAIL_TIMES: '2' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: a load exit code re-runs, under the role, and the third run deploys', r.status === 0 && j(r).verdict === 'deployed' && j(r).attempts === 3 && runs() === 3 && !/check=[^0]/.test(deployed()), `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-2');
+  loady({ exitCodes: [76], patterns: ['conformance refused'], max: 2, waitSec: 0 }, { FAIL_TIMES: '1', FAIL_CODE: '1', FAIL_LINE: 'deploy: conformance refused: machine load 41' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: a failing run whose output matches a load pattern re-runs', r.status === 0 && j(r).verdict === 'deployed' && runs() === 2, `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-3');
+  loady({ exitCodes: [76], max: 1, waitSec: 0 }, { FAIL_TIMES: '9' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: max is honoured: 1 re-run, then load-refused with the exit code', r.status === 76 && j(r).verdict === 'load-refused' && j(r).class === 'load' && runs() === 2, `${why(r)} ${deployed()}`);
+  check('retry: a load refusal is not a failed tip: it is kept apart (last-load.json)', !fileHas('last-failed.json', tip) && fileHas('last-load.json', tip));
+  person('mac-b', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
+  fs.rmSync(COUNT, { force: true }); reset();
+  r = device(['deploy', 'listen', '--once']);
+  check('retry: a request for that tip runs again (no failed-before) and the requester hears load-refused', runs() === 2 && busNotes('mac-b').some((t) => t.startsWith(`deploy-result webapp ${tip.slice(0, 12)} load-refused exit 76`)), `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-4');
+  loady({ exitCodes: [76], patterns: ['conformance refused'], max: 2, waitSec: 0 }, { FAIL_TIMES: '9', FAIL_CODE: '1', FAIL_LINE: 'TypeError: product bug' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: a product failure runs once and is a failed tip, as before', r.status === 1 && j(r).verdict === 'failed' && j(r).class === 'product' && runs() === 1 && fileHas('last-failed.json', tip), `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-5');
+  loady({ exitCodes: [76], noRetryAfter: ['traffic shifted'], max: 2, waitSec: 0 }, { FAIL_TIMES: '9', FAIL_LINE: 'traffic shifted to the new revision' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: never re-run once an output line matched noRetryAfter (past the point of no return)', j(r).verdict === 'failed' && runs() === 1, `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-6');
+  loady({ exitCodes: [76], max: 2, waitSec: 1 }, { FAIL_TIMES: '9', RELEASE_ON_FIRST: '1' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: the role is checked before each re-run: a lost role means no re-run (exit 4)', r.status === 4 && j(r).verdict === 'refused' && runs() === 1 && /before re-running/.test(j(r).why ?? ''), `${why(r)} ${deployed()}`);
+  loady({ exitCodes: [0] });
+  r = device(['deploy', 'run', 'webapp']);
+  check('retry: exit 0 can never be a load code (config refused, exit 2)', r.status === 2 && /exitCodes/.test(r.stderr), why(r));
+  writeDevice(deviceConfig({ retry: { max: 3, waitSec: 5 }, projects: { webapp: project('webapp') } }));
+  r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });
+  check('retry: a top-level retry is every project\'s default, and doctor shows it', (() => { try { return /exit 75; up to 3 re-run\(s\), 5 s apart/.test(JSON.parse(r.stdout).checks.find((c) => c.what === 'webapp: retry').detail); } catch { return false; } })(), r.stdout.slice(0, 300));
+  writeDevice();
+}
+
 // ── doctor, and the hook ────────────────────────────────────────────────────────
 writeDevice(deviceConfig({ projects: { webapp: project('webapp'), moving: project('moving', { env: { PATH: '/usr/bin:/bin' } }) } }));
 r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });

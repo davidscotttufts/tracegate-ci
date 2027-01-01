@@ -30,6 +30,14 @@
 // command moves the live stamp, under the role (policy, approval and role check as for any
 // deploy), instead of a full cycle; verdict "stamped". Anything else, or a probe that fails:
 // a full deploy, as without the block. Only a run with no arguments takes either shortcut.
+//
+// LOAD REFUSALS (field note 8, optional "retry" in deploy.json): a command that exits with
+// one of retry.exitCodes, or fails with an output line matching retry.patterns, was refused
+// under load: nothing is wrong with the commit. It is re-run up to retry.max times,
+// retry.waitSec apart, under the same role (renewed throughout), with a role check before
+// each re-run. It is never re-run once an output line matched retry.noRetryAfter. One that
+// stays refused ends as "load-refused": recorded apart from failed tips (last-load.json),
+// so it is not in the failure rate and a request for it stays retryable.
 // Start and end go to the release bus (advisory). Exit: the deploy command's own code, or
 // one of DEPLOY_EX below when it never ran.
 import { spawn, spawnSync } from 'node:child_process';
@@ -42,7 +50,7 @@ import { applyMachineEnv, checkArgs, loadDeployConfig } from './config.mjs';
 import { effectiveTrust } from './github-signers.mjs';
 import { approvalState, consumeApproval, readApprovals, readPolicy, trustFor } from './policy.mjs';
 import { verify } from './sign.mjs';
-import { STATE_EXIT, deviceMode, lastDeployed, lastFailed, poolJoined, rememberDeployed, rememberFailed, rememberUsedApproval, stateProblem, usedApprovals } from './state.mjs';
+import { STATE_EXIT, deviceMode, lastDeployed, lastFailed, poolJoined, rememberDeployed, rememberFailed, rememberLoad, rememberUsedApproval, stateProblem, usedApprovals } from './state.mjs';
 
 export const DEPLOY_EX = Object.freeze({ OK: 0, USAGE: 2, HELD: EX.HELD, FENCED: EX.FENCED, STORE: EX.STORE, NOT_TARGET: EX.NOT_TARGET,
   POLICY_OFF: 8, NOT_APPROVED: 9, NOT_TIP: 10, NOT_DEPLOY_DEVICE: 11, CHECKOUT: 12, STATE: STATE_EXIT, STOPPED: 14, FAILED_BEFORE: 15, TIMEOUT: 124 });
@@ -163,15 +171,51 @@ function runStep({ run, cwd }, { dir, env, log, untilMs, current }) {
   });
 }
 
+const TAIL_LINES = 200;
+/** Pass a child's output through to ours, keeping its last TAIL_LINES lines in `tail`. */
+function keepTail(child, tail) {
+  for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+    let part = '';
+    from.on('data', (b) => {
+      to.write(b);
+      const lines = (part + b.toString('utf8')).split('\n');
+      part = lines.pop();
+      tail.push(...lines);
+      if (tail.length > TAIL_LINES) tail.splice(0, tail.length - TAIL_LINES);
+    });
+    from.on('end', () => { if (part) tail.push(part); });
+  }
+}
+
+/** Was this outcome a load refusal? The reason, or null (a success, a product failure, or a
+ * run past a point of no return). Pure. */
+export function loadRefusal(retry, code, tail = []) {
+  if (!retry || code === 0) return null;
+  if (retry.noRetryAfter.some((re) => tail.some((l) => re.test(l)))) return null;
+  if (retry.exitCodes.includes(code)) return `exit ${code}`;
+  const hit = retry.patterns.find((re) => tail.some((l) => re.test(l)));
+  return hit ? `output matched /${hit.source}/` : null;
+}
+
+/** Wait `ms`, or less if a stop signal comes: resolves true when stopped. */
+const waitOrStop = (ms) => new Promise((resolve) => {
+  const on = () => done(true);
+  const t = setTimeout(() => done(false), ms);
+  function done(stopped) { clearTimeout(t); process.off('SIGTERM', on); process.off('SIGINT', on); resolve(stopped); }
+  process.on('SIGTERM', on); process.on('SIGINT', on);
+});
+
 /** Run the deploy command in its OWN process group. A stop signal to this process, or the
  * time limit, starts a grace period instead of a kill: the deploy (mid-canary, perhaps) may
  * finish or roll back. Only when the grace runs out is the group stopped. Resolves once the
  * whole group has exited, never earlier, so the caller releases the role only then. */
-export function runCommand({ run, cwd }, { dir, env, args = [], maxMs, graceMs, log }) {
+export function runCommand({ run, cwd }, { dir, env, args = [], maxMs, graceMs, log, tail = null }) {
   log(`▶ ${run}${args.length ? ` ${args.join(' ')}` : ''} (in ${cwd})`);
   return new Promise((resolve) => {
     // The arguments follow the command as separate words ("$@"), never as shell text.
-    const child = spawn(shellBin(), ['-c', `${run} "$@"`, 'sh', ...args], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', 'inherit', 'inherit'], ...groupSpawnOptions() });
+    // With `tail` (an array), the output is passed through AND its last lines kept there.
+    const child = spawn(shellBin(), ['-c', `${run} "$@"`, 'sh', ...args], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', tail ? 'pipe' : 'inherit', tail ? 'pipe' : 'inherit'], ...groupSpawnOptions() });
+    if (tail) keepTail(child, tail);
     let graceTimer = null; let hardTimer = null; let killed = false;
     const groupAlive = () => treeAlive(child.pid);
     const killGroup = (sig) => stopTree(child.pid, { hard: sig === 'SIGKILL' });
@@ -345,11 +389,27 @@ export async function runDeploy(name, opts = {}) {
   const heartbeat = setInterval(() => {
     try { renew(role, { epoch }); } catch (e) { log(`lost ${role}: ${e.message} (the deploy's own role check stops it before the traffic shift)`); }
   }, every);
-  let code;
+  let code; let load = null; let attempts = 0; let fenced = null;
+  const rt = p.retry;
   try {
-    code = await runCommand(p.command, { dir: p.checkout, env, args, maxMs: Math.round(p.maxMin * 60_000), graceMs: Math.round(p.stopGraceMin * 60_000), log });
+    for (;;) {
+      attempts += 1;
+      const tail = rt && (rt.patterns.length || rt.noRetryAfter.length) ? [] : null;
+      code = await runCommand(p.command, { dir: p.checkout, env, args, maxMs: Math.round(p.maxMin * 60_000), graceMs: Math.round(p.stopGraceMin * 60_000), log, tail });
+      load = loadRefusal(rt, code, tail ?? []);
+      if (!load || attempts > rt.max) break;
+      log(`${name} ${tip.slice(0, 12)}: refused under load (${load}); re-running in ${rt.waitSec} s (run ${attempts + 1} of ${rt.max + 1})`);
+      if (await waitOrStop(rt.waitSec * 1000)) { log('a stop signal came while waiting to re-run: not re-running'); break; }
+      // The role may have moved while this device waited: never re-run without it.
+      try { roleCheck(role, { epoch }); } catch (e) { fenced = e; break; }
+    }
   } finally { clearInterval(heartbeat); }
-  log(`${name} ${tip.slice(0, 12)}: deploy exit ${code}`);
+  log(`${name} ${tip.slice(0, 12)}: deploy exit ${code}${attempts > 1 ? ` after ${attempts} runs` : ''}`);
+  if (fenced) return finish(out('refused', fenced.exitCode ?? DEPLOY_EX.FENCED, { commit: tip, epoch, attempts, class: 'load', why: `refused under load (${load}), and before re-running: ${fenced.message}` }));
+  if (load && code !== REFUSED_FOR_NOW) {
+    try { if (args.length === 0) rememberLoad(cfg, name, tip, code, attempts); } catch (e) { log(`could not record the outcome: ${e.message}`); }
+    return finish(out('load-refused', code, { commit: tip, epoch, attempts, class: 'load', why: `refused under load (${load}) ${attempts} time(s): nothing wrong with the commit, not a failed tip; try again` }));
+  }
   // A preflight or partial deploy (any argument) is not "this tip is deployed".
   if (code === REFUSED_FOR_NOW) {
     return finish(out('retry-later', code, { commit: tip, epoch, why: `the deploy refused for now (exit ${REFUSED_FOR_NOW}: the bus is away, or the same-target wait hit its cap); nothing deployed, try again` }));
@@ -357,5 +417,5 @@ export async function runDeploy(name, opts = {}) {
   if (args.length === 0) {
     try { if (code === 0) rememberDeployed(cfg, name, tip); else rememberFailed(cfg, name, tip, code); } catch (e) { log(`could not record the outcome: ${e.message}`); }
   }
-  return finish(out(code === 0 ? 'deployed' : 'failed', code, { commit: tip, epoch }));
+  return finish(out(code === 0 ? 'deployed' : 'failed', code, { commit: tip, epoch, ...(attempts > 1 ? { attempts } : {}), ...(code === 0 ? {} : { class: 'product' }) }));
 }
