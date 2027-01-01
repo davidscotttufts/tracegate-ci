@@ -71,12 +71,13 @@ jobs:
   # Sabotage runs once per platform, in three shards of whole test files. Each side of each
   # witness runs twice (--repeat 2): a witness red only sometimes, or already red at head, is
   # refused as flaky (field note 9). Two runs a side is the least that can see it; three, the
-  # local default, would not fit the time limit.
+  # local default, would not fit the time limit. Linux only: the rules test tracegate's logic, not
+  # the platform, and macOS runners are the scarce ones (the full suite and the e2e still run there).
   sabotage:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         shard: [1/3, 2/3, 3/3]
     name: sabotage (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}

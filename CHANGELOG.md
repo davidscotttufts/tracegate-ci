@@ -39,7 +39,7 @@
   failed in every sabotaged run. Otherwise it is refused with exit 3, `flaky, not a witness:
   <rule> was green <g>/<n> at head and red <r>/<n> under sabotage`, with the clock second each
   run started. A rule never red stays "NOT witnessed" (exit 1). `--shard i/k` splits the rules by
-  whole test file. CI runs sabotage in three shards per platform with `--repeat 2`, separately
+  whole test file. CI runs sabotage in three Linux shards with `--repeat 2`, separately
   from the end-to-end.
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an

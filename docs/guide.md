@@ -1361,7 +1361,7 @@ sabotage`, followed by the clock second each run started, which shows a test tha
 the minute it runs in. A rule never red under sabotage is "NOT witnessed" (exit 1).
 
 CI runs the suites in shards (three per Node version on Linux, two on macOS), sabotage in three
-shards per platform with `--repeat 2`, and the end-to-end once per platform. A job GitHub cancels before any step ran (no runner came) is rerun
+Linux shards with `--repeat 2` (macOS runners are the scarce ones), and the end-to-end once per platform. A job GitHub cancels before any step ran (no runner came) is rerun
 automatically, at most twice, and only when no job really failed: a rerun never turns a red into a
 pass.
 
