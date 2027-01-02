@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`remote job --detach`.** Submits a small remote job and returns at once with its request id.
+  A waiter in its own session writes the result (`passed`, `failed` or `unknown`, the head it
+  ran on, and its minutes) when the worker finishes, after the submitter has exited.
+  `tracegate remote state --id <id>` reads a detached request: `queued`, `running`, `passed`,
+  `failed` or `unknown`. A busy worker is a fallback with `busy: true` and no retry. A lost
+  connection or an unreadable result is `unknown`, never success. It uses the worker's
+  existing journal, so the worker protocol is unchanged. `test/sabotage.mjs --repeat N` runs
+  each witness N times.
 - **The bus in a git remote.** `"bus": "git+<remote>[#<prefix>]"` keeps the bus as refs under
   `refs/tracegate/bus`, so collaborators who can push to a repository share it with no cloud
   account. The state is written by compare-and-swap (`--force-with-lease`), each event is a

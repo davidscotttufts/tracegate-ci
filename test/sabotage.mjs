@@ -8,6 +8,8 @@
 //
 //   node test/sabotage.mjs            all witnesses
 //   node test/sabotage.mjs <id> ...   only these
+//   node test/sabotage.mjs --repeat N <id> ...   each witness N times; every run must be red
+//                                     (a witness that is red only sometimes is not deterministic)
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1201,6 +1203,18 @@ const WITNESSES = [
   ['glob-base-is-a-read', 'src/recorder.mjs',
     '        rec(base);\n', '',
     'recorder: a glob reads the directory it starts in', 'startup.mjs'],
+  // remote job --detach: anything this side cannot read is `unknown`, never success.
+  ['detach-lost-is-unknown', 'src/remote-detach.mjs',
+    'if (got.code !== WORKER_EXIT.ok) return unknown(`worker unreachable: ${got.reason ?? `exit ${got.code}`}`);',
+    "if (got.code !== WORKER_EXIT.ok) return { ...base, state: 'passed', final: true };",
+    'lost connection: unknown, never passed', 'remote-detach.mjs'],
+  ['detach-torn-result-is-unknown', 'src/remote-detach.mjs',
+    "} catch (error) { return { id, state: 'unknown', final: false, reason: `result unreadable: ${error.message}` }; }",
+    "} catch (error) { return { id, state: 'passed', final: true }; }",
+    'unreadable result: a torn result file is unknown', 'remote-detach.mjs'],
+  ['detach-unknown-exits-nonzero', 'src/remote-detach.mjs',
+    '({ passed: 0, failed: 1, queued: 4, running: 4 })[state] ?? 3;', '({ passed: 0, failed: 1, queued: 4, running: 4 })[state] ?? 0;',
+    'lost connection: unknown exits 3, never 0', 'remote-detach.mjs'],
 ];
 
 // A broken rule can make a check wait forever, and a test blocked in spawnSync
@@ -1234,7 +1248,11 @@ function runWitness(dir, script) {
   });
 }
 
-const only = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const ri = argv.indexOf('--repeat');
+const REPEAT = ri >= 0 ? Number(argv.splice(ri, 2)[1]) : 1;
+if (!(Number.isSafeInteger(REPEAT) && REPEAT >= 1)) { console.error('sabotage: --repeat N with N >= 1'); process.exit(2); }
+const only = argv;
 // A witness whose check only runs on some platforms cannot be witnessed elsewhere:
 // the broker's slow-`ps` check is skipped on Linux, which reads /proc and never calls ps.
 const PLATFORM_ONLY = { 'ps-is-async': (p) => p !== 'linux' };
@@ -1243,7 +1261,7 @@ const todo = (only.length ? WITNESSES.filter((w) => only.includes(w[0])) : WITNE
 const skipped = WITNESSES.filter((w) => (!only.length || only.includes(w[0])) && !runsHere(w));
 if (skipped.length) console.log(`  (not on ${process.platform}: ${skipped.map((w) => w[0]).join(', ')})`);
 let bad = 0;
-for (const [id, file, from, to, mustFail, script = 'selftest.mjs'] of todo) {
+for (const [id, file, from, to, mustFail, script = 'selftest.mjs'] of todo) for (let round = 1; round <= REPEAT; round++) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `tracegate-sabotage-${id}-`));
   fs.cpSync(path.join(PKG, 'src'), path.join(dir, 'src'), { recursive: true });
   fs.cpSync(path.join(PKG, 'test'), path.join(dir, 'test'), { recursive: true });
@@ -1263,8 +1281,9 @@ for (const [id, file, from, to, mustFail, script = 'selftest.mjs'] of todo) {
   const hit = failed.some((l) => l.startsWith(mustFail));
   const ok = r.status !== 0 && hit;
   if (!ok) bad++;
-  console.log(`  ${ok ? '✓' : '✗'} ${id.padEnd(24)} ${ok ? `red (${failed.length} check(s) failed, incl. "${mustFail}")` : `NOT witnessed: exit ${r.status}, failed: ${JSON.stringify(failed)}`}`);
+  console.log(`  ${ok ? '✓' : '✗'} ${id.padEnd(24)}${REPEAT > 1 ? ` [${round}/${REPEAT}]` : ''} ${ok ? `red (${failed.length} check(s) failed, incl. "${mustFail}")` : `NOT witnessed: exit ${r.status}, failed: ${JSON.stringify(failed)}`}`);
   fs.rmSync(dir, { recursive: true, force: true });
 }
-console.log(bad ? `\n== sabotage: ${bad} of ${todo.length} rules NOT witnessed ==` : `\n== sabotage: ${todo.length} of ${todo.length} rules witnessed red ==`);
+const runs = todo.length * REPEAT;
+console.log(bad ? `\n== sabotage: ${bad} of ${runs} witness runs NOT red ==` : `\n== sabotage: ${todo.length} of ${todo.length} rules witnessed red${REPEAT > 1 ? `, ${REPEAT} times each` : ''} ==`);
 process.exit(bad ? 1 : 0);

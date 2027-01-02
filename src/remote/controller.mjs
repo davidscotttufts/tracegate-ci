@@ -123,9 +123,12 @@ const fallback = (reason, extra = {}) => ({ verdict: 'fallback', reason, ...extr
  * acceptance re-inspection. `onRequest(requestBytes)` lets a caller keep the
  * request bytes, the only thing that can later ask for status or cancel.
  * `job` ({ name, files }) runs one of the gate spec's small jobs instead. Its verdict is
- * `passed` or `failed`, never green or red: it is not a gate and nothing may merge on it. */
+ * `passed` or `failed`, never green or red: it is not a gate and nothing may merge on it.
+ * `detach` returns as soon as the worker has the job and was asked to start it:
+ * `{ verdict: 'detached', id, state }`, state being the worker's journal state. The
+ * job then runs on the worker's own supervisor; read it later with ../remote-detach.mjs. */
 export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, workRoot, connect, gate, job = null,
-  requireNode = null, validateEvidence = null, onRequest = () => {},
+  requireNode = null, validateEvidence = null, onRequest = () => {}, detach = false,
   pollMs = 30_000, maxMs = 3 * 3600_000, maxUnreachablePolls = 10, logDir = null, log = () => {} }) {
   const spoolRoot = privateRoot(workRoot);
   if (job) {
@@ -208,6 +211,9 @@ export async function runRemoteGate({ repo, home, commit, base, baseRef, trust, 
       status = readStatus(started.frame);
     }
     log(`remote gate ${id}: ${status.state}`);
+    // Detached: the worker's supervisor owns the job from here. Nothing is
+    // abandoned: the caller keeps the request bytes (onRequest) to read or cancel it.
+    if (detach) return { verdict: 'detached', id, state: status.state, commit };
     const began = performance.now();
     let unreachable = 0;
     while (!TERMINAL.has(status.state)) {

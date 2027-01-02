@@ -5,10 +5,16 @@
 //   run     [--repo d] [--base sha] [--base-ref ref] [--max-min n] [--accept-out f] [--json]
 //           snapshot the clean candidate, gate it remotely, validate the result locally.
 //           Prints one JSON outcome; exit 0 green, 1 red, 3 fallback ("gate locally").
-//   job     <name> <file>… [--repo d] [--max-min n] [--json]
+//   job     <name> <file>… [--repo d] [--max-min n] [--detach] [--json]
 //           run one of the config's small jobs (remote.jobs) on the listed files of the
 //           clean candidate. Exit 0 passed, 1 failed, 3 fallback. Never a gate: the
 //           verdict is not "green" and no acceptance record is written.
+//           --detach: submit, start, print the request id and return (exit 0); a
+//           detached waiter writes the result when the worker finishes. A busy
+//           worker is a fallback with "busy": true (exit 3): skip, do not retry.
+//   state   --id <request id> [--json]   a detached request's state: queued, running,
+//           passed, failed or unknown (exit 0 passed, 1 failed, 3 unknown, 4 queued/running)
+//   wait    --id <request id>            the detached waiter (started by --detach)
 //   status  [--id <request id>]   without --id: the requests this machine sent; with it:
 //                                 the worker's journal state for that request
 //   fetch   --id <request id> [--out dir]   bring a finished job's gate log home
@@ -35,6 +41,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const cacheDir = () => path.join(process.env.TRACEGATE_REMOTE_CACHE || path.join(os.homedir(), '.cache', 'tracegate', 'remote'));
 function privateDir(p) { fs.mkdirSync(p, { recursive: true, mode: 0o700 }); fs.chmodSync(p, 0o700); return p; }
 const requestsDir = () => privateDir(path.join(cacheDir(), 'requests'));
+const detachedDir = () => privateDir(path.join(cacheDir(), 'detached'));
 const KEEP_REQUESTS = 50;
 
 function saveRequest(bytes) {
@@ -62,7 +69,7 @@ async function config(o) {
 }
 
 /** Reach the host through the provider and return a connector for control calls. */
-async function reachHost(cfg, work, log) {
+async function reachHost(cfg, work, log, { start = true } = {}) {
   const { loadProvider } = await import('./remote-config.mjs');
   const { pinnedHostKey, remoteGateSshPlan } = await import('./remote/ssh.mjs');
   const { sshConnector } = await import('./remote/controller.mjs');
@@ -73,7 +80,9 @@ async function reachHost(cfg, work, log) {
   const ctxp = { config: cfg, log, left: () => bound - (performance.now() - began) };
   const off = await provider.disabled?.(ctxp);
   if (off) throw new Error(`remote gate disabled (${off})`);
-  await provider.start?.(ctxp);
+  // A read of a detached job never boots a stopped host: a host that is down has
+  // nothing running, and the read is unknown until it is up again.
+  if (start) await provider.start?.(ctxp);
   const at = await provider.reach(ctxp);
   if (!at || at.fallback) throw new Error(at?.fallback ?? 'remote gate host unreachable');
   const trust = { runnerId: cfg.runnerId, policySha256: cfg.policySha256, publicHostKey: cfg.publicHostKey,
@@ -119,14 +128,15 @@ export async function run(o, { log = (m) => console.error(`tracegate remote: ${m
     const logDir = privateDir(path.join(cacheDir(), 'logs'));
     const outcome = await runRemoteGateOnHost({ config: cfg, provider, reachMs: reachBoundMs(), log,
       repo, home, commit, base, baseRef, workRoot: work, logDir, gate: cfg.gate, requireNode: cfg.requireNode,
-      validateEvidence, job: o.job ?? null, onRequest: saveRequest, pollMs: cfg.pollSec * 1000, maxMs: Math.round(maxMin * 60_000) });
+      validateEvidence, job: o.job ?? null, detach: Boolean(o.detach && o.job),
+      onRequest: saveRequest, pollMs: cfg.pollSec * 1000, maxMs: Math.round(maxMin * 60_000) });
     if (outcome.verdict === 'green' && o['accept-out'] && o['accept-out'] !== true) {
       const a = outcome.accepted;
       fs.writeFileSync(o['accept-out'], JSON.stringify({ version: 1, requestId: a.requestId, commit: a.commit, tree: a.tree, base,
         runnerId: a.runnerId, policySha256: cfg.policySha256, gateDurationMs: a.gateDurationMs, acceptedAt: new Date().toISOString() }) + '\n',
       { flag: 'wx', mode: 0o600 });
     }
-    return outcome;
+    return outcome.verdict === 'detached' ? { ...outcome, runner: outcome.runner ?? cfg.runnerId, maxMin } : outcome;
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }
 
@@ -152,6 +162,74 @@ async function control(o, operation) {
       return JSON.parse(fs.readFileSync(got.frame.paths['status.json'], 'utf8'));
     } finally { fs.rmSync(got.frame.work, { recursive: true, force: true }); }
   } finally { host?.close(); fs.rmSync(work, { recursive: true, force: true }); }
+}
+
+// ---- detached small jobs (remote job --detach) ----------------------------------
+// The worker's journal already outlives the submitter, so a detached request needs no
+// new protocol. The submitter returns after `start`; a waiter started in its own
+// session polls the journal and writes <id>.result.json when the job ends. Any later
+// `remote state` read that finds the job ended writes the same file (remote-detach.mjs).
+
+function loadDetachedMeta(id) {
+  loadRequest(id); // the id check, and "sent from this machine"
+  const p = path.join(detachedDir(), `${id}.json`);
+  if (!fs.existsSync(p)) throw new Error(`request ${id} was not submitted with --detach`);
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+async function submitDetached(o, job) {
+  const outcome = await run({ ...o, job, detach: true });
+  if (outcome.verdict !== 'detached') return outcome.reason === 'worker busy' ? { ...outcome, busy: true } : outcome;
+  const { c } = await config(o);
+  const repo = o.repo && o.repo !== true ? path.resolve(o.repo) : c.root;
+  const meta = { version: 1, id: outcome.id, job, repo, head: outcome.commit, maxMin: outcome.maxMin, submittedAt: new Date().toISOString() };
+  fs.writeFileSync(path.join(detachedDir(), `${outcome.id}.json`), JSON.stringify(meta) + '\n', { mode: 0o600 });
+  const { spawnDetachedWaiter } = await import('./remote-detach.mjs');
+  let waiter = null;
+  try {
+    waiter = spawnDetachedWaiter({ argv: [path.join(HERE, 'cli.mjs'), 'remote', 'wait', '--id', outcome.id], cwd: c.root,
+      logFile: path.join(detachedDir(), `${outcome.id}.log`) });
+  } catch (e) { console.error(`tracegate remote: no waiter started (${e.message}); read it with \`tracegate remote state --id ${outcome.id}\``); }
+  return { verdict: 'detached', id: outcome.id, state: outcome.state === 'running' ? 'running' : 'queued', head: outcome.commit,
+    job: job.name, files: job.files, runner: outcome.runner, waiter };
+}
+
+/** One read of the worker for a detached request (never boots a stopped host). */
+async function readDetachedOnce(o, meta) {
+  const { readDetached } = await import('./remote-detach.mjs');
+  const requestBytes = loadRequest(meta.id);
+  let cfg;
+  try { ({ cfg } = await config(o)); } catch (e) { return { id: meta.id, head: meta.head, state: 'unknown', final: false, reason: e.message }; }
+  const { loadEvidenceValidator } = await import('./remote-config.mjs');
+  const work = workDir();
+  let host;
+  try {
+    host = await reachHost(cfg, work, () => {}, { start: false });
+    const trust = { runnerId: cfg.runnerId, policySha256: cfg.policySha256, hostKey: (await import('./remote/ssh.mjs')).pinnedHostKey(cfg.publicHostKey) };
+    return await readDetached({ connect: host.connect, requestBytes, spoolRoot: work, repo: meta.repo, home: fs.mkdtempSync(path.join(work, 'home-')),
+      trust, gate: cfg.gate, job: meta.job, requireNode: cfg.requireNode, validateEvidence: await loadEvidenceValidator(cfg),
+      logDir: privateDir(path.join(cacheDir(), 'logs')) });
+  } catch (e) {
+    return { id: meta.id, head: meta.head, job: meta.job?.name ?? null, state: 'unknown', final: false, reason: `worker unreachable: ${e.message}` };
+  } finally { host?.close(); fs.rmSync(work, { recursive: true, force: true }); }
+}
+
+async function detachedStateCli(o) {
+  const { detachedState } = await import('./remote-detach.mjs');
+  const meta = loadDetachedMeta(o.id);
+  return detachedState({ dir: detachedDir(), id: meta.id, read: () => readDetachedOnce(o, meta) });
+}
+
+async function waitCli(o) {
+  const { waitDetached } = await import('./remote-detach.mjs');
+  const meta = loadDetachedMeta(o.id);
+  let pollMs = 30_000;
+  try { pollMs = (await config(o)).cfg.pollSec * 1000; } catch { /* the reads say why */ }
+  // The job's own bound plus the time a queued job may wait to be started.
+  const maxMs = Math.round(((Number(meta.maxMin) || 60) + 30) * 60_000);
+  const last = await waitDetached({ dir: detachedDir(), id: meta.id, read: () => readDetachedOnce(o, meta), pollMs, maxMs,
+    log: (m) => console.error(`${new Date().toISOString()} tracegate remote wait: ${m}`) });
+  return last.final ? 0 : 3;
 }
 
 /** Arguments that are neither a flag nor the value of one of `valued`. */
@@ -186,10 +264,22 @@ export async function remote(sub, o, argv) {
       if (!name || !files.length) throw new Error('remote job: give a job name and at least one file: tracegate remote job <name> <file>…');
       job = { name, files };
     }
+    if (sub === 'job' && o.detach) {
+      const outcome = await submitDetached(o, job);
+      console.log(o.json ? JSON.stringify(outcome, null, 2) : outcome.verdict === 'detached' ? outcome.id : JSON.stringify(outcome));
+      return outcome.verdict === 'detached' ? 0 : 3;
+    }
+    if (o.detach) throw new Error('remote run: --detach is for small jobs only (remote job <name> <file>… --detach)');
     const outcome = await run({ ...o, job });
     console.log(o.json ? JSON.stringify(outcome, null, 2) : JSON.stringify(outcome));
     return exitFor(outcome);
   }
+  if (sub === 'state') {
+    const out = await detachedStateCli(o);
+    console.log(JSON.stringify(out, null, o.json ? 2 : 0));
+    return (await import('./remote-detach.mjs')).stateExit(out.state);
+  }
+  if (sub === 'wait') return waitCli(o);
   if (sub === 'status' && (!o.id || o.id === true)) {
     const dir = requestsDir();
     const rows = fs.readdirSync(dir).filter((n) => /^[a-f0-9]{32}\.json$/.test(n)).map((n) => {
@@ -205,5 +295,5 @@ export async function remote(sub, o, argv) {
     console.log(JSON.stringify(out, null, o.json ? 2 : 0));
     return 0;
   }
-  throw new Error('remote: run | job <name> <file>… | status [--id i] | fetch --id i | cancel --id i | payload | worker | runner <id> | recover | install-worker --config f | provision-gce [--yes]');
+  throw new Error('remote: run | job <name> <file>… [--detach] | state --id i | status [--id i] | fetch --id i | cancel --id i | payload | worker | runner <id> | recover | install-worker --config f | provision-gce [--yes]');
 }
