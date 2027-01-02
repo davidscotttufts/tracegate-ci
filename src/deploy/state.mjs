@@ -17,6 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { modeOf } from './policy.mjs';
+import { effectiveTrust } from './github-signers.mjs';
 import { sigHash } from './sign.mjs';
 
 const MAX_LIST = 5000;
@@ -61,7 +62,7 @@ function write(dir, name, value) {
  * remembered even when no deploy ran after it; doctor and show only read). */
 export function deviceMode(cfg, project, policy, { record = false } = {}) {
   const seen = read(cfg.stateDir, 'policy-seen.json', {});
-  const m = modeOf(policy, project, cfg.trust);
+  const m = modeOf(policy, project, effectiveTrust(cfg));
   const known = seen[project] ? Date.parse(seen[project]) : null;
   if (m.from !== 'signed') {
     // A signed entry this device accepted before, now gone or invalid: off, and say why.

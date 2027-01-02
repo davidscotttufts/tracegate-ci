@@ -300,6 +300,102 @@ r = person('laptop', ['deploy', 'policy', 'cosign', 'nosuch']);
 check('owner: co-signing a project with no policy is refused', r.status !== 0 && /no policy to co-sign/.test(r.stderr), why(r));
 writeDevice();
 
+// ── GitHub signers: "github:<login>" keys, pinned on first use; a new key needs a person's pin ──
+{
+  const { verdict } = await import('../hooks/lease-guard.mjs');
+  const gs = await import('../src/deploy/github-signers.mjs');
+  for (const k of ['gh1', 'gh2']) spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', k, '-f', P(k)], { env: baseEnv });
+  const pub = (k) => fs.readFileSync(P(`${k}.pub`), 'utf8').trim().split(/\s+/).slice(0, 2).join(' ');
+  const fpOf = (k) => gs.parseKey(pub(k)).fingerprint;
+  fs.mkdirSync(P('ghkeys'));
+  const onGitHub = (...ks) => fs.writeFileSync(P('ghkeys', 'octo-dev.json'), JSON.stringify(ks.map((k, i) => ({ id: i + 1, key: pub(k), title: k }))));
+  const offline = () => fs.rmSync(P('ghkeys', 'octo-dev.json'), { force: true });
+  const GH = { TRACEGATE_GITHUB_KEYS_DIR: P('ghkeys') };
+  const ghDevice = (args) => device(args, GH);
+  const signAs = (k, args) => person('gh-pc', args, { TRACEGATE_DEPLOY_SIGNING_KEY: P(k) });
+  const pins = () => { try { return JSON.parse(fs.readFileSync(P('state', 'github-signers.json'), 'utf8'))['octo-dev'] ?? null; } catch { return null; } };
+  const pinned = () => (pins()?.keys ?? []).map((k) => k.fingerprint);
+  const doctorRows = () => { const d = ghDevice(['deploy', 'doctor', '--json']); try { return JSON.parse(d.stdout).checks.filter((c) => c.what === 'github:octo-dev'); } catch { return []; } };
+
+  check('github: login rules (letters, digits, single inner hyphens, 1-39)', ['octo-dev', 'a', 'A1-b2', 'x'.repeat(39)].every((l) => gs.LOGIN.test(l))
+    && ['-octo', 'octo-', 'oc--to', 'oc_to', 'x'.repeat(40), '', 'a b'].every((l) => !gs.LOGIN.test(l)));
+  for (const bad of ['github:-octo', 'github:oc--to', 'github:', 'relative/path']) {
+    writeDevice(deviceConfig({ deployers: { allowedSigners: P('allowed_signers'), approvalSigners: [bad], allowSoftwareKeys: true } }));
+    reset();
+    r = ghDevice(['deploy', 'run', 'webapp']);
+    check(`github: a bad signer entry ${JSON.stringify(bad)} is refused by the config`, r.status !== 0 && /deployers\.approvalSigners/.test(r.stderr) && deployed() === '', why(r));
+  }
+
+  // a. First use pins what GitHub lists; a policy co-signed by that key counts, end to end.
+  writeDevice(deviceConfig({ deployers: { allowedSigners: P('allowed_signers'), policySigners: ['github:octo-dev'], approvalSigners: ['github:octo-dev', P('allowed_signers')], allowSoftwareKeys: true } }));
+  onGitHub('gh1');
+  r = ghDevice(['deploy', 'signers', 'show', '--json']);
+  check('github: first use pins the keys GitHub lists', r.status === 0 && pinned().join() === fpOf('gh1') && !!pins()?.pinnedAt, why(r));
+  r = signAs('gh1', ['deploy', 'policy', 'cosign', 'webapp']);
+  tip = pushCommit('gh-first');
+  reset();
+  r = ghDevice(['deploy', 'run', 'webapp']);
+  check('github: a policy co-signed by a pinned GitHub key deploys (ssh-keygen verify, principal <login>@github)', r.status === 0 && deployed().includes(`commit=${tip}`), why(r));
+  r = ghDevice(['deploy', 'doctor', '--json']);
+  check('github: doctor names the signer as octo-dev@github and lists its pinned fingerprint', (() => { try { const c = JSON.parse(r.stdout).checks; return c.some((x) => x.what === 'webapp: policy' && /octo-dev@github/.test(x.detail)) && c.some((x) => x.what === 'github:octo-dev' && x.level === 'ok' && x.detail.includes(fpOf('gh1'))); } catch { return false; } })(), r.stdout.slice(0, 400));
+
+  // b. A key added on GitHub after the pin is not trusted until a person pins it.
+  r = signAs('gh2', ['deploy', 'policy', 'set', 'webapp', 'auto', '--reason', 'gh2']);
+  onGitHub('gh1', 'gh2');
+  tip = pushCommit('gh-new-key');
+  reset();
+  r = ghDevice(['deploy', 'run', 'webapp']);
+  check('github: a key added on GitHub after the pin is not trusted (policy off, exit 8)', r.status === 8 && deployed() === '' && pinned().join() === fpOf('gh1') && pins()?.pending?.length === 1, why(r));
+  check('github: doctor says the new key is waiting for `signers pin`', doctorRows().some((c) => c.level === 'warn' && /1 new key\(s\) on GitHub not pinned/.test(c.detail) && /signers pin octo-dev/.test(c.detail)));
+
+  // c. GitHub unreachable: the pin, never more.
+  offline();
+  reset();
+  r = ghDevice(['deploy', 'run', 'webapp']);
+  check('github: offline does not widen trust (the unpinned key still counts for nothing)', r.status === 8 && deployed() === '' && /unreachable/.test(r.stderr), why(r));
+  r = ghDevice(['deploy', 'signers', 'pin', 'octo-dev']);
+  check('github: pinning while GitHub is unreachable is refused, and pins nothing', r.status !== 0 && /nothing pinned/.test(r.stderr) && pinned().join() === fpOf('gh1'), why(r));
+
+  // d. A person pins: the new key is trusted.
+  onGitHub('gh1', 'gh2');
+  r = ghDevice(['deploy', 'signers', 'pin', 'nosuch-login']);
+  check('github: pinning a login the device does not name is refused', r.status !== 0 && /not in this device's signer lists/.test(r.stderr), why(r));
+  r = ghDevice(['deploy', 'signers', 'pin', '--all']);
+  check('github: `signers pin --all` trusts every key GitHub lists now', r.status === 0 && pinned().sort().join() === [fpOf('gh1'), fpOf('gh2')].sort().join(), why(r));
+  reset();
+  r = ghDevice(['deploy', 'run', 'webapp']);
+  check('github: ...and a policy signed by the newly pinned key deploys', r.status === 0 && deployed().includes(`commit=${tip}`), why(r));
+
+  // e. A key GitHub stops listing is untrusted at once.
+  onGitHub('gh1');
+  tip = pushCommit('gh-removed');
+  reset();
+  r = ghDevice(['deploy', 'run', 'webapp']);
+  check('github: a key removed on GitHub is untrusted at once (exit 8)', r.status === 8 && deployed() === '' && pinned().join() === fpOf('gh1'), why(r));
+  check('github: doctor says the removed key is no longer trusted', doctorRows().some((c) => c.level === 'warn' && /key removed on GitHub: no longer trusted/.test(c.detail) && c.detail.includes(fpOf('gh2'))));
+  onGitHub('gh1', 'gh2');
+  r = ghDevice(['deploy', 'signers', 'show', '--json']);
+  check('github: ...and a removed key that comes back needs a new pin', (() => { try { const x = JSON.parse(r.stdout)[0]; return x.keys.length === 1 && x.pending.length === 1; } catch { return false; } })(), r.stdout.slice(0, 300));
+
+  // f. Offline uses the pin.
+  r = signAs('gh1', ['deploy', 'policy', 'set', 'webapp', 'auto', '--reason', 'gh1']);
+  offline();
+  reset();
+  r = ghDevice(['deploy', 'run', 'webapp']);
+  check('github: GitHub unreachable: the pinned key still counts, and the run says so', r.status === 0 && deployed().includes(`commit=${tip}`) && /using the 1 pinned key/.test(r.stderr), why(r));
+
+  // Pure rules, directly.
+  const k1 = gs.parseKey(pub('gh1')); const k2 = gs.parseKey(pub('gh2'));
+  const first = gs.reconcile(undefined, { ok: true, keys: [k1] });
+  const later = gs.reconcile(first, { ok: true, keys: [k2] });
+  check('github: reconcile drops a vanished key and holds a new one', later.keys.length === 0 && later.pending[0]?.fingerprint === k2.fingerprint && later.removed[0]?.fingerprint === k1.fingerprint);
+  const off = gs.reconcile(undefined, { ok: false, why: 'x' });
+  check('github: an offline first use pins nothing (first use is the first successful read)', off.keys.length === 0 && !off.checkedAt && gs.reconcile(off, { ok: true, keys: [k1] }).keys.length === 1);
+  check('github: a user GitHub no longer has keeps no key', gs.reconcile(first, { ok: false, gone: true }).keys.length === 0);
+  check('hook: an agent cannot run `deploy signers pin`, but can `deploy signers show`', !!verdict('npx tracegate deploy signers pin octo-dev', { env: {} }) && !!verdict('tracegate deploy signers pin --all', { env: {} }) && !verdict('tracegate deploy signers show', { env: {} }));
+  writeDevice();
+}
+
 for (const v of ['abc', '0', '-1']) {
   r = device(['deploy', 'run', 'webapp', '--wait-min', v]);
   check(`flags: --wait-min ${v} is refused (exit 2)`, r.status === 2 && /above 0/.test(r.stderr), why(r));

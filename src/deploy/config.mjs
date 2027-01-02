@@ -14,7 +14,9 @@
 //                                                 // "allowSoftwareKeys": true). Optional
 //                                                 // "policySigners" / "approvalSigners" narrow one
 //                                                 // kind on this device: a device's owner can say
-//                                                 // only they turn on auto, or approve, here
+//                                                 // only they turn on auto, or approve, here.
+//                                                 // Each may be a list of "github:<login>" (their
+//                                                 // GitHub signing keys, pinned) and paths
 //     "projects": {
 //       "webapp": {
 //         "checkout": "/srv/deploy/webapp",      // a clone on this machine, used only for deploys
@@ -29,6 +31,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { githubLogin } from './github-signers.mjs';
 
 export const configPath = (env = process.env, home = os.homedir()) =>
   env.TRACEGATE_DEPLOY_CONFIG || path.join(home, '.config', 'tracegate', 'deploy.json');
@@ -120,7 +123,13 @@ export function loadDeployConfig({ env = process.env, home = os.homedir(), requi
   const d = raw.deployers ?? {};
   if (!isObject(d)) fail('deployers: { "allowedSigners": "/abs/path", "policySigners"?: "/abs/path", "approvalSigners"?: "/abs/path", "allowSoftwareKeys"?: false }');
   for (const k of Object.keys(d)) if (!['allowedSigners', 'policySigners', 'approvalSigners', 'allowSoftwareKeys'].includes(k)) fail(`deployers: unknown key ${k}`);
-  for (const k of ['allowedSigners', 'policySigners', 'approvalSigners']) if (d[k] !== undefined && !(typeof d[k] === 'string' && path.isAbsolute(d[k]))) fail(`deployers.${k}: an absolute path`);
+  for (const k of ['allowedSigners', 'policySigners', 'approvalSigners']) {
+    if (d[k] === undefined || (typeof d[k] === 'string' && path.isAbsolute(d[k]))) continue;
+    // Or a list: GitHub logins ("github:<login>", their signing keys, pinned: github-signers.mjs)
+    // and absolute paths, mixed.
+    const okEntry = (e) => (typeof e === 'string' && (path.isAbsolute(e) || githubLogin(e) !== null));
+    if (!(Array.isArray(d[k]) && d[k].length && d[k].length <= 50 && d[k].every(okEntry))) fail(`deployers.${k}: an absolute path, or a list of "github:<login>" and absolute paths (a login: letters, digits and single hyphens, at most 39)`);
+  }
   if (d.allowSoftwareKeys !== undefined && typeof d.allowSoftwareKeys !== 'boolean') fail('deployers.allowSoftwareKeys: true or false');
   const pollSec = raw.pollSec ?? 30;
   if (!(Number.isFinite(pollSec) && pollSec >= 1)) fail('pollSec: a number of seconds');

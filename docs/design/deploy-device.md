@@ -144,6 +144,47 @@ co-signature verifies there. Setting a new mode makes a new payload and drops ev
 co-signature, so a co-signer's trust never carries over to a mode they did not sign. The hook
 blocks agents from co-signing, as it does `policy set`.
 
+## Signers from GitHub, and the pin
+
+A signer list can name people by their GitHub login instead of holding their keys. Each list
+(`allowedSigners`, `policySigners`, `approvalSigners`) is either an absolute path to an
+allowed_signers file, as before, or a list whose entries are `"github:<login>"` or absolute
+paths:
+
+```json
+"deployers": { "allowedSigners": ["github:octo-dev", "github:octo-ops"], "approvalSigners": ["github:octo-dev"] }
+```
+
+A login's keys are its GitHub **SSH signing keys** (Settings, SSH and GPG keys, added as a
+*Signing Key*), read from `GET /users/<login>/ssh_signing_keys`. The device uses `gh api` when
+gh is signed in (a higher rate limit), otherwise one request without a token. Each call times
+out after 15 seconds. A login must follow GitHub's rules (letters, digits and single inner
+hyphens, at most 39 characters), or the config is refused.
+
+The keys become allowed_signers lines whose principal is `<login>@github`, so a decision's
+`by` names the person. The rule on software keys applies as for a file: only `sk-` keys count
+unless `allowSoftwareKeys` is true.
+
+GitHub is not trusted blindly. The device **pins** what it sees, in
+`<stateDir>/github-signers.json`:
+
+- **First use.** The first successful read pins every key listed then. An offline start pins
+  nothing and trusts nothing.
+- **A key GitHub stops listing** is untrusted at once: revocation wins. It stays untrusted if it
+  comes back, until it is pinned again.
+- **A key that appears after the pin** is not trusted until a person runs
+  `tracegate deploy signers pin <login>` (or `--all`). A new key on an account is exactly what
+  someone holding a stolen GitHub session would add. The hook blocks agents from pinning, as it
+  does `policy set`. A pin reads GitHub there and then, and refuses to pin from an old list when
+  GitHub can't be reached.
+- **GitHub unreachable.** The device uses the pinned keys, never more, and says so in the run's
+  log and in `deploy doctor`.
+
+A deploy reads GitHub fresh. The listener reads it at most every 10 minutes, and retries at most
+once a minute while GitHub is away. `deploy doctor` shows a `github:<login>` row with the pinned
+fingerprints, then warns about "N new key(s) on GitHub not pinned" and "key removed on GitHub:
+no longer trusted". `tracegate deploy signers show [--json]` prints the same.
+
 ## Requests on the bus are never approvals
 
 `tracegate deploy request <project> --to <device>` writes a bus note `deploy-request <project>`.
