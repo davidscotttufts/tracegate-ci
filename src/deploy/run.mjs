@@ -28,6 +28,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as busApi from '../bus.mjs';
+import { groupSpawnOptions, shellBin, stopTree, treeAlive } from '../shell.mjs';
 import { EX, RoleError, claim, guardStore, parseTtl, release, renew, settings, storeOf } from '../role/index.mjs';
 import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, checkArgs, loadDeployConfig } from './config.mjs';
@@ -87,8 +88,8 @@ const mins = (ms) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.
 function runStep({ run, cwd }, { dir, env, log, untilMs, current }) {
   log(`▶ ${run} (in ${cwd})`);
   return new Promise((resolve) => {
-    const child = spawn('/bin/sh', ['-c', run], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', 'inherit', 'inherit'], detached: true });
-    const kill = () => { try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ } setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }, 10_000).unref(); };
+    const child = spawn(shellBin(), ['-c', run], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', 'inherit', 'inherit'], ...groupSpawnOptions() });
+    const kill = () => { stopTree(child.pid); setTimeout(() => stopTree(child.pid, { hard: true }), 10_000).unref(); };
     current.kill = kill;
     const limit = setTimeout(() => { log('the install time limit (installMaxMin) passed: stopping the install'); kill(); }, Math.max(0, untilMs - Date.now()));
     child.once('error', (e) => { clearTimeout(limit); current.kill = null; log(`could not start: ${e.message}`); resolve(127); });
@@ -104,10 +105,10 @@ export function runCommand({ run, cwd }, { dir, env, args = [], maxMs, graceMs, 
   log(`▶ ${run}${args.length ? ` ${args.join(' ')}` : ''} (in ${cwd})`);
   return new Promise((resolve) => {
     // The arguments follow the command as separate words ("$@"), never as shell text.
-    const child = spawn('/bin/sh', ['-c', `${run} "$@"`, 'sh', ...args], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', 'inherit', 'inherit'], detached: true });
+    const child = spawn(shellBin(), ['-c', `${run} "$@"`, 'sh', ...args], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', 'inherit', 'inherit'], ...groupSpawnOptions() });
     let graceTimer = null; let hardTimer = null; let killed = false;
-    const groupAlive = () => { try { process.kill(-child.pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-    const killGroup = (sig) => { try { process.kill(-child.pid, sig); } catch { /* gone */ } };
+    const groupAlive = () => treeAlive(child.pid);
+    const killGroup = (sig) => stopTree(child.pid, { hard: sig === 'SIGKILL' });
     const stopGroup = () => { killed = true; killGroup('SIGTERM'); hardTimer = setTimeout(() => killGroup('SIGKILL'), 30_000); };
     const startGrace = (why) => {
       if (graceTimer) return;

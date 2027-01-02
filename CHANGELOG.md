@@ -9,6 +9,12 @@
   Events older than `keepDays` (30) are pruned at most once a day. Custom refs aren't covered by
   branch protection: give write access only to people you'd trust with the bus.
 
+- **`deploy run` and `deploy doctor` work on native Windows.** They spawned `/bin/sh` (ENOENT from
+  Windows Node) and stopped deploys with process-group signals, which Windows lacks. They now use
+  Git Bash's `sh` (or `TRACEGATE_SHELL`), run the command without a detached console, and stop it
+  with `taskkill /T` (forced with `/F` for the hard stop). Doctor's gcloud check goes through
+  `gcloud.cmd` like the bus and the role store. The broker and the remote-gate runner, which run on
+  macOS and Linux, are unchanged.
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
   `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,
