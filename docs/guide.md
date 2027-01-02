@@ -724,6 +724,22 @@ run outside a broker lease and names the command to use instead, so agents' test
 queue with everything else. It also blocks agents from running `triage` and
 `silence allow`. `TRACEGATE_HOOK=off` turns it off.
 
+## Drafts
+
+Land-all, the train and the daemon never look at a draft. `tracegate drafts` does, and only
+reads: one next action per draft and the PRs that block the most drafts.
+
+```sh
+tracegate drafts                       # the table
+tracegate drafts --json                # schema tracegate.drafts/v1 (docs/drafts.schema.json)
+tracegate drafts --owner session-3     # one owner's drafts
+tracegate drafts --include-ready       # ready PRs too
+```
+
+It never merges, marks ready, closes or converts a draft, and never pushes. It prints the
+command a person would run. Exit 0 when the report is complete, 2 when any part is unknown.
+The next actions, the dependency block and the config are in [drafts.md](drafts.md).
+
 ## Daemon
 
 `tracegate daemon tick` is one pass of background work, run every 20 minutes:

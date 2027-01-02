@@ -79,6 +79,13 @@ const USAGE = `usage: tracegate <command> [options]
                                        CODE conflict, an unfixable real red or a failed deploy,
                                        each with \`next:\`. Exit 0 done, 1 stopped, 3 refused
                                        (docs/land-all.md)
+  drafts  [--json] [--owner <o>] [--repo <owner/name>] [--include-ready]
+                                       read-only report on open drafts: one next action each
+                                       (ask the owner, close, waiting on, merge main, run checks,
+                                       ready for review) and the blockers ranked by the drafts
+                                       each frees. Only suggests; never merges, marks ready,
+                                       closes or pushes. Exit 0 complete, 2 when any part is
+                                       unknown (docs/drafts.md)
   daemon  tick [--dry-run] [--lane l] [--gate "<cmd>"] [--no-lease] | status [--json]
           | install [--every 20] [--print] [--no-load] | uninstall [--no-load]
                                        work for an idle machine: the nightly full lane, and
@@ -269,6 +276,7 @@ try {
   else if (cmd === 'train') process.exitCode = (await import('./train.mjs')).train(process.argv[3], o);
   else if (cmd === 'remote') process.exitCode = await (await import('./remote-cli.mjs')).remote(process.argv[3], o, process.argv.slice(3));
   else if (cmd === 'land-all') process.exitCode = (await import('./landall.mjs')).landAll(process.argv[3], o);
+  else if (cmd === 'drafts') process.exitCode = (await import('./drafts/report.mjs')).draftsCli(o);
   else if (cmd === 'daemon') process.exitCode = (await import('./daemon.mjs')).daemon(process.argv[3], o);
   else if (cmd === 'conductor') (await import('./conductor.mjs')).conductor(process.argv[3], o);
   else if (cmd === 'run') process.exitCode = runLane(o, rest);

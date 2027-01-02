@@ -1,0 +1,555 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/davidscotttufts/tracegate-ci/docs/drafts.schema.json",
+  "title": "tracegate.drafts/v1",
+  "description": "`tracegate drafts --json`: the open drafts of one repository, one next action each, and the blockers ranked (docs/drafts.md). Read-only and advisory. `complete` is false, and the command exits 2, when any part could not be read; after a failed page `drafts` is empty rather than partial. Additive changes keep v1; a removed or renamed field is v2.",
+  "type": "object",
+  "required": [
+    "schema",
+    "generatedAt",
+    "repo",
+    "complete",
+    "unknown",
+    "pages",
+    "counts",
+    "owner",
+    "includeReady",
+    "drafts",
+    "blockers",
+    "cycles",
+    "staleWaits",
+    "malformed"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tracegate.drafts/v1"
+    },
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "repo": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "<owner>/<name>, or null when it could not be resolved."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True only when every part was read. Anything unreadable, timed out or refused is unknown, never fine."
+    },
+    "unknown": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "What could not be read, one line each."
+    },
+    "pages": {
+      "type": "integer",
+      "description": "Pages of the one paginated open-PR query."
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "open",
+        "drafts",
+        "listed"
+      ],
+      "properties": {
+        "open": {
+          "type": "integer"
+        },
+        "drafts": {
+          "type": "integer"
+        },
+        "listed": {
+          "type": "integer"
+        }
+      }
+    },
+    "owner": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "--owner, when given."
+    },
+    "includeReady": {
+      "type": "boolean"
+    },
+    "drafts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/draft"
+      }
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/blocker"
+      }
+    },
+    "cycles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "confirmed"
+        ],
+        "properties": {
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "PR numbers, the first repeated at the end."
+          },
+          "confirmed": {
+            "type": "boolean",
+            "description": "False when the cycle goes through an unconfirmed hint."
+          }
+        }
+      }
+    },
+    "staleWaits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "pr",
+          "on"
+        ],
+        "properties": {
+          "pr": {
+            "type": "integer"
+          },
+          "on": {
+            "type": "integer",
+            "description": "A PR that is already merged."
+          }
+        }
+      }
+    },
+    "malformed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "pr",
+          "lines"
+        ],
+        "properties": {
+          "pr": {
+            "type": "integer"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "draft": {
+      "type": "object",
+      "description": "One listed PR. Strings from the PR (title, branch names, owner, reason) are data from GitHub: print them escaped.",
+      "required": [
+        "number",
+        "title",
+        "isDraft",
+        "author",
+        "owner",
+        "ownerFrom",
+        "createdAt",
+        "ageDays",
+        "lastCommitAt",
+        "headRefOid",
+        "baseRefName",
+        "checks",
+        "merge",
+        "waits",
+        "cycle",
+        "containedIn",
+        "unknownParts",
+        "next"
+      ],
+      "properties": {
+        "number": {
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "isDraft": {
+          "type": "boolean"
+        },
+        "author": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "ownerFrom": {
+          "enum": [
+            "block",
+            "author"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "ageDays": {
+          "type": "integer"
+        },
+        "lastCommitAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The head commit's committer date (GitHub exposes no push time)."
+        },
+        "idleDays": {
+          "type": "integer"
+        },
+        "headRefOid": {
+          "type": "string"
+        },
+        "baseRefName": {
+          "type": "string"
+        },
+        "headRefName": {
+          "type": "string"
+        },
+        "size": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "checks": {
+          "type": "object",
+          "required": [
+            "state",
+            "on"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "passed",
+                "failed",
+                "pending",
+                "none",
+                "unknown"
+              ]
+            },
+            "on": {
+              "enum": [
+                "head",
+                "older-head",
+                null
+              ],
+              "description": "A rollup for an older head is never read as the current one."
+            },
+            "rollupOid": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            },
+            "total": {
+              "type": "integer"
+            },
+            "contexts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "state"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "precheck": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "verdict"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "verdict": {
+                  "type": "string"
+                },
+                "job": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "merge": {
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "description": "From `git merge-tree --write-tree`, never from GitHub's mergeable; `github` is present only when the two disagree.",
+          "properties": {
+            "state": {
+              "enum": [
+                "clean",
+                "conflict",
+                "unknown"
+              ]
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "why": {
+              "type": "string"
+            },
+            "github": {
+              "enum": [
+                "MERGEABLE",
+                "CONFLICTING",
+                "UNKNOWN"
+              ]
+            }
+          }
+        },
+        "waits": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "pr",
+              "confirmed",
+              "state"
+            ],
+            "properties": {
+              "pr": {
+                "type": "integer"
+              },
+              "confirmed": {
+                "type": "boolean"
+              },
+              "state": {
+                "enum": [
+                  "open",
+                  "merged",
+                  "closed",
+                  "unknown"
+                ]
+              }
+            }
+          }
+        },
+        "staleWaits": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "cycle": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          ]
+        },
+        "containedIn": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "pr",
+                "how"
+              ],
+              "properties": {
+                "pr": {
+                  "type": "integer"
+                },
+                "how": {
+                  "enum": [
+                    "ancestor",
+                    "patch"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "chain": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "chainConfirmed": {
+          "type": "boolean"
+        },
+        "malformed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unknownParts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next": {
+          "$ref": "#/$defs/next"
+        }
+      }
+    },
+    "next": {
+      "type": "object",
+      "required": [
+        "action",
+        "detail"
+      ],
+      "description": "The first of the six actions that applies, in this order. A suggestion: the report never acts.",
+      "properties": {
+        "action": {
+          "enum": [
+            "ask the owner",
+            "close",
+            "waiting on",
+            "merge main",
+            "run checks",
+            "ready for review"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "pr": {
+          "type": "integer",
+          "description": "close: the PR it is contained in; waiting on: the PR it waits on."
+        },
+        "voids": {
+          "type": "object",
+          "required": [
+            "statuses",
+            "approvals",
+            "precheck"
+          ],
+          "description": "merge main: the results on the current head the merge would void.",
+          "properties": {
+            "statuses": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "approvals": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "precheck": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The command a person would run."
+        }
+      }
+    },
+    "blocker": {
+      "type": "object",
+      "required": [
+        "pr",
+        "confirmed",
+        "hints",
+        "frees",
+        "freesUnconfirmed"
+      ],
+      "properties": {
+        "pr": {
+          "type": "integer"
+        },
+        "confirmed": {
+          "type": "integer",
+          "description": "Drafts it frees through confirmed waits."
+        },
+        "hints": {
+          "type": "integer",
+          "description": "Further drafts it frees only through unconfirmed hints."
+        },
+        "frees": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "freesUnconfirmed": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "title": {
+          "type": "string"
+        },
+        "isDraft": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
