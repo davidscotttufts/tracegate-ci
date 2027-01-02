@@ -315,6 +315,66 @@ if (a[1] === 'rsync') {
   Object.assign(process.env, saved);
 }
 
+// ── a git remote as the bus (src/bus-git.mjs): no cloud account ────────────────
+{
+  const saved = { ...process.env };
+  const bare = path.join(tmp, 'bus-remote.git');
+  execFileSync('git', ['init', '-q', '--bare', bare]);
+  const gitOut = (...a) => execFileSync('git', ['-C', bare, ...a], { encoding: 'utf8' });
+  Object.assign(process.env, { TRACEGATE_BUS: `git+${bare}`, TRACEGATE_BUS_GIT_CACHE: path.join(tmp, 'git-bus-cache'), TRACEGATE_BUS_TIMEOUT_MS: '60000' });
+  const c = B.claim({ kind: 'deploy', target: 'web', prs: ['#7'] });
+  const n = B.note({ text: 'over git', to: '*' });
+  const s = B.busStatus({ n: 10 });
+  check('git bus: a claim and a note land, and status reads the lease and both events', c.ok && n.ok && s.ok && s.leases.some((l) => l.id === c.id && l.target === 'web') && s.events.some((e) => e.kind === 'start' && e.lease === c.id) && s.events.some((e) => e.text === 'over git'), JSON.stringify({ c, n, s }));
+  const refs = gitOut('for-each-ref', '--format=%(refname)', 'refs/tracegate/bus/');
+  check('git bus: one ref for the state and one per event, under refs/tracegate/bus', /refs\/tracegate\/bus\/state\n/.test(refs) && (refs.match(/refs\/tracegate\/bus\/events\//g) ?? []).length === 2, refs);
+  const r = B.release(c.id, { result: 'GREEN' });
+  check('git bus: release drops the lease and posts the end', r.ok && r.released && !B.busStatus().leases.some((l) => l.id === c.id));
+
+  const { gitBusStore } = await import('../src/bus-git.mjs');
+  const mk = (cache) => gitBusStore(bare, 'refs/tracegate/bus', { deadline: Date.now() + 60_000, cacheDir: path.join(tmp, cache) });
+  const a = mk('cache-a'); const b = mk('cache-b');
+  const ra = a.read(); const rb = b.read();
+  const wa = a.write(ra.gen, { version: 1, leases: [], by: 'a' });
+  const wb = b.write(rb.gen, { version: 1, leases: [], by: 'b' });
+  check('git bus: two writers on one generation: exactly one wins (force-with-lease), the other is told it lost', ra.gen === rb.gen && wa === true && wb === false && b.read().data.by === 'a', JSON.stringify({ wa, wb }));
+  const codes = await race(4, {});
+  const s2 = B.busStatus();
+  check('git bus: four machines claiming at once all land (the losers re-read and re-apply)', codes.every((x) => x === 0) && s2.leases.filter((l) => /^racer/.test(l.host)).length === 4, JSON.stringify({ codes, n: s2.leases.length }));
+
+  a.event('20270101T000000Z-here-aaaaaa.json', { kind: 'note', text: 'first' });
+  let dupe = ''; try { b.event('20270101T000000Z-here-aaaaaa.json', { kind: 'note', text: 'second' }); } catch (e) { dupe = e.message; }
+  check('git bus: an event name is create-only: a second push of it is refused (EEXIST), the first stays', /EEXIST/.test(dupe) && mk('cache-c').readEvent('20270101T000000Z-here-aaaaaa.json').data?.text === 'first', dupe);
+
+  const seen = new Set();
+  const e1 = B.eventsSince(seen); for (const x of e1.events) seen.add(x.name);
+  B.note({ text: 'only this one is new' });
+  const e2 = B.eventsSince(seen);
+  check('git bus: eventsSince reads only events not seen yet', e1.ok && e1.events.length >= 3 && e2.ok && e2.events.length === 1 && e2.events[0].data?.text === 'only this one is new', JSON.stringify(e2.events.map((x) => x.name)));
+
+  a.putPresence('tower one', { host: 'tower one', role: 'listener' });
+  const pr = b.presence();
+  check('git bus: presence is written per host (names %-encoded into the ref) and read back with its time', pr.some((p) => p.host === 'tower one' && Date.parse(p.at) > Date.now() - 600_000), JSON.stringify(pr));
+
+  // Pruning: events older than keepDays go, at most once a day; newer ones stay.
+  const old = '20250101T000000Z-here-bbbbbb.json';
+  a.event(old, { kind: 'note', text: 'old' });
+  const pruner = gitBusStore(bare, 'refs/tracegate/bus', { deadline: Date.now() + 60_000, cacheDir: path.join(tmp, 'cache-p'), keepDays: 30 });
+  const dropped = pruner.prune();
+  const names = pruner.eventNames();
+  check('git bus: prune deletes events older than keepDays and keeps the rest', dropped === 1 && !names.includes(old) && names.includes('20270101T000000Z-here-aaaaaa.json'), JSON.stringify({ dropped, names }));
+  check('git bus: prune runs at most once a day', pruner.prune() === 0);
+
+  process.env.TRACEGATE_BUS = `git+${path.join(tmp, 'no-such-remote.git')}`;
+  const un = B.busStatus();
+  check('git bus: an unreachable remote is { ok: false } with the reason, never a throw', un.ok === false && /ls-remote|repository|not found|does not appear/i.test(un.why), JSON.stringify(un));
+  process.env.TRACEGATE_BUS = `git+${bare}`; process.env.TRACEGATE_BUS_TIMEOUT_MS = '1';
+  const t0 = Date.now(); const to = B.busStatus();
+  check('git bus: every call shares one deadline', to.ok === false && /timed out/.test(to.why) && Date.now() - t0 < 5000, JSON.stringify(to));
+  for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+  Object.assign(process.env, saved);
+}
+
 // ── quiet devices: each host's newest sign of life ───────────────────────────
 {
   const now = Date.parse('2027-01-01T12:00:00Z');

@@ -22,6 +22,10 @@
 //   "bus": "gs://bucket[/prefix]"   Google Cloud Storage through the gcloud CLI
 //                                   (TRACEGATE_GCLOUD names another binary)
 //   "bus": "/shared/dir"            a directory: a shared disk, and every test
+//   "bus": "git+<remote>[#<prefix>]" a git remote (src/bus-git.mjs): one ref per event under
+//                                   refs/tracegate/bus, no cloud account. About 1-2 s a call.
+//                                   {"url": …, "keepDays": 30} (TRACEGATE_BUS_KEEP_DAYS) prunes
+//                                   events older than that, at most once a day
 //   TRACEGATE_BUS=<url>|off         overrides the config
 // Each bucket runs as the account ~/.config/tracegate/accounts.json names for it (src/accounts.mjs);
 // `tracegate bus doctor` tests each one.
@@ -44,6 +48,7 @@ import os from 'node:os';
 import { ctx, resolveHost } from './config.mjs';
 import { checkIdentity, gcloudSync } from './gcloud.mjs';
 import { bucketOf, loadAccounts } from './accounts.mjs';
+import { defaultCacheDir, gitBusStore, parseGitBusUrl } from './bus-git.mjs';
 
 export const KINDS = ['gate', 'train', 'deploy', 'release', 'note'];
 // About twice each kind's typical length, so a slow run is not read as stale.
@@ -192,12 +197,20 @@ function gcsStore(url, deadline) {
   };
 }
 
+function gitStoreFor(url, deadline) {
+  const { remote, prefix } = parseGitBusUrl(url);
+  let c = null; try { c = ctx(); } catch { /* a deploy device outside a repository */ }
+  const keepDays = Number(process.env.TRACEGATE_BUS_KEEP_DAYS) || (c?.bus && typeof c.bus === 'object' && Number(c.bus.keepDays)) || 30;
+  return gitBusStore(remote, prefix, { deadline, keepDays, cacheDir: process.env.TRACEGATE_BUS_GIT_CACHE || defaultCacheDir(remote, prefix, process.env, c?.ledger ?? null) });
+}
+
 function open({ ms = timeoutMs() } = {}) {
   const url = busUrl();
   if (!url) return null;
   const deadline = Date.now() + ms;
   let store;
   if (url.startsWith('gs://')) store = gcsStore(url, deadline);
+  else if (url.startsWith('git+')) store = gitStoreFor(url, deadline);
   else {
     let root = url.replace(/^file:\/\//, '');
     try { root = path.resolve(ctx().root, root); } catch { root = path.resolve(root); }

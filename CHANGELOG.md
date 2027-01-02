@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **The bus in a git remote.** `"bus": "git+<remote>[#<prefix>]"` keeps the bus as refs under
+  `refs/tracegate/bus`, so collaborators who can push to a repository share it with no cloud
+  account. The state is written by compare-and-swap (`--force-with-lease`), each event is a
+  create-only ref, presence is a ref per host, and reads keep a local cache of fetched events.
+  Events older than `keepDays` (30) are pruned at most once a day. Custom refs aren't covered by
+  branch protection: give write access only to people you'd trust with the bus.
+
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
   `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,
