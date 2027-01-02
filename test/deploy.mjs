@@ -629,8 +629,83 @@ check('doctor: a device that is not in the pool is an error', (() => { try { ret
   const [f, a] = gcloudCommand('gcloud', ['auth', 'list'], { platform: 'win32', env: { PATH: 'C:\\sdk\\bin', PATHEXT: '.EXE;.CMD' }, exists: (p) => p === 'C:\\sdk\\bin\\gcloud.cmd' });
   check("windows: doctor's gcloud check goes through gcloud.cmd via cmd.exe", /cmd\.exe$/i.test(f) && a.join(' ').includes('gcloud.cmd'), `${f} ${a.join(' ')}`);
 }
+
+// ── pool join: one command on the machine, one signed approval by a person ─────
+{
+  const J = (...a) => P('join', ...a);
+  fs.mkdirSync(J('proj'), { recursive: true }); fs.mkdirSync(J('home'));
+  git(J('proj'), 'init', '-q', '-b', 'main');
+  const store = `file://${J('roles')}`;
+  const tpl = { deployers: { allowedSigners: P('allowed_signers'), allowSoftwareKeys: true }, stateDir: '{home}/jstate', pollSec: 1, projects: { webapp: project('webapp') } };
+  fs.writeFileSync(J('proj', 'tracegate.config.json'), JSON.stringify({ roles: { store }, pool: { device: tpl } }));
+  const cfgFile = J('home', '.config', 'tracegate', 'deploy.json');
+  const at = (host, args, extra = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: J('proj'),
+    env: { ...baseEnv, HOME: J('home'), TRACEGATE_HOST: host, TRACEGATE_GCLOUD: P('no-gcloud'), TRACEGATE_DEPLOY_SIGNING_KEY: P('person'), ...extra }, encoding: 'utf8', timeout: 120_000 });
+  const poolRec = () => { const d = path.join(J('roles'), fs.readdirSync(J('roles')).find((n) => n.includes('pool'))); const g = Math.max(...fs.readdirSync(d).filter((f) => /^\d+\.json$/.test(f)).map((f) => Number(f.split('.')[0]))); return { file: path.join(d, `${g}.json`), next: path.join(d, `${g + 1}.json`), data: JSON.parse(fs.readFileSync(path.join(d, `${g}.json`), 'utf8')) }; };
+  const show = () => JSON.parse(at('owner-box', ['pool', 'show', '--json'], { TRACEGATE_DEPLOY_CONFIG: J('none.json') }).stdout || '{}');
+
+  r = at('owner-box', ['pool', 'join', '--capabilities', 'gate'], { TRACEGATE_DEPLOY_CONFIG: J('none.json') });
+  check('join: the first device of an empty pool is active at once', r.status === 0 && show().gateDevices?.join() === 'owner-box' && !fs.existsSync(cfgFile), why(r) + r.stdout);
+  r = at('joiner-1', ['pool', 'join', '--capabilities', 'deploy', '--no-doctor']);
+  const written = (() => { try { return JSON.parse(fs.readFileSync(cfgFile, 'utf8')); } catch { return null; } })();
+  check("join: a deploy device with no config gets one from the project's template, filled in, and says what it will run", r.status === 0 && written?.device === 'joiner-1' && written.stateDir === J('home', 'jstate') && written.rolesStore === store && /webapp: deploy +bash scripts\/deploy\.sh/.test(r.stdout), why(r) + r.stdout);
+  const s1 = show();
+  check('join: a later device joins PENDING, with no capability until a person approves it', s1.pendingDevices?.join() === 'joiner-1' && !s1.deployDevices.includes('joiner-1') && s1.devices.find((d) => d.name === 'joiner-1')?.status === 'pending' && /PENDING/.test(at('owner-box', ['pool', 'show'], { TRACEGATE_DEPLOY_CONFIG: J('none.json') }).stdout), JSON.stringify(s1.devices));
+  check('join: the device remembers that it joined', fs.existsSync(J('home', 'jstate', 'pool-joined.json')));
+  r = at('joiner-1', ['deploy', 'run', 'webapp']);
+  check('join: a pending device never deploys (exit 11)', r.status === 11 && /waits for a person to approve it/.test(r.stderr), why(r));
+  r = at('owner-box', ['deploy-target', 'set', 'webapp', 'joiner-1'], { TRACEGATE_DEPLOY_CONFIG: J('none.json') });
+  check('join: a pending device cannot be made a deploy target (exit 2)', r.status === 2 && /pending/.test(r.stderr), why(r));
+  fs.writeFileSync(cfgFile, JSON.stringify({ ...written, pollSec: 7 }));
+  r = at('joiner-1', ['pool', 'join', '--capabilities', 'deploy', '--no-doctor']);
+  check('join: joining again never overwrites the deploy config', r.status === 0 && JSON.parse(fs.readFileSync(cfgFile, 'utf8')).pollSec === 7 && /left as it is/.test(r.stdout), why(r) + r.stdout);
+  r = at('joiner-1', ['deploy', 'doctor', '--json']);
+  check('join: deploy doctor says the device waits for approval', (() => { try { return /waits for a person/.test(JSON.parse(r.stdout).checks.find((c) => c.what === 'pool').detail); } catch { return false; } })(), r.stdout.slice(0, 300));
+
+  // A repo writer edits the record to drop "pending": the device still refuses, unsigned.
+  { const { data, next } = poolRec(); delete data.devices['joiner-1'].status; delete data.devices['joiner-1'].joinedAt; fs.writeFileSync(next, JSON.stringify(data)); }
+  r = at('joiner-1', ['deploy', 'run', 'webapp']);
+  check('join: a record edited to drop "pending" (and when it joined) does not make a joined device deploy (no signed approval)', r.status === 11 && /no signed approval/.test(r.stderr), why(r));
+  at('owner-box', ['pool', 'device', 'remove', 'joiner-1'], { TRACEGATE_DEPLOY_CONFIG: J('none.json') });
+  at('joiner-1', ['pool', 'join', '--capabilities', 'deploy', '--no-doctor']);
+
+  r = at('owner-box', ['pool', 'approve', 'joiner-1'], { TRACEGATE_DEPLOY_CONFIG: J('none.json'), TRACEGATE_DEPLOY_SIGNING_KEY: P('agent') });
+  const rAgent = at('joiner-1', ['deploy', 'run', 'webapp']);
+  check("join: an approval signed by a key that is not one of the device's approvers does not count", r.status === 0 && rAgent.status === 11 && /does not verify/.test(rAgent.stderr), `${why(r)} / ${why(rAgent)}`);
+  at('owner-box', ['pool', 'device', 'remove', 'joiner-1'], { TRACEGATE_DEPLOY_CONFIG: J('none.json') });
+  at('joiner-1', ['pool', 'join', '--capabilities', 'deploy', '--no-doctor']);
+  r = at('owner-box', ['pool', 'approve', 'joiner-1'], { TRACEGATE_DEPLOY_CONFIG: J('none.json') });
+  const s2 = show();
+  const rOk = at('joiner-1', ['deploy', 'run', 'webapp']);
+  check('join: a person approves it with their key; it becomes active and passes the pool check (here: stops at the policy, off)', r.status === 0 && /approved with deploy/.test(r.stdout) && s2.deployDevices.includes('joiner-1') && !!s2.devices.find((d) => d.name === 'joiner-1').approvedBy && rOk.status === 8, `${why(r)} / ${why(rOk)}`);
+  { // The device's approvers may be GitHub logins: the same approval verifies through the pinned key.
+    const { admissionHolds } = await import('../src/deploy/run.mjs');
+    const ghState = J('home', 'jstate');
+    const [type, key] = fs.readFileSync(`${P('person')}.pub`, 'utf8').trim().split(/\s+/);
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(ghState, 'github-signers.json'), JSON.stringify({ 'octo-dev': { keys: [{ type, key }], pending: [], removed: [], pinnedAt: now, checkedAt: now, status: 'ok' } }));
+    const held = admissionHolds({ ...poolRec().data.devices['joiner-1'], name: 'joiner-1' }, { stateDir: ghState, trust: { allowedSigners: P('allowed_signers'), approvalSigners: ['github:octo-dev'], allowSoftwareKeys: true } });
+    check('join: an approval verifies when the device names its approvers as github:<login> (pinned keys)', held.ok && /octo-dev@github/.test(held.why), JSON.stringify(held));
+  }
+  { const { data, next } = poolRec(); data.devices['joiner-1'].capabilities = ['deploy', 'gate']; fs.writeFileSync(next, JSON.stringify(data)); }
+  { const { data, next } = poolRec(); data.devices['joiner-1'].capabilities = ['deploy']; data.devices['joiner-1'].admit.payload = data.devices['joiner-1'].admit.payload.replace('joiner-1', 'joiner-2'); fs.writeFileSync(next, JSON.stringify(data)); }
+  r = at('joiner-1', ['deploy', 'run', 'webapp']);
+  check("join: an approval copied from another device's entry does not count", r.status === 11 && /not for this device/.test(r.stderr), why(r));
+  r = at('owner-box', ['pool', 'approve', 'owner-box'], { TRACEGATE_DEPLOY_CONFIG: J('none.json') });
+  check('approve: an active device is not pending (exit 2)', r.status === 2 && /not pending/.test(r.stderr), why(r));
+
+  // The pool in a GitHub repo: membership is collaborator access, checked before anything else.
+  fs.writeFileSync(J('gh'), '#!/bin/sh\ncase "$*" in\n  "api user --jq .login") echo octo-dev ;;\n  "api repos/octo-org/pool --jq .permissions.push") echo "${GH_PUSH:-true}" ;;\n  *) exit 1 ;;\nesac\n'); fs.chmodSync(J('gh'), 0o755);
+  const ghEnv = { TRACEGATE_GH: J('gh'), TRACEGATE_ROLES_STORE: 'git+https://github.com/octo-org/pool', TRACEGATE_DEPLOY_CONFIG: J('none.json') };
+  r = at('reader-1', ['pool', 'join', '--capabilities', 'gate'], { ...ghEnv, GH_PUSH: 'false' });
+  check('join: a GitHub account that can only read the pool repo is told to ask for write access', r.status !== 0 && /octo-dev can read octo-org\/pool but not write it/.test(r.stderr), why(r));
+  r = at('reader-1', ['pool', 'join', '--capabilities', 'gate'], { ...ghEnv, TRACEGATE_GH: J('no-gh') });
+  check('join: without the GitHub CLI it says to install it', r.status !== 0 && /not installed/.test(r.stderr), why(r));
+  const { githubRepoOf } = await import('../src/role/pool-join.mjs');
+  check('join: GitHub pool repos are read from https, ssh and scp-style store URLs', githubRepoOf('git+https://github.com/o/r.git') === 'o/r' && githubRepoOf(`git+${['git', 'github.com'].join('@')}:o/r`) === 'o/r' && githubRepoOf('git+ssh://git@github.com/o/r#refs/x') === 'o/r' && githubRepoOf('gs://b/roles') === null);
+}
 const { verdict } = await import('../hooks/lease-guard.mjs');
-check('hook: an agent cannot run `deploy approve`, `deploy policy set` or `deploy policy cosign`', !!verdict('npx tracegate deploy approve webapp abc', { env: {} }) && !!verdict('tracegate deploy policy set webapp auto', { env: {} }) && !!verdict('tracegate deploy policy cosign webapp', { env: {} }) && !verdict('tracegate deploy run webapp', { env: {}, hasTracegate: () => true }));
+check('hook: an agent cannot run `deploy approve`, `deploy policy set`, `deploy policy cosign` or `pool approve`', !!verdict('npx tracegate deploy approve webapp abc', { env: {} }) && !!verdict('tracegate deploy policy set webapp auto', { env: {} }) && !!verdict('tracegate deploy policy cosign webapp', { env: {} }) && !!verdict('tracegate pool approve joiner-1', { env: {} }) && !verdict('tracegate deploy run webapp', { env: {}, hasTracegate: () => true }));
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\n${fail ? `== deploy: ${fail} of ${pass + fail} checks FAILED ==` : `== deploy: ${pass} of ${pass} checks passed ==`}`);

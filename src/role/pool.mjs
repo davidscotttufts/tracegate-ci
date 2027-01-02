@@ -4,7 +4,8 @@
 // compare-and-swap with an audit entry, as a role's is.
 //
 //   { schema: "tracegate.pool/v1",
-//     devices: { "<name>": { capabilities: ["gate", "deploy"], kind, note, updatedAt, updatedBy } },
+//     devices: { "<name>": { capabilities: ["gate", "deploy"], kind, note, updatedAt, updatedBy,
+//                            status?: "pending", joinedAt?, admit?: { payload, signature, by, at } } },
 //     deploy:  { "<project>": { devices: ["<name>", …] | "any", reason, updatedAt, updatedBy } },
 //     history: [ { at, host, user, action, subject, from, to, reason } ] }
 //
@@ -26,6 +27,16 @@
 // The role code checks this before claim, take, renew and accepting a handover, and
 // again in `role check` right before the irreversible step: a target changed mid-deploy
 // fences the old device there, exactly as a `take` does.
+//
+// JOINING (`tracegate pool join`): a device that joins a pool which already has an active
+// device is recorded PENDING with the capabilities it asked for. A pending device has no
+// capability at all: it cannot be a deploy target, hold a deployer role or gate. A person
+// admits it (`tracegate pool approve <device>`, or Approve on the control tower's Pool panel)
+// by signing admitPayload() with their SSH key; the signature is stored in the device's entry.
+// The first device of an empty pool is active at once (someone has to start the pool).
+// The joined device itself remembers that it joined (deploy/run.mjs), and from then on
+// deploys only while its entry carries an admission signed by one of ITS approvers: a repo
+// writer who edits the record to drop "pending" does not make it deploy.
 //
 // Everything here is pure: the store and the clock come from the caller.
 
@@ -58,7 +69,9 @@ export function deviceOf(pool, name) {
   const hit = Object.keys(pool.devices).find((d) => key(d) === k);
   return hit ? { name: hit, ...pool.devices[hit] } : null;
 }
-const can = (dev, cap) => Array.isArray(dev?.capabilities) && dev.capabilities.includes(cap);
+/** A pending device (joined, not yet admitted) has no capability at all. */
+export const isPending = (dev) => dev?.status === 'pending';
+const can = (dev, cap) => !isPending(dev) && Array.isArray(dev?.capabilities) && dev.capabilities.includes(cap);
 
 /** The project a deployer role is for: `deployer:P` → P, `deployer` → "*", anything else → null. */
 export function projectOfRole(role) {
@@ -89,10 +102,12 @@ export function mayDeploy(pool, project, host) {
   const t = targetOf(pool, project);
   const dev = deviceOf(pool, host);
   if (t.rule === 'unrestricted') {
+    if (isPending(dev)) return { ok: false, why: `${host} joined the pool and waits for a person to approve it (\`tracegate pool approve ${dev.name}\`)` };
     if (dev && !can(dev, 'deploy')) return { ok: false, why: `${host} is in the pool without the deploy capability (it has ${dev.capabilities.join(', ') || 'none'})` };
     return { ok: true, why: `no deploy target is set for ${project}` };
   }
   const src = t.from === DEFAULT_PROJECT && project !== DEFAULT_PROJECT ? ' (from "*")' : '';
+  if (isPending(dev)) return { ok: false, why: `${host} joined the pool and waits for a person to approve it (\`tracegate pool approve ${dev.name}\`)` };
   if (t.rule === 'any') {
     if (can(dev, 'deploy')) return { ok: true, why: `${project}'s target is any deploy-capable device${src}` };
     return { ok: false, why: `${project}'s target is any deploy-capable device${src}, and ${host} ${dev ? 'lacks the deploy capability' : 'is not in the pool'}` };
@@ -132,6 +147,9 @@ export function setDevice(pool, name, { capabilities, kind, note } = {}, by, now
   }
   const dev = { capabilities: caps, ...(kind && kind !== true ? { kind: String(kind).slice(0, 40) } : had?.kind ? { kind: had.kind } : {}),
     ...(note && note !== true ? { note: String(note).slice(0, 200) } : had?.note ? { note: had.note } : {}),
+    // A pending device stays pending (only a signed approval admits it), and a joined
+    // device keeps its admission: the device itself re-checks it against these capabilities.
+    ...(isPending(had) ? { status: 'pending' } : {}), ...(had?.joinedAt ? { joinedAt: had.joinedAt } : {}), ...(had?.admit ? { admit: had.admit } : {}),
     updatedAt: new Date(now).toISOString(), updatedBy: by.host };
   const next = { ...pool, devices: { ...pool.devices, [nm]: dev } };
   return stamp(next, by, now, { action: had ? 'device-set' : 'device-add', subject: nm, from: had ? had.capabilities : null, to: caps, reason: null });
@@ -157,6 +175,7 @@ export function setTarget(pool, project, names, { reason } = {}, by, now) {
     for (const n of names) {
       const dev = deviceOf(pool, n);
       if (!dev) throw new PoolError(`${n} is not in the pool; add it first: tracegate pool device set ${n} --capabilities deploy (or run \`tracegate pool join\` on it)`);
+      if (isPending(dev)) throw new PoolError(`${dev.name} is pending: approve it first (\`tracegate pool approve ${dev.name}\`)`);
       if (!can(dev, 'deploy')) throw new PoolError(`${dev.name} lacks the deploy capability (it has ${dev.capabilities.join(', ') || 'none'})`);
       if (!devices.includes(dev.name)) devices.push(dev.name);
     }
@@ -172,4 +191,57 @@ export function clearTarget(pool, project, { reason } = {}, by, now) {
   if (!prev) throw new PoolError(`${project} has no deploy target of its own`);
   const deploy = { ...pool.deploy }; delete deploy[project];
   return stamp({ ...pool, deploy }, by, now, { action: 'target-clear', subject: project, from: prev.devices, to: null, reason: reason && reason !== true ? String(reason).slice(0, 500) : null });
+}
+
+// ── joining and admission ──────────────────────────────────────────────────────
+
+export const ADMIT_NAMESPACE = 'tracegate-pool-admit';
+/** The exact text a person signs to admit a device: its name, the capabilities it asked
+ * for, and when it joined (so an admission never carries over to a later join). */
+export const admitPayload = (name, capabilities, joinedAt) =>
+  `tracegate.pool-admit/v1\ndevice ${String(name).toLowerCase()}\ncapabilities ${[...capabilities].sort().join(',') || 'none'}\njoined ${joinedAt}\n`;
+
+const active = (pool) => Object.values(pool.devices).filter((d) => !isPending(d));
+
+/**
+ * `tracegate pool join` on device `name`. The first device of an empty pool is active; any
+ * other joins pending. A device already active that asks for no more than it has stays
+ * active (re-running join is harmless); asking for more makes it pending again.
+ */
+export function joinDevice(pool, name, { capabilities, kind, note } = {}, by, now) {
+  if (!DEVICE_RE.test(String(name ?? ''))) throw new PoolError(`bad device name ${JSON.stringify(name)} (letters, digits, ".", "_" and "-")`);
+  const caps = parseCaps(capabilities);
+  const had = deviceOf(pool, name);
+  const nm = had?.name ?? String(name);
+  const keeps = had && !isPending(had) && caps.every((c) => had.capabilities?.includes(c));
+  if (keeps) return setDevice(pool, nm, { capabilities: caps, kind, note }, by, now);
+  if (!active(pool).length || (active(pool).length === 1 && had && !isPending(had))) {
+    const next = setDevice(pool, nm, { capabilities: caps, kind, note }, by, now);
+    return { ...next, history: [...next.history.slice(0, -1), { ...next.history.at(-1), action: 'device-join', reason: 'first device of the pool: active at once' }] };
+  }
+  if (had && can(had, 'deploy') && listedIn(pool, nm).length && !caps.includes('deploy')) throw new PoolError(`${nm} is a deploy target for ${listedIn(pool, nm).join(', ')}; change those targets first`);
+  const at = new Date(now).toISOString();
+  const dev = { capabilities: caps, status: 'pending', joinedAt: at, ...(kind && kind !== true ? { kind: String(kind).slice(0, 40) } : had?.kind ? { kind: had.kind } : {}),
+    ...(note && note !== true ? { note: String(note).slice(0, 200) } : had?.note ? { note: had.note } : {}), updatedAt: at, updatedBy: by.host };
+  return stamp({ ...pool, devices: { ...pool.devices, [nm]: dev } }, by, now, { action: 'device-join', subject: nm, from: had ? had.capabilities : null, to: caps, reason: 'pending: waits for a person to approve it' });
+}
+
+/** Admit a pending device with a person's signature over admitPayload(). The signature is
+ * checked where it matters, on the device (deploy/run.mjs); the caller checks its shape. */
+export function admitDevice(pool, name, { signature, signer } = {}, by, now) {
+  const had = deviceOf(pool, name);
+  if (!had) throw new PoolError(`no device ${JSON.stringify(name)} in the pool`);
+  if (!isPending(had)) throw new PoolError(`${had.name} is not pending (it is active with ${had.capabilities.join(', ') || 'no capabilities'})`);
+  if (typeof signature !== 'string' || !signature.includes('BEGIN SSH SIGNATURE')) throw new PoolError('approve: a signature is required');
+  const at = new Date(now).toISOString();
+  const payload = admitPayload(had.name, had.capabilities, had.joinedAt);
+  const { name: _n, status: _s, ...rest } = had;
+  const dev = { ...rest, admit: { payload, signature, by: signer ?? `${by.host} (${by.user ?? '?'})`, at }, updatedAt: at, updatedBy: by.host };
+  return stamp({ ...pool, devices: { ...pool.devices, [had.name]: dev } }, by, now, { action: 'device-approve', subject: had.name, from: 'pending', to: had.capabilities, reason: null });
+}
+
+/** The capabilities an admission's payload grants (null when it is not one). */
+export function admittedCapabilities(payload) {
+  const m = /^tracegate\.pool-admit\/v1\ndevice (\S+)\ncapabilities (\S+)\njoined (\S+)\n$/.exec(String(payload ?? ''));
+  return m ? { device: m[1], capabilities: m[2] === 'none' ? [] : m[2].split(','), joinedAt: m[3] } : null;
 }

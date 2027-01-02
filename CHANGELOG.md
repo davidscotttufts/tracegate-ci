@@ -23,6 +23,16 @@
   which the Claude Code hook blocks for agents. When GitHub is unreachable, the device uses the
   pin and never more. Decisions are signed `by` `<login>@github`. `deploy doctor` shows a row per
   login, and `tracegate deploy signers show [--json]` lists the pins.
+- **`tracegate pool join` adds a machine in one command, and a person admits it with one
+  signature.** A device that joins a pool that already has an active device is **pending**:
+  it has no capability until `tracegate pool approve <device>` (person-only) signs its
+  admission. On a pool kept in a GitHub repo, join first checks `gh` sign-in and write access
+  to the repo, since collaborator access is membership. With `deploy`, it writes the machine's
+  deploy config once from the project's `"pool": {"device": {...}}` template, prints every
+  command it will run, and never overwrites an existing config. A joined device deploys only
+  under an admission signed by one of its own approvers, for its own name and capabilities, so
+  editing the pool record cannot make it deploy. `pool show` lists pending devices, and
+  `deploy doctor` says when a device waits for approval. Design: docs/design/pool-join.md.
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
   `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,

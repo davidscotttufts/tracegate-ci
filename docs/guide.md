@@ -1153,7 +1153,8 @@ every change is a compare-and-swap, and the last 200 changes are kept with the d
 user, time and reason.
 
 ```sh
-tracegate pool join --capabilities gate,deploy           # on each machine, under its own name
+tracegate pool join --capabilities gate,deploy           # on each machine, under its own name: pending until approved
+tracegate pool approve mac-b                             # a person signs mac-b's admission (agents can't)
 tracegate pool device set ci-runner-1 --capabilities deploy --kind cloud   # a device that runs no CLI here yet
 tracegate pool show
 
@@ -1163,6 +1164,16 @@ tracegate deploy-target show [webapp] [--json]            # targets, who holds e
 tracegate deploy-target clear webapp
 ```
 
+- **Joining** ([design](design/pool-join.md)): the first device of an empty pool is active at
+  once; any later one joins **pending**, with no capability, until a person runs
+  `tracegate pool approve <device>` (or clicks Approve on the control tower's Pool panel),
+  which signs its admission with their SSH key. When the role store is a GitHub repo
+  (`git+https://github.com/<owner>/<repo>`), `join` first checks that `gh` is signed in and
+  can write that repo: collaborator access is pool membership. With `deploy` and no deploy
+  config yet, `join` writes one from the project's `"pool": {"device": {...}}` template
+  (`{home}`, `{device}`, `{user}` filled in), printing every command it will run. It never
+  overwrites one. A joined deploy device then deploys only under an admission signed by one
+  of its own approvers.
 - **A device** is a name tracegate resolves on that machine (`TRACEGATE_HOST`, `hostEnv`,
   a Mac's LocalHostName, else the host name). Its capabilities are `gate` and `deploy`.
   Nothing is cloud-specific: a cloud deploy runner is a device with `deploy`.

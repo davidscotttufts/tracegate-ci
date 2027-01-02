@@ -24,7 +24,7 @@ const TEST_CMD = /(^|[;&|(]\s*|\benv\s+(?:\w+=\S*\s+)*|^\s*(?:\w+=\S*\s+)+)(?:(?
 // triaging a miss, and a project's deploy policy or a deploy approval (src/deploy/).
 // An agent may record an opinion (`red annotate`), never these. For deploys the real
 // control is the security-key signature the deploy device verifies; this only says so early.
-const PERSON_ONLY = /\btracegate\s+(?:silence\s+allow|triage|deploy\s+(?:policy\s+(?:set|cosign)|approve|signers\s+pin))\b/;
+const PERSON_ONLY = /\btracegate\s+(?:silence\s+allow|triage|pool\s+approve|deploy\s+(?:policy\s+(?:set|cosign)|approve|signers\s+pin))\b/;
 
 /** The reason to block a command, or null to let it run. */
 export function verdict(command, { cwd, env = process.env, hasTracegate } = {}) {

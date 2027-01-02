@@ -100,7 +100,7 @@ export async function listen(o = {}) {
   const cfg = loadDeployConfig();
   applyMachineEnv(cfg);
   const host = settings().host;
-  const allowed = poolAllows(host);
+  const allowed = poolAllows(host, { cfg });
   if (!allowed.ok) { log(allowed.why); return 11; }
   let seen;
   try { seen = seenEvents(cfg); } catch (e) { log(e.message); return STATE_EXIT; }

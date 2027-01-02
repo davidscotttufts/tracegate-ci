@@ -30,11 +30,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import * as busApi from '../bus.mjs';
 import { groupSpawnOptions, shellBin, stopTree, treeAlive } from '../shell.mjs';
 import { EX, RoleError, claim, guardStore, parseTtl, release, renew, settings, storeOf } from '../role/index.mjs';
-import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
+import { ADMIT_NAMESPACE, POOL_KEY, admittedCapabilities, deviceOf, isPending, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, checkArgs, loadDeployConfig } from './config.mjs';
 import { effectiveTrust } from './github-signers.mjs';
-import { approvalState, consumeApproval, readApprovals, readPolicy } from './policy.mjs';
-import { STATE_EXIT, deviceMode, lastDeployed, lastFailed, rememberDeployed, rememberFailed, rememberUsedApproval, stateProblem, usedApprovals } from './state.mjs';
+import { approvalState, consumeApproval, readApprovals, readPolicy, trustFor } from './policy.mjs';
+import { verify } from './sign.mjs';
+import { STATE_EXIT, deviceMode, lastDeployed, lastFailed, poolJoined, rememberDeployed, rememberFailed, rememberUsedApproval, stateProblem, usedApprovals } from './state.mjs';
 
 export const DEPLOY_EX = Object.freeze({ OK: 0, USAGE: 2, HELD: EX.HELD, FENCED: EX.FENCED, STORE: EX.STORE, NOT_TARGET: EX.NOT_TARGET,
   POLICY_OFF: 8, NOT_APPROVED: 9, NOT_TIP: 10, NOT_DEPLOY_DEVICE: 11, CHECKOUT: 12, STATE: STATE_EXIT, STOPPED: 14, FAILED_BEFORE: 15, TIMEOUT: 124 });
@@ -78,8 +79,32 @@ export function poolAllows(host, opts = {}) {
   const caps = Array.isArray(dev?.capabilities) ? dev.capabilities : [];
   if (!dev) return { ok: false, why: `${host} is not in the pool: register it as a deploy device with \`tracegate pool join --capabilities deploy\` (never gate)` };
   if (caps.includes('gate')) return { ok: false, why: `${host} is registered with the gate capability: a deploy device never runs pull-request code. Give gates and deploys separate machines (docs/design/deploy-device.md)` };
+  if (isPending(dev)) return { ok: false, why: `${host} joined the pool and waits for a person to approve it (\`tracegate pool approve ${dev.name}\`, or Approve on the Pool panel)` };
   if (!caps.includes('deploy')) return { ok: false, why: `${host} is in the pool without the deploy capability (\`tracegate pool device set ${host} --capabilities deploy\`)` };
+  if (opts.cfg) { const a = admissionHolds(dev, opts.cfg); if (!a.ok) return a; }
   return { ok: true, why: `${host}: deploy` };
+}
+
+/** A device that joined with `pool join` deploys only while its pool entry carries an
+ * admission signed by one of THIS device's approvers ("deployers.approvalSigners", else
+ * "allowedSigners") that grants every capability the entry now claims. The pool record is
+ * only data: anyone who can write the store could edit it, but not forge the signature. */
+export function admissionHolds(dev, cfg) {
+  let joined;
+  try { joined = poolJoined(cfg); } catch (e) { return { ok: false, why: e.message }; }
+  // The local memory is what a record edit cannot undo; a "joinedAt" in the record is a
+  // second sign, for a device that joined before it had a deploy config.
+  if (!joined && !dev.joinedAt) return { ok: true, why: 'registered by hand, not by `pool join`' };
+  const a = dev.admit;
+  if (!a?.payload || !a.signature) return { ok: false, why: `${dev.name} joined the pool but its entry carries no signed approval: a person approves it with \`tracegate pool approve ${dev.name}\`` };
+  const g = admittedCapabilities(a.payload);
+  if (!g || g.device !== String(dev.name).toLowerCase()) return { ok: false, why: `the approval in ${dev.name}'s pool entry is not for this device` };
+  const extra = (dev.capabilities ?? []).filter((c) => !g.capabilities.includes(c));
+  if (extra.length) return { ok: false, why: `${dev.name} now claims ${extra.join(', ')}, which its approval (${g.capabilities.join(', ') || 'none'}) did not grant: approve it again` };
+  // Approvers may be "github:<login>" entries: read them through the pins, like a deploy does.
+  const v = verify(a.payload, a.signature, ADMIT_NAMESPACE, trustFor(effectiveTrust(cfg), 'approval'));
+  if (!v.ok) return { ok: false, why: `the approval in ${dev.name}'s pool entry does not verify on this device (${v.why})` };
+  return { ok: true, why: `approved by ${v.principal}`, principal: v.principal };
 }
 
 const mins = (ms) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`);
@@ -154,7 +179,7 @@ export async function runDeploy(name, opts = {}) {
   const host = settings().host;
 
   try {
-    const allowed = poolAllows(host);
+    const allowed = poolAllows(host, { cfg });
     if (!allowed.ok) return out('refused', DEPLOY_EX.NOT_DEPLOY_DEVICE, { why: allowed.why });
   } catch (e) { return out('refused', e.exitCode ?? DEPLOY_EX.STORE, { why: e.message }); }
 

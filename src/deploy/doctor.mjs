@@ -26,10 +26,10 @@ import { checkIdentity, gcloudCommand } from '../gcloud.mjs';
 import { shellBin } from '../shell.mjs';
 import { effectiveTrust, githubLogins, showPins } from './github-signers.mjs';
 import { guardStore, settings, status as roleStatus, storeOf } from '../role/index.mjs';
-import { POOL_KEY, deviceOf, normalize as normalizePool } from '../role/pool.mjs';
+import { POOL_KEY, deviceOf, isPending, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, loadDeployConfig } from './config.mjs';
 import { readPolicy } from './policy.mjs';
-import { UNATTENDED_ENV } from './run.mjs';
+import { UNATTENDED_ENV, admissionHolds } from './run.mjs';
 import { deviceMode, stateProblem } from './state.mjs';
 import { signerLines } from './sign.mjs';
 
@@ -60,10 +60,11 @@ export function doctor(project, o = {}) {
     st = storeOf({}, settings());
     const pool = normalizePool(guardStore(() => st.read(POOL_KEY)).data);
     const dev = deviceOf(pool, host);
-    if (!dev) say('fail', 'pool', `${host} is not in the pool: \`tracegate pool join --capabilities deploy\` (never gate)`);
+    if (dev && isPending(dev)) say('fail', 'pool', `${host} joined the pool and waits for a person to approve it (\`tracegate pool approve ${dev.name}\`, or Approve on the Pool panel)`);
+    else if (!dev) say('fail', 'pool', `${host} is not in the pool: \`tracegate pool join --capabilities deploy\` (never gate)`);
     else if (dev.capabilities?.includes('gate')) say('fail', 'pool', `${host} has the gate capability: a deploy device never runs pull-request code (\`tracegate pool device set ${host} --capabilities deploy\`)`);
     else if (!dev.capabilities?.includes('deploy')) say('fail', 'pool', `${host} lacks the deploy capability`);
-    else say('ok', 'pool', `${host}: ${dev.capabilities.join(', ')}`);
+    else { const a = admissionHolds(dev, cfg); if (a.ok) say('ok', 'pool', `${host}: ${dev.capabilities.join(', ')} (${a.why})`); else say('fail', 'pool', a.why); }
   } catch (e) { say('fail', 'roles', `role store unreachable: ${e.message}`); st = null; }
 
   const names = project ? [project] : Object.keys(cfg.projects);
