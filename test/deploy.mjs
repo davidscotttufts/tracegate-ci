@@ -44,7 +44,7 @@ git(P('pusher'), 'add', '.'); git(P('pusher'), 'commit', '-q', '-m', 'one'); git
 const pushCommit = (m) => { git(P('pusher'), 'commit', '-q', '--allow-empty', '-m', m); git(P('pusher'), 'push', '-q', 'origin', 'HEAD:main'); return git(P('pusher'), 'rev-parse', 'HEAD'); };
 const firstSha = git(P('pusher'), 'rev-parse', 'HEAD');
 let tip = pushCommit('two');
-for (const c of ['webapp', 'moving', 'slow', 'flip', 'gsapp']) spawnSync('git', ['clone', '-q', P('origin.git'), P(c)], { env: baseEnv });
+for (const c of ['webapp', 'moving', 'slow', 'flip', 'gsapp', 'livey']) spawnSync('git', ['clone', '-q', P('origin.git'), P(c)], { env: baseEnv });
 fs.writeFileSync(P('push.sh'), `#!/bin/sh\n[ -f "${P('moved')}" ] && exit 0\ntouch "${P('moved')}"\ngit -C "${P('pusher')}" commit -q --allow-empty -m moved && git -C "${P('pusher')}" push -q origin HEAD:main\n`);
 
 // A person's signing key, and the deploy device's allowed signers.
@@ -601,6 +601,124 @@ r = device(['deploy', 'run', 'webapp', '--json']);
   check('exit 75: a hand run says retry-later and keeps the exit code', r.status === 75 && j?.verdict === 'retry-later', `${why(r)} ${r.stdout.slice(0, 200)}`); }
 check('exit 75: ...and a hand run records no failed tip either', !JSON.stringify((() => { try { return JSON.parse(fs.readFileSync(P('state', 'last-failed.json'), 'utf8')); } catch { return {}; } })()).includes(tip));
 writeDevice();
+
+// ── field note 7: a commit that is already live costs nothing ─────────────────
+{
+  const LIVE = P('live-sha'); const STAMP = P('stamp-out.txt');
+  fs.writeFileSync(P('stamp.sh'), `#!/bin/sh\n"$NODE" "$TG_CLI" role check "deployer:$TRACEGATE_DEPLOY_PROJECT" --epoch "$TRACEGATE_ROLE_EPOCH" >/dev/null 2>&1; c=$?\necho "commit=$TRACEGATE_DEPLOY_COMMIT live=$TRACEGATE_LIVE_COMMIT epoch=$TRACEGATE_ROLE_EPOCH check=$c" >> "${STAMP}"\n`);
+  const liveCfg = (over = {}) => deviceConfig({ projects: { webapp: project('webapp'), livey: project('livey', { live: { probe: `cat ${LIVE}`, deployable: ['app/**'], stamp: `sh ${P('stamp.sh')}`, ...over } }) } });
+  const pushFile = (f, text, m) => { fs.mkdirSync(path.dirname(P('pusher', f)), { recursive: true }); fs.writeFileSync(P('pusher', f), text); git(P('pusher'), 'add', f); git(P('pusher'), 'commit', '-q', '-m', m); git(P('pusher'), 'push', '-q', 'origin', 'HEAD:main'); return git(P('pusher'), 'rev-parse', 'HEAD'); };
+  const stamped = () => { try { return fs.readFileSync(STAMP, 'utf8'); } catch { return ''; } };
+  const lastOf = (n) => { try { return JSON.parse(fs.readFileSync(P('state', 'last-deployed.json'), 'utf8'))[n]?.sha ?? null; } catch { return null; } };
+  const used = () => { try { return fs.readFileSync(P('state', 'used-approvals.json'), 'utf8'); } catch { return ''; } };
+  const j = (x) => { try { return JSON.parse(x.stdout); } catch { return {}; } };
+  writeDevice(liveCfg());
+  const t1 = pushFile('app/a.txt', 'one\n', 'live: app one');
+  fs.writeFileSync(LIVE, `${t1}\n`);
+  person('laptop', ['deploy', 'policy', 'set', 'livey', 'ask']);
+  person('laptop', ['deploy', 'approve', 'livey', t1]);
+  const before = used();
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  const held = j(person('laptop', ['role', 'status', 'deployer:livey', '--json']));
+  check('live: a tip that is already live is answered already-live (exit 0): no install, no command, no role', r.status === 0 && j(r).verdict === 'already-live' && deployed() === '' && !held.record?.holder, `${why(r)} ${r.stdout.slice(0, 200)} ${JSON.stringify(held).slice(0, 200)}`);
+  check('live: ...and it uses no approval (the policy is not even read)', used() === before, used());
+  person('laptop', ['deploy', 'policy', 'set', 'livey', 'auto']);
+  person('mac-b', ['deploy', 'request', 'livey', '--to', 'tower-1']);
+  r = device(['deploy', 'listen', '--once']);
+  check('live: the listener answers already-live to the requester', busNotes('mac-b').some((t) => t.startsWith(`deploy-result livey ${t1.slice(0, 12)} already-live exit 0`)), why(r));
+
+  const t2 = pushFile('test/t.txt', 'a test\n', 'live: test only');
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  check('live: a change outside the deployable paths is stamped, not deployed', r.status === 0 && j(r).verdict === 'stamped' && deployed() === '' && stamped().includes(`commit=${t2} live=${t1}`) && lastOf('livey') === t2, `${why(r)} ${r.stdout.slice(0, 200)} ${stamped()}`);
+  check('live: the stamp runs holding deployer:<project>, and its own role check passes', /epoch=\d+ check=0/.test(stamped()), stamped());
+
+  fs.writeFileSync(LIVE, `${t2}\n`);
+  const t3 = pushFile('app/a.txt', 'two\n', 'live: app two');
+  fs.rmSync(STAMP, { force: true });
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  check('live: a change to a deployable path deploys in full', r.status === 0 && j(r).verdict === 'deployed' && deployed().includes(`commit=${t3}`) && stamped() === '', `${why(r)} ${deployed()} ${stamped()}`);
+
+  // A live commit with the same deployable content that is NOT an ancestor of the tip.
+  const side = git(P('livey'), 'commit-tree', `${t3}^{tree}`, '-p', firstSha, '-m', 'side');
+  fs.writeFileSync(LIVE, `${side}\n`);
+  const t4 = pushFile('test/t.txt', 'b test\n', 'live: test only again');
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  check('live: a live commit that is not an ancestor of the tip deploys in full, even with no deployable change', r.status === 0 && j(r).verdict === 'deployed' && deployed().includes(`commit=${t4}`) && stamped() === '' && /not an ancestor/.test(r.stderr), `${why(r)} ${stamped()}`);
+
+  fs.rmSync(LIVE, { force: true });
+  const t5 = pushFile('test/t.txt', 'c test\n', 'live: probe away');
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  check('live: a probe that fails deploys in full, and says why', r.status === 0 && j(r).verdict === 'deployed' && deployed().includes(`commit=${t5}`) && /live probe exited/.test(r.stderr), why(r));
+  fs.writeFileSync(LIVE, `${t5}\n`);
+  r = device(['deploy', 'run', 'livey', '--', '--preflight-only']);
+  check('live: a run with arguments never takes a shortcut', r.status === 0 && deployed().includes('args=--preflight-only'), why(r));
+  writeDevice(liveCfg({ deployable: undefined }));
+  r = device(['deploy', 'run', 'livey']);
+  check('live: "stamp" without "deployable" is refused by the config check (exit 2)', r.status === 2 && /stamp needs "deployable"/.test(r.stderr), why(r));
+  writeDevice(liveCfg());
+  r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });
+  check('live: doctor shows what the probe says', (() => { try { return /already live/.test(JSON.parse(r.stdout).checks.find((c) => c.what === 'livey: live').detail); } catch { return false; } })(), r.stdout.slice(0, 300));
+  writeDevice();
+}
+
+// ── field note 8: a load refusal re-runs and is not a failed tip ──────────────
+{
+  const COUNT = P('load-count');
+  fs.writeFileSync(P('loady.sh'), `#!/bin/sh
+n=$(cat "${COUNT}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${COUNT}"
+"$NODE" "$TG_CLI" role check "deployer:$TRACEGATE_DEPLOY_PROJECT" --epoch "$TRACEGATE_ROLE_EPOCH" >/dev/null 2>&1; c=$?
+echo "run=$n check=$c commit=$TRACEGATE_DEPLOY_COMMIT" >> "$DEPLOY_OUT"
+[ "$n" = 1 ] && [ -n "$RELEASE_ON_FIRST" ] && "$NODE" "$TG_CLI" role release "deployer:$TRACEGATE_DEPLOY_PROJECT" >/dev/null 2>&1
+if [ "$n" -le "\${FAIL_TIMES:-0}" ]; then echo "\${FAIL_LINE:-}" >&2; exit "\${FAIL_CODE:-76}"; fi
+exit 0
+`);
+  const loady = (retry, envx = {}) => { fs.rmSync(COUNT, { force: true }); reset(); writeDevice(deviceConfig({ projects: { webapp: project('webapp', { command: `sh ${P('loady.sh')}`, retry, env: envWith(envx) }) } })); };
+  const runs = () => (deployed().match(/^run=/gm) ?? []).length;
+  const j = (x) => { try { return JSON.parse(x.stdout); } catch { return {}; } };
+  const fileHas = (f, sha) => { try { return JSON.stringify(JSON.parse(fs.readFileSync(P('state', f), 'utf8'))).includes(sha); } catch { return false; } };
+
+  tip = pushCommit('load-1');
+  loady({ exitCodes: [76], max: 2, waitSec: 0 }, { FAIL_TIMES: '2' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: a load exit code re-runs, under the role, and the third run deploys', r.status === 0 && j(r).verdict === 'deployed' && j(r).attempts === 3 && runs() === 3 && !/check=[^0]/.test(deployed()), `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-2');
+  loady({ exitCodes: [76], patterns: ['conformance refused'], max: 2, waitSec: 0 }, { FAIL_TIMES: '1', FAIL_CODE: '1', FAIL_LINE: 'deploy: conformance refused: machine load 41' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: a failing run whose output matches a load pattern re-runs', r.status === 0 && j(r).verdict === 'deployed' && runs() === 2, `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-3');
+  loady({ exitCodes: [76], max: 1, waitSec: 0 }, { FAIL_TIMES: '9' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: max is honoured: 1 re-run, then load-refused with the exit code', r.status === 76 && j(r).verdict === 'load-refused' && j(r).class === 'load' && runs() === 2, `${why(r)} ${deployed()}`);
+  check('retry: a load refusal is not a failed tip: it is kept apart (last-load.json)', !fileHas('last-failed.json', tip) && fileHas('last-load.json', tip));
+  person('mac-b', ['deploy', 'request', 'webapp', '--to', 'tower-1']);
+  fs.rmSync(COUNT, { force: true }); reset();
+  r = device(['deploy', 'listen', '--once']);
+  check('retry: a request for that tip runs again (no failed-before) and the requester hears load-refused', runs() === 2 && busNotes('mac-b').some((t) => t.startsWith(`deploy-result webapp ${tip.slice(0, 12)} load-refused exit 76`)), `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-4');
+  loady({ exitCodes: [76], patterns: ['conformance refused'], max: 2, waitSec: 0 }, { FAIL_TIMES: '9', FAIL_CODE: '1', FAIL_LINE: 'TypeError: product bug' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: a product failure runs once and is a failed tip, as before', r.status === 1 && j(r).verdict === 'failed' && j(r).class === 'product' && runs() === 1 && fileHas('last-failed.json', tip), `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-5');
+  loady({ exitCodes: [76], noRetryAfter: ['traffic shifted'], max: 2, waitSec: 0 }, { FAIL_TIMES: '9', FAIL_LINE: 'traffic shifted to the new revision' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: never re-run once an output line matched noRetryAfter (past the point of no return)', j(r).verdict === 'failed' && runs() === 1, `${why(r)} ${deployed()}`);
+  tip = pushCommit('load-6');
+  loady({ exitCodes: [76], max: 2, waitSec: 1 }, { FAIL_TIMES: '9', RELEASE_ON_FIRST: '1' });
+  r = device(['deploy', 'run', 'webapp', '--json']);
+  check('retry: the role is checked before each re-run: a lost role means no re-run (exit 4)', r.status === 4 && j(r).verdict === 'refused' && runs() === 1 && /before re-running/.test(j(r).why ?? ''), `${why(r)} ${deployed()}`);
+  loady({ exitCodes: [0] });
+  r = device(['deploy', 'run', 'webapp']);
+  check('retry: exit 0 can never be a load code (config refused, exit 2)', r.status === 2 && /exitCodes/.test(r.stderr), why(r));
+  writeDevice(deviceConfig({ retry: { max: 3, waitSec: 5 }, projects: { webapp: project('webapp') } }));
+  r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });
+  check('retry: a top-level retry is every project\'s default, and doctor shows it', (() => { try { return /exit 75; up to 3 re-run\(s\), 5 s apart/.test(JSON.parse(r.stdout).checks.find((c) => c.what === 'webapp: retry').detail); } catch { return false; } })(), r.stdout.slice(0, 300));
+  writeDevice();
+}
 
 // ── doctor, and the hook ────────────────────────────────────────────────────────
 writeDevice(deviceConfig({ projects: { webapp: project('webapp'), moving: project('moving', { env: { PATH: '/usr/bin:/bin' } }) } }));

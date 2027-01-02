@@ -210,7 +210,7 @@ unreachable · 7 skipped: not a deploy target · 8 policy off · 9 not approved 
 (or the tip moved) · 11 not a deploy device (not in the pool, no `deploy`, or `gate`) · 12
 checkout problem · 13 the device's state files are damaged · 14 stopped before the command
 started · 124 the deploy was stopped after its time limit or a stop signal plus the grace.
-`deploy listen` answers `unchanged` for a tip already deployed here, `failed-before` (15) for
+`load-refused` (the command's code) when a run stays refused under load (field note 8). `deploy listen` answers `already-live` (0) for a tip the live probe reports live, `stamped` (0) when only the stamp moved, `unchanged` for a tip already deployed here, `failed-before` (15) for
 a tip whose deploy failed here, and `expired` for a request older than `requestMaxAgeMin`.
 
 **Exit 75 means "refused for now"** (`REFUSED_FOR_NOW`, EX_TEMPFAIL). openwop-app's deploy.sh
@@ -218,6 +218,66 @@ exits 75 when the bus is unreachable or the same-target wait hits its cap. Nothi
 with the commit, so it is not recorded as a failed tip and not as a deploy. `deploy run` says
 `retry-later` and exits 75; `deploy listen` answers `retry-later` once and leaves the request
 unread, so the next poll tries again, until the request expires under `requestMaxAgeMin`.
+
+## A commit that is already live costs nothing (field note 7)
+
+A project's optional `live` block in `deploy.json` tells the device what is live, so it
+never rebuilds a commit that is already serving:
+
+```json
+"live": { "probe": "bash scripts/live-sha.sh", "deployable": ["backend/**", "frontend/**"],
+          "stamp": "bash scripts/stamp-live.sh", "timeoutSec": 60 }
+```
+
+Right after fetching the tip, and before the policy is read, `deploy run` runs the probe in
+the project's checkout. The probe prints the live commit (7 to 40 hex digits) as its last line.
+
+- **The tip is live:** the verdict is `already-live`, exit 0. Nothing else happens: no role is
+  claimed, no approval is read or used, and nothing is installed or run. `deploy listen`
+  answers `already-live` to the requester.
+- **Only non-deployable paths changed:** this applies when the live commit is an ANCESTOR of
+  the tip and `git diff live tip -- <deployable>` is empty (git glob pathspecs). Then `stamp`
+  moves the live stamp instead of a full cycle. The stamp is still a deploy action: the
+  policy, any approval and the role claim apply as for a full deploy. `role check` runs right
+  before it, and it gets `TRACEGATE_ROLE_EPOCH`, `TRACEGATE_DEPLOY_COMMIT` and
+  `TRACEGATE_LIVE_COMMIT`. The verdict is `stamped`, and the tip is recorded as deployed.
+- **Anything else deploys in full:** a deployable change, a live commit that is not an
+  ancestor or not in the checkout, no `deployable` list, no `stamp`, or a probe that fails,
+  times out or prints no commit. The log says which case applied.
+
+The condition is exact on purpose. A stamp that moved over any deployable difference would
+misstate what is live. `stamp` without `deployable` is refused by the config check. A run
+with arguments (`--preflight-only`, etc.) never takes either shortcut. `deploy doctor` shows
+what the probe says against the remote tip.
+
+## Load refusals re-run, and are not failed tips (field note 8)
+
+A deploy refused because the machine or a shared service was loaded (a conformance refusal,
+a rate limit, a same-target wait) says nothing about the commit. These are classed like gate
+reds: infrastructure or load versus product. An optional `retry` block in `deploy.json`, per
+project or at the top level as every project's default, names what counts as load:
+
+```json
+"retry": { "exitCodes": [75], "patterns": ["conformance refused"], "noRetryAfter": ["traffic shifted"],
+           "max": 2, "waitSec": 60 }
+```
+
+- **What counts as load:** an exit in `exitCodes` (exit 0 can never be one), or a failing
+  run whose last 200 output lines match one of `patterns`. It is re-run up to `max` times,
+  `waitSec` apart, under the same role lease, which is renewed throughout. `role check` runs
+  before each re-run: a device that lost the role does not re-run (exit 4). A stop signal
+  during the wait ends the re-runs.
+- **The point of no return:** a run with an output line matching `noRetryAfter` is never
+  re-run, whatever its exit code. Use it for the deploy's own "traffic shifted" line.
+- **A run that stays refused** ends as `load-refused` (class `load`), with the command's exit
+  code. It is recorded in `last-load.json`, never in `last-failed.json`. So it is not in the
+  failure rate, the failed-tip rule never fires on it, and `deploy listen` leaves the request
+  retryable, as for exit 75. An exit 75 that stays refused is still `retry-later`.
+- **Any other failure** is `failed` (class `product`) and a failed tip, as before.
+
+`deploy doctor` shows each project's retry settings. Output is captured (and still passed
+through) only when `patterns` or `noRetryAfter` are set; otherwise the command keeps the
+listener's own stdout and stderr.
 
 ## Attended and unattended runs
 
