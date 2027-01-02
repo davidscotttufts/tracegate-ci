@@ -1209,9 +1209,15 @@ const WITNESSES = [
   ['drafts-unknown-page', 'src/drafts/fetch.mjs',
     '  if (unknown.length) return { ok: false, prs: [], pages: pages.length, unknown };', '  if (false) return { ok: false, prs: [], pages: pages.length, unknown };',
     'readPages: a page with errors is unknown, with no list', 'drafts.mjs'],
+  ['drafts-text-fixed-patterns', 'src/drafts/deps.mjs',
+    'if (OWNER.test(v)) owner = v; else', 'if (true) owner = v; else',
+    'block: an owner line that is not a plain name is malformed', 'drafts.mjs'],
   ['drafts-paginate', 'src/drafts/fetch.mjs',
     "['api', 'graphql', '--paginate', ", "['api', 'graphql', ",
     'fetch: over 200 PRs in one paginated call, with no partial page', 'drafts.mjs'],
+  ['drafts-batched-lookup', 'src/drafts/deps.mjs',
+    'batch = 100 }', 'batch = 1 }',
+    'resolveTargets: merged, closed and unknown in ONE batched query', 'drafts.mjs'],
 ];
 
 // A broken rule can make a check wait forever, and a test blocked in spawnSync

@@ -198,6 +198,42 @@ console.log('fetch (over the fake gh)');
   check('fetch: a remote that fails is reported, not read as fine', !F.fetchHeads(B.host, all.prs, { remote: 'nosuch' }).ok && !F.fetchHeads(B.host, all.prs, { remote: '--upload-pack=x' }).ok);
 }
 
+// ── deps ────────────────────────────────────────────────────────────────────
+console.log('deps');
+const D = await import('../src/drafts/deps.mjs');
+{
+  const b = D.parseBody('Intro\nTracegate-Waits-For: #12, #34\r\nTracegate-Owner: session-3\nTracegate-Draft-Reason: waiting for the schema\nTracegate-Waits-For: #56\n', 9);
+  check('block: waits from every line, the owner and the reason', b.waits.join() === '12,34,56' && b.owner === 'session-3' && b.reason === 'waiting for the schema' && !b.malformed.length, JSON.stringify(b));
+  const m = D.parseBody('Tracegate-Waits-For: #7, $(touch PWNED), other/repo#3, 12\nTracegate-Owner: $(touch PWNED2)\ntracegate-waits-for: #99\n', 9);
+  check('block: only #<digits> counts; anything else on the line is malformed', m.waits.join() === '7' && m.malformed.some((l) => l.includes('$(touch')) && m.malformed.some((l) => l.includes('other/repo#3')) && m.malformed.some((l) => l.endsWith(': 12')), JSON.stringify(m));
+  check('block: an owner line that is not a plain name is malformed; the author is the owner', m.owner === null && m.malformed.some((l) => l.startsWith('Tracegate-Owner:')));
+  check('block: matched case-sensitively at the start of a line', !m.waits.includes(99) && !D.parseBody('  Tracegate-Waits-For: #5', 1).waits.length);
+  check('block: a PR waiting on itself is malformed', D.parseBody('Tracegate-Waits-For: #4', 4).malformed[0]?.includes('itself'));
+  const h = D.parseBody('Waits for #3. Depends on #4, blocked by #5 and lands after #6.\nSee other/repo#7 and after #8x.\nTracegate-Waits-For: #4\n', 1);
+  check('hints: the older prose is read as unconfirmed, never duplicating a confirmed wait', h.hints.join() === '3,5,6' && h.waits.join() === '4', JSON.stringify(h));
+
+  const g = new Map([
+    [1, { waits: [2], hints: [] }], [2, { waits: [3], hints: [] }], [3, { waits: [1], hints: [] }],
+    [4, { waits: [], hints: [5] }], [5, { waits: [4], hints: [] }],
+    [6, { waits: [7], hints: [] }], [7, { waits: [8], hints: [] }], [8, { waits: [], hints: [] }], [9, { waits: [8], hints: [7] }],
+  ]);
+  const c = D.findCycles(g);
+  check('cycles: found by DFS, reported with their path', c.cycles.length === 2 && c.cycles[0].path.join('>') === '1>2>3>1' && c.cycles[1].path.join('>') === '4>5>4', JSON.stringify(c.cycles));
+  check('cycles: a cycle through a hint says so; every PR in one is marked', c.cycles[0].confirmed && !c.cycles[1].confirmed && [1, 2, 3, 4, 5].every((n) => c.inCycle.has(n)) && !c.inCycle.has(6));
+  const open = new Set(g.keys());
+  check('chain: the nearest open PR by the longest chain', D.longestChain(g, 6, open, c.inCycle).join() === '7,8' && D.longestChain(g, 9, open, c.inCycle).join() === '8');
+  const bl = D.rankBlockers(g, [6, 9], open);
+  check('blockers: confirmed count first, then hints', bl.map((x) => `${x.pr}:${x.confirmed}+${x.hints}`).join() === '8:2+0,7:1+1', JSON.stringify(bl));
+
+  setState(B, { repo: 'acme/many', prs: [], closed: { 50: 'MERGED', 51: 'CLOSED', 52: 'ISSUE' } });
+  const rt = withGh(B, () => D.resolveTargets([50, 51, 52, 53, 50], { owner: 'acme', name: 'many', cwd: B.host }));
+  check('resolveTargets: merged, closed and unknown in ONE batched query', rt.states.get(50) === 'merged' && rt.states.get(51) === 'closed' && rt.states.get(52) === 'unknown' && rt.states.get(53) === 'unknown'
+    && /issue/.test(rt.unknown.get(52)) && /not found/.test(rt.unknown.get(53)) && ghCalls(B).length === 1, JSON.stringify({ s: [...rt.states], u: [...rt.unknown], calls: ghCalls(B).length }));
+  setState(B, { repo: 'acme/many', prs: [], closed: { 50: 'MERGED' }, failResolve: true });
+  const rf = withGh(B, () => D.resolveTargets([50], { owner: 'acme', name: 'many', cwd: B.host }));
+  check('resolveTargets: a failed lookup is unknown, never merged', rf.states.get(50) === 'unknown' && /failed/.test(rf.unknown.get(50)));
+}
+
 if (!process.env.KEEP) fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== drafts tests: ${fail} FAILED, ${pass} passed ==` : `\n== drafts tests: ${pass} passed ==`);
 process.exit(fail ? 1 : 0);
