@@ -84,7 +84,8 @@ export async function listenOnce({ cfg, host, seen, log, waitMin = 0, run = runD
     log(`request${from.length > 1 ? 's' : ''} from ${from.join(', ')}: deploy ${project}`);
     const o = await run(project, { cfg, waitMin, requestedBy: from.join(', '), skipUnchanged: true, unattended: true, log });
     outcomes.push({ project, from, outcome: o });
-    const retry = o.verdict === 'retry-later';
+    // A load refusal (field note 8) is as retryable as exit 75.
+    const retry = o.verdict === 'retry-later' || o.verdict === 'load-refused';
     // Refused for now: the requests stay unseen, so the next poll tries again (until they
     // expire under requestMaxAgeMin). Each requester hears "retry-later" once.
     if (retry) { for (const n of names) seen.delete(n); seen.save(); }
