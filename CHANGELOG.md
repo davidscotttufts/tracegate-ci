@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.19.0 (2027-01-02)
+
 - **The bus in a git remote.** `"bus": "git+<remote>[#<prefix>]"` keeps the bus as refs under
   `refs/tracegate/bus`, so collaborators who can push to a repository share it with no cloud
   account. The state is written by compare-and-swap (`--force-with-lease`), each event is a
