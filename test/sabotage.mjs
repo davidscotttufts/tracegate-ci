@@ -1216,6 +1216,18 @@ const BUILTIN = [
   ['glob-base-is-a-read', 'src/recorder.mjs',
     '        rec(base);\n', '',
     'recorder: a glob reads the directory it starts in', 'startup.mjs'],
+  // remote job --detach: anything this side cannot read is `unknown`, never success.
+  ['detach-lost-is-unknown', 'src/remote-detach.mjs',
+    'if (got.code !== WORKER_EXIT.ok) return unknown(`worker unreachable: ${got.reason ?? `exit ${got.code}`}`);',
+    "if (got.code !== WORKER_EXIT.ok) return { ...base, state: 'passed', final: true };",
+    'lost connection: unknown, never passed', 'remote-detach.mjs'],
+  ['detach-torn-result-is-unknown', 'src/remote-detach.mjs',
+    "} catch (error) { return { id, state: 'unknown', final: false, reason: `result unreadable: ${error.message}` }; }",
+    "} catch (error) { return { id, state: 'passed', final: true }; }",
+    'unreadable result: a torn result file is unknown', 'remote-detach.mjs'],
+  ['detach-unknown-exits-nonzero', 'src/remote-detach.mjs',
+    '({ passed: 0, failed: 1, queued: 4, running: 4 })[state] ?? 3;', '({ passed: 0, failed: 1, queued: 4, running: 4 })[state] ?? 0;',
+    'lost connection: unknown exits 3, never 0', 'remote-detach.mjs'],
 ];
 const WITNESSES = process.env.TRACEGATE_SABOTAGE_RULES ? JSON.parse(fs.readFileSync(process.env.TRACEGATE_SABOTAGE_RULES, 'utf8')) : BUILTIN;
 

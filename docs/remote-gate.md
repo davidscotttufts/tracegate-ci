@@ -719,6 +719,9 @@ never raise it.
 | Command | What it does |
 |---|---|
 | `tracegate remote run [--repo d] [--base sha] [--base-ref ref] [--max-min n] [--accept-out f] [--json]` | Gate the clean HEAD of `--repo`. Prints one JSON outcome. `--accept-out` writes the acceptance record (0600) for a caller that checks it before merging. |
+| `tracegate remote job <name> <file>… [--detach] [--json]` | Run a small configured job. See [Small jobs](#small-jobs) and [Detached jobs](#detached-jobs). |
+| `tracegate remote state --id i [--json]` | A detached job's state: `queued`, `running`, `passed`, `failed` or `unknown`. Exit 0 passed, 1 failed, 3 unknown, 4 queued or running (2 is a usage error). |
+| `tracegate remote wait --id i` | The detached job's waiter. `--detach` starts it; you do not run it yourself. |
 | `tracegate remote status [--id i]` | Without `--id`: the requests this machine sent (kept in `~/.cache/tracegate/remote/requests`). With it: the worker's journal state for that request. |
 | `tracegate remote fetch --id i [--out dir]` | Bring a finished job's gate log home, gzipped. A green run's log comes home by itself. |
 | `tracegate remote cancel --id i` | Ask the worker to cancel. The supervisor stops the processes and records the cleanup. |
@@ -758,6 +761,41 @@ npx tracegate remote job tests test/a.test.ts test/b.test.ts   # exit 0 passed, 
 - Only the base ref and the candidate are sent, so a command that reads other branches will not find
   them. The worker still runs one job at a time.
 - The worker holds `jobs` in its configuration, so provision it again after changing them.
+
+### Detached jobs
+
+`--detach` submits the job and returns as soon as the worker has it and was asked to start
+it. It prints the request id (with `--json`, the whole outcome: `verdict: "detached"`, `id`,
+`state`, `head`, `job`, `files`, `runner`, `waiter`) and exits 0.
+
+```sh
+id=$(npx tracegate remote job tests test/a.test.ts --detach)
+npx tracegate remote state --id "$id"    # exit 0 passed, 1 failed, 3 unknown, 4 queued/running
+```
+
+- **The result is written when the worker finishes,** even after the submitting process has
+  gone. `--detach` starts a small waiter in its own session. It reads the worker's journal every
+  `pollSec`, and when the job ends it writes
+  `~/.cache/tracegate/remote/detached/<id>.result.json` once, atomically: `state`, `head` (the
+  commit the job ran on), `minutes` (from submission to the end), `finishedAt`, `job`, and
+  `exitCode` for a failure. Its log is `<id>.log` beside it.
+- **No new protocol.** The worker already journals every job durably and answers `status` and
+  `fetch` for it after the submitter has gone. The waiter uses the same controls a waiting
+  submitter uses, and `passed` still needs this machine's validator to accept the fetched
+  artifacts.
+- **`remote state --id`** returns the written result if there is one. Otherwise it asks the
+  worker once and, if that read finds the job ended, writes the result itself. So a request
+  settles even if its waiter died or gave up. A read never starts a stopped host.
+- **A busy worker is a clean refusal:** a fallback with `"reason": "worker busy"` and
+  `"busy": true`, exit 3, after one round trip and no upload. Nothing retries; a caller on a
+  schedule skips this tick.
+- **Unknown is never success.** A worker that cannot be reached, a status or result that does
+  not read, a job cancelled or interrupted, the worker's own fault (exit 70 or 124), or
+  evidence this machine refuses: each is `unknown` with a reason, exit 3. An unknown from an
+  unreachable worker is not final, so a later read may still find the job finished. The waiter
+  gives up after 10 unreadable reads in a row, or after the job's `maxMin` plus 30 minutes,
+  and writes nothing.
+- Only small jobs detach. A gate (`remote run`) waits, because a train acts on its verdict.
 
 ## Merge train
 

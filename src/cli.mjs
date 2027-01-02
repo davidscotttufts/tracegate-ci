@@ -62,8 +62,10 @@ const USAGE = `usage: tracegate <command> [options]
                                        by compare-and-swap; pushing is opt-in; --remote-gate
                                        gates on the remote worker first, locally on a fallback
   remote  run [--repo d] [--base sha] [--base-ref ref] [--max-min n] [--accept-out f] [--json]
-          | job <name> <file>… (a small configured job; never a gate)
+          | job <name> <file>… [--detach] (a small configured job; never a gate)
+          | state --id i (a detached job: queued, running, passed, failed or unknown)
           | status [--id i] | fetch --id i [--out dir] | cancel --id i | payload [--out f.tgz]
+          | wait --id i (the detached job's waiter; --detach starts it)
           | worker | runner <id> | recover [--config worker.json] | install-worker --config f
           | provision-gce [--project p] [--zone z] [--instance i] [--client-key f.pub] [--yes]
                                        gate a clean commit on a Linux worker over SSH (pinned
