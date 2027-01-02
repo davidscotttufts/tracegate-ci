@@ -8,6 +8,7 @@
 //
 //   node test/sabotage.mjs            all witnesses
 //   node test/sabotage.mjs <id> ...   only these
+//   node test/sabotage.mjs --repeat N [<id> ...]   each witness N times; it counts only if red every time
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1201,6 +1202,16 @@ const WITNESSES = [
   ['glob-base-is-a-read', 'src/recorder.mjs',
     '        rec(base);\n', '',
     'recorder: a glob reads the directory it starts in', 'startup.mjs'],
+  // Paginate, with no per-PR calls (and one batched lookup of waits that aren't open).
+  ['drafts-suggest-only', 'src/drafts/fetch.mjs',
+    '  if (!ok) throw new ReadOnlyViolation(', '  if (false) throw new ReadOnlyViolation(',
+    'guard: refuses every write', 'drafts.mjs'],
+  ['drafts-unknown-page', 'src/drafts/fetch.mjs',
+    '  if (unknown.length) return { ok: false, prs: [], pages: pages.length, unknown };', '  if (false) return { ok: false, prs: [], pages: pages.length, unknown };',
+    'readPages: a page with errors is unknown, with no list', 'drafts.mjs'],
+  ['drafts-paginate', 'src/drafts/fetch.mjs',
+    "['api', 'graphql', '--paginate', ", "['api', 'graphql', ",
+    'fetch: over 200 PRs in one paginated call, with no partial page', 'drafts.mjs'],
 ];
 
 // A broken rule can make a check wait forever, and a test blocked in spawnSync
@@ -1234,7 +1245,11 @@ function runWitness(dir, script) {
   });
 }
 
-const only = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const ri = argv.indexOf('--repeat');
+const repeat = ri >= 0 ? Number(argv.splice(ri, 2)[1]) : 1;
+if (!Number.isInteger(repeat) || repeat < 1) { console.error('sabotage: --repeat takes a whole number >= 1'); process.exit(2); }
+const only = argv;
 // A witness whose check only runs on some platforms cannot be witnessed elsewhere:
 // the broker's slow-`ps` check is skipped on Linux, which reads /proc and never calls ps.
 const PLATFORM_ONLY = { 'ps-is-async': (p) => p !== 'linux' };
@@ -1251,6 +1266,7 @@ for (const [id, file, from, to, mustFail, script = 'selftest.mjs'] of todo) {
   fs.mkdirSync(path.join(dir, 'examples')); fs.copyFileSync(path.join(PKG, 'examples', 'preflight-signins.sh'), path.join(dir, 'examples', 'preflight-signins.sh')); // test/role.mjs runs it
   fs.copyFileSync(path.join(PKG, 'package.json'), path.join(dir, 'package.json'));
   fs.symlinkSync(path.join(PKG, 'node_modules'), path.join(dir, 'node_modules'));
+  fs.cpSync(path.join(PKG, 'docs'), path.join(dir, 'docs'), { recursive: true }); // test/drafts.mjs and test/fleet.mjs read their schemas there
   const f = path.join(dir, file);
   let text = fs.readFileSync(f, 'utf8');
   const froms = [from].flat(), tos = [to].flat();
@@ -1258,12 +1274,18 @@ for (const [id, file, from, to, mustFail, script = 'selftest.mjs'] of todo) {
   if (counts.some((n) => n !== 1)) { console.log(`  ✗ ${id}: a mutation anchor occurs ${JSON.stringify(counts)} times in ${file} (expected 1 each) — update the witness`); bad++; fs.rmSync(dir, { recursive: true, force: true }); continue; }
   froms.forEach((x, i) => { text = text.replace(x, () => tos[i]); });
   fs.writeFileSync(f, text);
-  const r = await runWitness(dir, script);
-  const failed = (r.stdout ?? '').split('\n').filter((l) => l.trimStart().startsWith('✗')).map((l) => l.trim().slice(2));
-  const hit = failed.some((l) => l.startsWith(mustFail));
-  const ok = r.status !== 0 && hit;
+  // Under --repeat the same mutation runs N times and must be red every time: a witness that is
+  // red only sometimes is not deterministic, and so witnesses nothing.
+  let ok = true; let failed = []; let r = null; let runs = 0;
+  while (ok && runs < repeat) {
+    runs++;
+    r = await runWitness(dir, script);
+    failed = (r.stdout ?? '').split('\n').filter((l) => l.trimStart().startsWith('✗')).map((l) => l.trim().slice(2));
+    ok = r.status !== 0 && failed.some((l) => l.startsWith(mustFail));
+  }
   if (!ok) bad++;
-  console.log(`  ${ok ? '✓' : '✗'} ${id.padEnd(24)} ${ok ? `red (${failed.length} check(s) failed, incl. "${mustFail}")` : `NOT witnessed: exit ${r.status}, failed: ${JSON.stringify(failed)}`}`);
+  const times = repeat > 1 ? (ok ? ` ${repeat}/${repeat} times` : ` on run ${runs} of ${repeat}`) : '';
+  console.log(`  ${ok ? '✓' : '✗'} ${id.padEnd(24)} ${ok ? `red${times} (${failed.length} check(s) failed, incl. "${mustFail}")` : `NOT witnessed${times}: exit ${r.status}, failed: ${JSON.stringify(failed)}`}`);
   fs.rmSync(dir, { recursive: true, force: true });
 }
 console.log(bad ? `\n== sabotage: ${bad} of ${todo.length} rules NOT witnessed ==` : `\n== sabotage: ${todo.length} of ${todo.length} rules witnessed red ==`);
