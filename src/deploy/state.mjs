@@ -95,6 +95,13 @@ export function rememberFailed(cfg, project, sha, code) {
   const all = read(cfg.stateDir, 'last-failed.json', {});
   write(cfg.stateDir, 'last-failed.json', { ...all, [project]: { sha, code, at: new Date().toISOString() } });
 }
+/** A deploy that stayed refused under load (field note 8): kept apart from failed tips, so it
+ * is not in the failure rate and never triggers the failed-tip rule. */
+export function lastLoad(cfg, project) { return read(cfg.stateDir, 'last-load.json', {})[project] ?? null; }
+export function rememberLoad(cfg, project, sha, code, attempts) {
+  const all = read(cfg.stateDir, 'last-load.json', {});
+  write(cfg.stateDir, 'last-load.json', { ...all, [project]: { sha, code, attempts, at: new Date().toISOString() } });
+}
 export function forgetFailed(cfg, project) {
   const all = read(cfg.stateDir, 'last-failed.json', {});
   if (!(project in all)) return;

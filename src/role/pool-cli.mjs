@@ -6,7 +6,7 @@
 // setting, and every change records the device and user that made it.
 import { EX, RoleError, guardStore, me, mutate, settings, storeOf } from './index.mjs';
 import {
-  ANY, DEFAULT_PROJECT, POOL_KEY, PoolError, clearTarget, isPending, mayDeploy, normalize, removeDevice, setDevice, setTarget, targetOf,
+  ANY, DEFAULT_PROJECT, POOL_KEY, PoolError, clearTarget, isPending, mayDeploy, normalize, removeDevice, setDevice, setSetting, setTarget, targetOf,
 } from './pool.mjs';
 
 export const DEPLOY_TARGETS_SCHEMA = 'tracegate.deploy-targets/v1';
@@ -70,7 +70,7 @@ export function snapshot(opts = {}) {
     devices, gateDevices: devices.filter((d) => d.status === 'active' && d.capabilities.includes('gate')).map((d) => d.name),
     deployDevices: devices.filter((d) => d.status === 'active' && d.capabilities.includes('deploy')).map((d) => d.name),
     pendingDevices: devices.filter((d) => d.status === 'pending').map((d) => d.name),
-    projects: rows, history: pool.history.slice(-20),
+    settings: pool.settings ?? {}, projects: rows, history: pool.history.slice(-20),
   };
 }
 
@@ -86,12 +86,20 @@ export function setPoolDevice(name, opts = {}) {
   if (!name || name === true) throw new RoleError(EX.USAGE, 'pool device set: name a device');
   return edit(opts, (pool, by, now) => setDevice(pool, String(name), opts, by, now));
 }
+export function setPoolSetting(name, value, opts = {}) {
+  if (!name || name === true) throw new RoleError(EX.USAGE, 'pool set: name a setting (peers)');
+  if (value !== null && (value === undefined || value === true)) throw new RoleError(EX.USAGE, `pool set ${name}: give a value`);
+  return edit(opts, (pool, by, now) => setSetting(pool, String(name), value === null ? null : String(value), opts, by, now));
+}
 export function removePoolDevice(name, opts = {}) {
   if (!name || name === true) throw new RoleError(EX.USAGE, 'pool device remove: name a device');
   return edit(opts, (pool, by, now) => removeDevice(pool, String(name), opts, by, now));
 }
 
 // ── printing ───────────────────────────────────────────────────────────────────
+export const PEERS_EQUAL_LINE = "every device acts within its own deploy authority; none waits for another device's answer; notes between devices are FYI";
+export const describePeers = (settings) => (settings?.peers === 'equal' ? `peers: equal — ${PEERS_EQUAL_LINE}` : 'peers: not set');
+
 function describeProject(p) {
   const target = p.rule === 'unrestricted' ? 'none set: any device not recorded without "deploy"'
     : p.rule === 'any' ? `any deploy-capable device (${p.devices.join(', ') || 'none yet'})` : p.devices.map((d, i) => (i === 0 ? `${d} (primary)` : d)).join(', ');
@@ -106,6 +114,7 @@ function describeProject(p) {
 export function print(snap, { json } = {}) {
   if (json) { console.log(JSON.stringify(snap, null, 2)); return; }
   console.log(`pool (${snap.store ?? '?'} store; this device: ${snap.host})`);
+  console.log(`  ${describePeers(snap.settings)}`);
   if (!snap.devices.length) console.log('  no devices recorded (`tracegate pool join --capabilities gate,deploy` on each machine)');
   for (const d of snap.devices) console.log(`  ${d.name.padEnd(24)} ${(d.capabilities.join(',') || 'none').padEnd(12)} ${d.status === 'pending' ? `PENDING since ${d.joinedAt} (\`tracegate pool approve ${d.name}\`) ` : ''}${d.kind ?? ''}${d.note ? `  ${d.note}` : ''}`);
   for (const p of snap.projects) console.log(`\n${describeProject(p)}`);

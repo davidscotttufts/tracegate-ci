@@ -23,19 +23,34 @@
 //      role is renewed while it runs. A stop signal or the time limit never kills the deploy
 //      mid-canary: it gets `stopGraceMin` to finish or roll back, and the role is released
 //      only after its whole process group has exited.
+// LIVE (field note 7, optional "live" in deploy.json), right after step 3 and before the
+// policy: a probe says which commit is live. The tip itself: "already-live", exit 0, and
+// nothing else happens (no role, no approval used, no install). A live commit that is an
+// ancestor of the tip with NO difference over the declared "deployable" paths: the "stamp"
+// command moves the live stamp, under the role (policy, approval and role check as for any
+// deploy), instead of a full cycle; verdict "stamped". Anything else, or a probe that fails:
+// a full deploy, as without the block. Only a run with no arguments takes either shortcut.
+//
+// LOAD REFUSALS (field note 8, optional "retry" in deploy.json): a command that exits with
+// one of retry.exitCodes, or fails with an output line matching retry.patterns, was refused
+// under load: nothing is wrong with the commit. It is re-run up to retry.max times,
+// retry.waitSec apart, under the same role (renewed throughout), with a role check before
+// each re-run. It is never re-run once an output line matched retry.noRetryAfter. One that
+// stays refused ends as "load-refused": recorded apart from failed tips (last-load.json),
+// so it is not in the failure rate and a request for it stays retryable.
 // Start and end go to the release bus (advisory). Exit: the deploy command's own code, or
 // one of DEPLOY_EX below when it never ran.
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as busApi from '../bus.mjs';
 import { groupSpawnOptions, shellBin, stopTree, treeAlive } from '../shell.mjs';
-import { EX, RoleError, claim, guardStore, parseTtl, release, renew, settings, storeOf } from '../role/index.mjs';
+import { EX, RoleError, check as roleCheck, claim, guardStore, parseTtl, release, renew, settings, storeOf } from '../role/index.mjs';
 import { ADMIT_NAMESPACE, POOL_KEY, admittedCapabilities, deviceOf, isPending, normalize as normalizePool } from '../role/pool.mjs';
 import { applyMachineEnv, checkArgs, loadDeployConfig } from './config.mjs';
 import { effectiveTrust } from './github-signers.mjs';
 import { approvalState, consumeApproval, readApprovals, readPolicy, trustFor } from './policy.mjs';
 import { verify } from './sign.mjs';
-import { STATE_EXIT, deviceMode, lastDeployed, lastFailed, poolJoined, rememberDeployed, rememberFailed, rememberUsedApproval, stateProblem, usedApprovals } from './state.mjs';
+import { STATE_EXIT, deviceMode, lastDeployed, lastFailed, poolJoined, rememberDeployed, rememberFailed, rememberLoad, rememberUsedApproval, stateProblem, usedApprovals } from './state.mjs';
 
 export const DEPLOY_EX = Object.freeze({ OK: 0, USAGE: 2, HELD: EX.HELD, FENCED: EX.FENCED, STORE: EX.STORE, NOT_TARGET: EX.NOT_TARGET,
   POLICY_OFF: 8, NOT_APPROVED: 9, NOT_TIP: 10, NOT_DEPLOY_DEVICE: 11, CHECKOUT: 12, STATE: STATE_EXIT, STOPPED: 14, FAILED_BEFORE: 15, TIMEOUT: 124 });
@@ -66,6 +81,39 @@ export function fetchTip(p) {
   const tip = git(p.checkout, ['rev-parse', '--verify', `refs/remotes/${p.remote}/${p.base}^{commit}`]);
   if (!SHA.test(tip)) throw Object.assign(new Error(`no tip for ${p.remote}/${p.base}`), { deploy: DEPLOY_EX.CHECKOUT });
   return tip;
+}
+
+const LIVE_SHA = /^[0-9a-f]{7,40}$/;
+const gitOk = (dir, args) => spawnSync('git', ['-C', dir, '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8', timeout: 5 * 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).status === 0;
+
+/** Which commit is live, by the project's probe: { ok, raw, sha (full, or null when this
+ * checkout does not have it), why }. Never throws. */
+export function probeLive(p, { env = process.env } = {}) {
+  if (!p.live) return { ok: false, why: 'no live probe configured' };
+  const r = spawnSync('/bin/sh', ['-c', p.live.probe.run], { cwd: `${p.checkout}/${p.live.probe.cwd}`, encoding: 'utf8',
+    timeout: p.live.timeoutSec * 1000, env: { ...env, ...p.env, TRACEGATE_DEPLOY_PROJECT: p.name } });
+  if (r.error) return { ok: false, why: `the live probe did not finish (${r.error.code === 'ETIMEDOUT' ? `over ${p.live.timeoutSec} s` : r.error.message})` };
+  if (r.status !== 0) return { ok: false, why: `the live probe exited ${r.status}` };
+  const raw = String(r.stdout ?? '').trim().split('\n').pop()?.trim().toLowerCase() ?? '';
+  if (!LIVE_SHA.test(raw)) return { ok: false, why: 'the live probe printed no commit (7 to 40 hex digits) on its last line' };
+  const full = git(p.checkout, ['rev-parse', '--verify', '-q', `${raw}^{commit}`], { allowFail: true });
+  return { ok: true, raw, sha: SHA.test(full) ? full : null, why: `live is ${raw.slice(0, 12)}` };
+}
+
+/** What a live probe means for deploying `tip`: { action: 'already-live'|'stamp'|'deploy', why }. */
+export function liveDecision(p, tip, probe) {
+  const t = tip.slice(0, 12);
+  if (!probe.ok) return { action: 'deploy', why: `${probe.why}: deploying in full` };
+  if (probe.sha === tip) return { action: 'already-live', why: `${t} is already live: nothing to do` };
+  if (!probe.sha) return { action: 'deploy', why: `the live commit ${probe.raw} is not in this checkout's history: deploying in full` };
+  const l = probe.sha.slice(0, 12);
+  if (!p.live.deployable) return { action: 'deploy', why: `live is ${l}, not ${t}, and no "deployable" paths are declared: deploying in full` };
+  if (!gitOk(p.checkout, ['merge-base', '--is-ancestor', probe.sha, tip])) return { action: 'deploy', why: `the live commit ${l} is not an ancestor of ${t}: deploying in full` };
+  // An empty diff over every deployable path: what a deploy would ship is byte-identical.
+  const same = gitOk(p.checkout, ['diff', '--quiet', probe.sha, tip, '--', ...p.live.deployable.map((d) => `:(glob)${d}`)]);
+  if (!same) return { action: 'deploy', why: `deployable paths changed between the live ${l} and ${t}: deploying in full` };
+  if (!p.live.stamp) return { action: 'deploy', why: `no deployable path changed since the live ${l}, but no "stamp" command is configured: deploying in full` };
+  return { action: 'stamp', why: `no deployable path changed since the live ${l}: moving the stamp to ${t} instead of a full deploy` };
 }
 
 /** May this device deploy at all? Only when the pool registers it with `deploy` and
@@ -123,15 +171,51 @@ function runStep({ run, cwd }, { dir, env, log, untilMs, current }) {
   });
 }
 
+const TAIL_LINES = 200;
+/** Pass a child's output through to ours, keeping its last TAIL_LINES lines in `tail`. */
+function keepTail(child, tail) {
+  for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+    let part = '';
+    from.on('data', (b) => {
+      to.write(b);
+      const lines = (part + b.toString('utf8')).split('\n');
+      part = lines.pop();
+      tail.push(...lines);
+      if (tail.length > TAIL_LINES) tail.splice(0, tail.length - TAIL_LINES);
+    });
+    from.on('end', () => { if (part) tail.push(part); });
+  }
+}
+
+/** Was this outcome a load refusal? The reason, or null (a success, a product failure, or a
+ * run past a point of no return). Pure. */
+export function loadRefusal(retry, code, tail = []) {
+  if (!retry || code === 0) return null;
+  if (retry.noRetryAfter.some((re) => tail.some((l) => re.test(l)))) return null;
+  if (retry.exitCodes.includes(code)) return `exit ${code}`;
+  const hit = retry.patterns.find((re) => tail.some((l) => re.test(l)));
+  return hit ? `output matched /${hit.source}/` : null;
+}
+
+/** Wait `ms`, or less if a stop signal comes: resolves true when stopped. */
+const waitOrStop = (ms) => new Promise((resolve) => {
+  const on = () => done(true);
+  const t = setTimeout(() => done(false), ms);
+  function done(stopped) { clearTimeout(t); process.off('SIGTERM', on); process.off('SIGINT', on); resolve(stopped); }
+  process.on('SIGTERM', on); process.on('SIGINT', on);
+});
+
 /** Run the deploy command in its OWN process group. A stop signal to this process, or the
  * time limit, starts a grace period instead of a kill: the deploy (mid-canary, perhaps) may
  * finish or roll back. Only when the grace runs out is the group stopped. Resolves once the
  * whole group has exited, never earlier, so the caller releases the role only then. */
-export function runCommand({ run, cwd }, { dir, env, args = [], maxMs, graceMs, log }) {
+export function runCommand({ run, cwd }, { dir, env, args = [], maxMs, graceMs, log, tail = null }) {
   log(`▶ ${run}${args.length ? ` ${args.join(' ')}` : ''} (in ${cwd})`);
   return new Promise((resolve) => {
     // The arguments follow the command as separate words ("$@"), never as shell text.
-    const child = spawn(shellBin(), ['-c', `${run} "$@"`, 'sh', ...args], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', 'inherit', 'inherit'], ...groupSpawnOptions() });
+    // With `tail` (an array), the output is passed through AND its last lines kept there.
+    const child = spawn(shellBin(), ['-c', `${run} "$@"`, 'sh', ...args], { cwd: `${dir}/${cwd}`, env, stdio: ['ignore', tail ? 'pipe' : 'inherit', tail ? 'pipe' : 'inherit'], ...groupSpawnOptions() });
+    if (tail) keepTail(child, tail);
     let graceTimer = null; let hardTimer = null; let killed = false;
     const groupAlive = () => treeAlive(child.pid);
     const killGroup = (sig) => stopTree(child.pid, { hard: sig === 'SIGKILL' });
@@ -188,6 +272,15 @@ export async function runDeploy(name, opts = {}) {
   try { tip = fetchTip(p); } catch (e) { return out('refused', e.deploy ?? DEPLOY_EX.CHECKOUT, { why: e.message }); }
   if (opts.sha && opts.sha !== tip) return out('refused', DEPLOY_EX.NOT_TIP, { commit: opts.sha, why: `refusing: ${opts.sha} is not the tip of ${p.remote}/${p.base} (${tip})` });
   if (opts.skipUnchanged && lastDeployed(cfg, name)?.sha === tip) return out('unchanged', DEPLOY_EX.OK, { commit: tip, why: `${tip.slice(0, 12)} is already the last deploy of ${name} here` });
+  // Field note 7: a commit that is already live costs nothing (see the header).
+  let stampFrom = null;
+  if (p.live && args.length === 0) {
+    const probe = probeLive(p);
+    const d = liveDecision(p, tip, probe);
+    log(`live: ${d.why}`);
+    if (d.action === 'already-live') return out('already-live', DEPLOY_EX.OK, { commit: tip, live: probe.sha, why: d.why });
+    if (d.action === 'stamp') stampFrom = probe.sha;
+  }
   // A tip whose deploy failed here is not retried on request: a person runs `deploy run` by
   // hand (which tries it again), or a newer tip arrives.
   const failedHere = opts.skipUnchanged ? lastFailed(cfg, name) : null;
@@ -249,6 +342,14 @@ export async function runDeploy(name, opts = {}) {
     OPENWOP_DEPLOY_ROLE: role, TRACEGATE_DEPLOY_PROJECT: name, TRACEGATE_DEPLOY_COMMIT: tip,
     // A hand run keeps whatever the person's own environment says; only the listener sets it.
     ...(opts.unattended ? { [UNATTENDED_ENV]: '1' } : {}) };
+  // The stamp instead of a full deploy (field note 7): under the role, checked right before.
+  if (stampFrom) {
+    try { roleCheck(role, { epoch }); } catch (e) { return finish(out('refused', e.exitCode ?? DEPLOY_EX.FENCED, { commit: tip, epoch, why: e.message })); }
+    const code = await runCommand(p.live.stamp, { dir: p.checkout, env: { ...env, TRACEGATE_LIVE_COMMIT: stampFrom }, maxMs: 10 * 60_000, graceMs: 5 * 60_000, log });
+    if (code !== 0) return finish(out('failed', code, { commit: tip, epoch, phase: 'stamp', why: `the stamp command exited ${code}; nothing recorded` }));
+    try { rememberDeployed(cfg, name, tip); } catch (e) { log(`could not record the outcome: ${e.message}`); }
+    return finish(out('stamped', DEPLOY_EX.OK, { commit: tip, epoch, live: stampFrom, why: `no deployable path changed since ${stampFrom.slice(0, 12)}: the stamp moved to ${tip.slice(0, 12)}` }));
+  }
   try {
     git(p.checkout, ['checkout', '--quiet', '--force', '--detach', tip]);
     git(p.checkout, ['clean', '-ffdxq', ...p.keep.flatMap((k) => ['-e', k])]);
@@ -288,11 +389,27 @@ export async function runDeploy(name, opts = {}) {
   const heartbeat = setInterval(() => {
     try { renew(role, { epoch }); } catch (e) { log(`lost ${role}: ${e.message} (the deploy's own role check stops it before the traffic shift)`); }
   }, every);
-  let code;
+  let code; let load = null; let attempts = 0; let fenced = null;
+  const rt = p.retry;
   try {
-    code = await runCommand(p.command, { dir: p.checkout, env, args, maxMs: Math.round(p.maxMin * 60_000), graceMs: Math.round(p.stopGraceMin * 60_000), log });
+    for (;;) {
+      attempts += 1;
+      const tail = rt && (rt.patterns.length || rt.noRetryAfter.length) ? [] : null;
+      code = await runCommand(p.command, { dir: p.checkout, env, args, maxMs: Math.round(p.maxMin * 60_000), graceMs: Math.round(p.stopGraceMin * 60_000), log, tail });
+      load = loadRefusal(rt, code, tail ?? []);
+      if (!load || attempts > rt.max) break;
+      log(`${name} ${tip.slice(0, 12)}: refused under load (${load}); re-running in ${rt.waitSec} s (run ${attempts + 1} of ${rt.max + 1})`);
+      if (await waitOrStop(rt.waitSec * 1000)) { log('a stop signal came while waiting to re-run: not re-running'); break; }
+      // The role may have moved while this device waited: never re-run without it.
+      try { roleCheck(role, { epoch }); } catch (e) { fenced = e; break; }
+    }
   } finally { clearInterval(heartbeat); }
-  log(`${name} ${tip.slice(0, 12)}: deploy exit ${code}`);
+  log(`${name} ${tip.slice(0, 12)}: deploy exit ${code}${attempts > 1 ? ` after ${attempts} runs` : ''}`);
+  if (fenced) return finish(out('refused', fenced.exitCode ?? DEPLOY_EX.FENCED, { commit: tip, epoch, attempts, class: 'load', why: `refused under load (${load}), and before re-running: ${fenced.message}` }));
+  if (load && code !== REFUSED_FOR_NOW) {
+    try { if (args.length === 0) rememberLoad(cfg, name, tip, code, attempts); } catch (e) { log(`could not record the outcome: ${e.message}`); }
+    return finish(out('load-refused', code, { commit: tip, epoch, attempts, class: 'load', why: `refused under load (${load}) ${attempts} time(s): nothing wrong with the commit, not a failed tip; try again` }));
+  }
   // A preflight or partial deploy (any argument) is not "this tip is deployed".
   if (code === REFUSED_FOR_NOW) {
     return finish(out('retry-later', code, { commit: tip, epoch, why: `the deploy refused for now (exit ${REFUSED_FOR_NOW}: the bus is away, or the same-target wait hit its cap); nothing deployed, try again` }));
@@ -300,5 +417,5 @@ export async function runDeploy(name, opts = {}) {
   if (args.length === 0) {
     try { if (code === 0) rememberDeployed(cfg, name, tip); else rememberFailed(cfg, name, tip, code); } catch (e) { log(`could not record the outcome: ${e.message}`); }
   }
-  return finish(out(code === 0 ? 'deployed' : 'failed', code, { commit: tip, epoch }));
+  return finish(out(code === 0 ? 'deployed' : 'failed', code, { commit: tip, epoch, ...(attempts > 1 ? { attempts } : {}), ...(code === 0 ? {} : { class: 'product' }) }));
 }
