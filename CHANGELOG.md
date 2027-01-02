@@ -23,6 +23,10 @@
   listener presence, or an outside presence location) and marks a host `QUIET` when it holds a live
   lease or runs a listener but has written nothing for 15 minutes. `deploy listen` writes
   `presence/<device>.json` at most every 5 minutes.
+- **Size at enqueue.** `train add` measures a PR's files and patch bytes against its target's
+  merge base. Over `train.maxFiles` (150) or `train.maxDiffBytes` (1 MB) it warns with a split by
+  directory and marks the queue row `oversize`; with `"oversize": "refuse"` it keeps the PR out
+  unless `--allow-large "<why>"`, which is recorded. The `train_add` tool returns the size too.
 
 ## 0.18.0 (2027-01-01)
 

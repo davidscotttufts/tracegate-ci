@@ -54,7 +54,7 @@ const USAGE = `usage: tracegate <command> [options]
   conductor train --lane <l> --pr <id>=<ref> … [--base ref]
           | outcome --id <advice> [--red a,b] [--combination] | score
                                        fail-first order score, and train-composition advice
-  train   add --pr <id>=<ref> [--target main] | drop --pr <id> | status [--json]
+  train   add --pr <id>=<ref> [--target main] [--allow-large "<why>"] | drop --pr <id> | status [--json]
           | run [--target main] [--lane l] [--gate "<cmd>"] [--tokens n] [--no-lease] [--push]
                 [--remote origin] [--remote-gate] [--no-verdict] [--json] [--quiet]
                                        local merge train: each batch is gated as its exact
