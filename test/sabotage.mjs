@@ -1202,16 +1202,35 @@ const WITNESSES = [
   ['glob-base-is-a-read', 'src/recorder.mjs',
     '        rec(base);\n', '',
     'recorder: a glob reads the directory it starts in', 'startup.mjs'],
-  // Paginate, with no per-PR calls (and one batched lookup of waits that aren't open).
+  // The drafts report (docs/design/drafts.md, test/drafts.mjs): one witness per rule it implements.
+  // Suggest only: every command goes through a guard that admits only reads.
   ['drafts-suggest-only', 'src/drafts/fetch.mjs',
     '  if (!ok) throw new ReadOnlyViolation(', '  if (false) throw new ReadOnlyViolation(',
     'guard: refuses every write', 'drafts.mjs'],
+  // Before suggesting "merge main", name the results the merge would void.
+  ['drafts-names-lost-results', 'src/drafts/report.mjs',
+    '    const v = d.voids;\n', '    const v = { statuses: [], approvals: [], precheck: [] };\n',
+    'merge main names the statuses, approvals and pre-check it would void', 'drafts.mjs'],
+  // Conflicts come from merge-tree, never from GitHub's mergeable.
+  ['drafts-merge-tree-not-mergeable', 'src/drafts/report.mjs',
+    '    else merge = trialMerge(dir, baseOid, p.headRefOid, { version, timeoutMs: gitMs });',
+    "    else merge = p.mergeable === 'CONFLICTING' ? { state: 'conflict', files: ['(per GitHub)'] } : { state: 'clean' };",
+    'merge main: #13 conflicts by merge-tree', 'drafts.mjs'],
+  // Unknown is never fine: an unreadable rollup, and a page with errors.
+  ['drafts-unknown-rollup', 'src/drafts/report.mjs',
+    "  if (!r?.readable) return { state: 'unknown', on: null,", "  if (!r?.readable) return { state: 'none', on: 'head',",
+    'an unreadable rollup makes the draft ask the owner and the report exit 2', 'drafts.mjs'],
   ['drafts-unknown-page', 'src/drafts/fetch.mjs',
     '  if (unknown.length) return { ok: false, prs: [], pages: pages.length, unknown };', '  if (false) return { ok: false, prs: [], pages: pages.length, unknown };',
     'readPages: a page with errors is unknown, with no list', 'drafts.mjs'],
+  // PR text is data: printed escaped, parsed only by fixed patterns.
+  ['drafts-text-printed-escaped', 'src/drafts/report.mjs',
+    '${esc(d.title, 50)}', '${d.title}',
+    'a title with terminal escapes is printed escaped', 'drafts.mjs'],
   ['drafts-text-fixed-patterns', 'src/drafts/deps.mjs',
     'if (OWNER.test(v)) owner = v; else', 'if (true) owner = v; else',
     'block: an owner line that is not a plain name is malformed', 'drafts.mjs'],
+  // Paginate, with no per-PR calls (and one batched lookup of waits that aren't open).
   ['drafts-paginate', 'src/drafts/fetch.mjs',
     "['api', 'graphql', '--paginate', ", "['api', 'graphql', ",
     'fetch: over 200 PRs in one paginated call, with no partial page', 'drafts.mjs'],

@@ -118,6 +118,7 @@ counts, so one flaky file cannot keep a lane in full runs ([Full runs](docs/guid
 | `tracegate pr` | The per-PR bar: run what a branch can affect, and post `local/pr-bar` on its head. |
 | `tracegate train` | Gate a queue of branches and land the green ones. |
 | `tracegate land-all` | Land every open PR as one batch: one integration branch, one gate, one PR, one deploy, then the next batch. |
+| `tracegate drafts` | A read-only report on open drafts: one next action each and the blockers ranked. It only suggests. |
 | `tracegate daemon` | Run full lanes at night and pre-test queued branches. |
 | `tracegate prune` | Keep the ledger's cache bounded. `--dry-run` shows what would go. Never touches the logs. |
 | `tracegate bus` | See what another machine is gating or deploying. |

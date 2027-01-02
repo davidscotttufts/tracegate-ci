@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **`tracegate drafts`: a read-only report on open drafts.** Land-all, the train and the daemon
+  never look at a draft; this gives each one a next action (`ask the owner`, `close`, `waiting
+  on`, `merge main`, `run checks`, `ready for review`) and ranks the PRs that block the most
+  drafts. It reads the open PRs in one paginated GraphQL query (no fixed limit, no call per PR)
+  and their heads in one `git fetch`. Conflicts come from `git merge-tree`, never from GitHub's
+  `mergeable`. A draft is contained in another PR only by ancestry or `git cherry`. "Merge main"
+  names the statuses, approvals and pre-checks a merge would void. PR bodies may carry a
+  `Tracegate-Waits-For:` / `Tracegate-Owner:` / `Tracegate-Draft-Reason:` block; older prose is an
+  unconfirmed hint, and cycles are reported with their path. Anything unreadable is `unknown`
+  (exit 2), and a failed page prints no list. It only suggests: every command goes through a
+  guard that admits only reads. `--json` follows `docs/drafts.schema.json`. See
+  [docs/drafts.md](docs/drafts.md).
+
 - **The bus in a git remote.** `"bus": "git+<remote>[#<prefix>]"` keeps the bus as refs under
   `refs/tracegate/bus`, so collaborators who can push to a repository share it with no cloud
   account. The state is written by compare-and-swap (`--force-with-lease`), each event is a

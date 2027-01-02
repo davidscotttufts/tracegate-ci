@@ -262,6 +262,7 @@ export function ctx() {
     prune: cfg.prune ?? null, // `tracegate prune` reads it (src/prune.mjs)
     broker: cfg.broker ?? null, // the broker reads it (src/broker/paths.mjs)
     landAll: cfg.landAll ?? null, // `tracegate land-all` reads it (src/landall.mjs)
+    drafts: cfg.drafts ?? null, // `tracegate drafts` reads it (src/drafts/report.mjs)
     remote: cfg.remote ?? null, // `tracegate remote` and `train run --remote-gate` read it (src/remote-config.mjs)
     train: cfg.train ?? null, // `train add` reads its size limits (src/train.mjs sizeCheck)
     red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}),

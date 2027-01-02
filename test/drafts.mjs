@@ -297,6 +297,126 @@ const originRefs = () => sh(R.origin, 'for-each-ref', '--format=%(refname) %(obj
   check('containment: never the base of a stack (the PR stacked on it contains it by construction)', M.findContainer(R.host, stackBase, [stackBase, stacked], mb, range, { present: () => true }) === null);
 }
 
+// ── the command ─────────────────────────────────────────────────────────────
+console.log('the command');
+// A small validator for the keywords docs/drafts.schema.json uses (type, const, enum, required,
+// properties, items, oneOf, $ref), as test/fleet.mjs does, so the test needs no dependency.
+const SCHEMA = JSON.parse(fs.readFileSync(path.join(TOOL, 'docs', 'drafts.schema.json'), 'utf8'));
+function validate(x, sc, at = '$', errs = []) {
+  if (sc.$ref) sc = sc.$ref.split('/').slice(1).reduce((o, k) => o[k], SCHEMA);
+  if (sc.oneOf) { const ok = sc.oneOf.filter((o) => !validate(x, o, at, []).length); if (ok.length !== 1) errs.push(`${at}: matches ${ok.length} of oneOf`); return errs; }
+  const t = x === null ? 'null' : Array.isArray(x) ? 'array' : Number.isInteger(x) ? 'integer' : typeof x;
+  const types = [].concat(sc.type ?? []);
+  if (types.length && !types.includes(t) && !(t === 'integer' && types.includes('number'))) { errs.push(`${at}: ${t}, wanted ${types}`); return errs; }
+  if ('const' in sc && x !== sc.const) errs.push(`${at}: not ${sc.const}`);
+  if (sc.enum && !sc.enum.includes(x)) errs.push(`${at}: ${x} not in enum`);
+  if (t === 'object') {
+    for (const k of sc.required ?? []) if (!(k in x)) errs.push(`${at}: missing ${k}`);
+    for (const [k, v] of Object.entries(sc.properties ?? {})) if (k in x) validate(x[k], v, `${at}.${k}`, errs);
+  }
+  if (t === 'array' && sc.items) x.forEach((y, i) => validate(y, sc.items, `${at}[${i}]`, errs));
+  return errs;
+}
+
+{
+  setState(R, BASE_STATE);
+  // A pre-check row for #13's exact (head, base), as the pre-check piece would write it.
+  const ledger = path.join(R.host, '.git', 'tracegate'); fs.mkdirSync(ledger, { recursive: true });
+  fs.writeFileSync(path.join(ledger, 'precheck-testhost.tsv'), `at\thead\tbase\tjob\tverdict\tminutes\tnote\n${new Date().toISOString()}\t${sh(R.origin, 'rev-parse', 'refs/heads/feat/conf')}\t${sh(R.origin, 'rev-parse', 'refs/heads/main')}\tdrafts-check\tpassed\t3\t\n`);
+  const refs0 = originRefs();
+  const r = drafts(R, ['--repo', 'acme/widgets', '--json']);
+  const j = r.json;
+  const by = new Map((j?.drafts ?? []).map((d) => [d.number, d]));
+  const act = (n) => by.get(n)?.next?.action;
+  check('a complete report exits 0', r.code === 0 && j?.complete === true, `${r.code} ${JSON.stringify(j?.unknown)} ${r.err}`);
+  check('only drafts are listed by default', by.size === 15 && !by.has(2) && !by.has(7), [...by.keys()].join());
+  check('close: a draft contained in another PR (ancestry), naming it', act(1) === 'close' && by.get(1).next.pr === 2 && /gh pr close 1/.test(by.get(1).next.command), JSON.stringify(by.get(1)?.next));
+  check('close: a draft patch-contained (git cherry) in another', act(3) === 'close' && by.get(3).next.pr === 4);
+  check('waiting on: a chain names the nearest open PR by the longest chain', act(5) === 'waiting on' && by.get(5).next.pr === 6 && /#6 → #7/.test(by.get(5).next.detail) && act(6) === 'waiting on' && by.get(6).next.pr === 7, JSON.stringify(by.get(5)?.next));
+  check('waiting on: a prose hint is unconfirmed, and the draft is never "ready"', act(8) === 'waiting on' && /unconfirmed/.test(by.get(8).next.detail), JSON.stringify(by.get(8)?.next));
+  check('ask the owner: every draft in a wait cycle, with its path', act(9) === 'ask the owner' && act(10) === 'ask the owner' && /#9 → #10 → #9/.test(by.get(9).next.detail) && j.cycles.length === 1, JSON.stringify(by.get(9)?.next));
+  check('a wait on a merged PR is satisfied and listed as stale', act(11) === 'ready for review' && /drop the stale wait on #50/.test(by.get(11).next.detail) && j.staleWaits.some((w) => w.pr === 11 && w.on === 50), JSON.stringify(by.get(11)?.next));
+  check('ask the owner: a wait on a PR closed unmerged', act(12) === 'ask the owner' && /#51, which was closed unmerged/.test(by.get(12).next.detail));
+  check('waits on merged or closed PRs are resolved in ONE batched query', ghCalls(R).filter((a) => a.some((x) => x.includes('issueOrPullRequest'))).length === 1, JSON.stringify(ghCalls(R).map((a) => a.slice(0, 3))));
+  const d13 = by.get(13);
+  check('merge main: #13 conflicts by merge-tree (GitHub says MERGEABLE): merge main naming a.txt', act(13) === 'merge main' && /in a\.txt/.test(d13.next.detail) && d13.merge.github === 'MERGEABLE', JSON.stringify(d13?.merge));
+  check('merge main names the statuses, approvals and pre-check it would void', /ci\/unit \(SUCCESS\)/.test(d13?.next.detail) && /ci\/lint/.test(d13?.next.detail) && /approvals: reviewer-b; pre-check: drafts-check \(passed\)/.test(d13?.next.detail)
+    && d13.next.voids.statuses.length === 2 && d13.next.voids.approvals.join() === 'reviewer-b', JSON.stringify(d13?.next));
+  check('GitHub\'s CONFLICTING on a clean merge makes no decision (shown beside ours)', act(14) === 'run checks' && by.get(14).merge.state === 'clean' && by.get(14).merge.github === 'CONFLICTING');
+  check('a rollup for an older head is "none on this head": run checks', act(15) === 'run checks' && by.get(15).checks.on === 'older-head' && /older head/.test(by.get(15).next.detail), JSON.stringify(by.get(15)?.checks));
+  check('ask the owner: no push for drafts.staleDays', act(17) === 'ask the owner' && /no push for 30 days/.test(by.get(17).next.detail), JSON.stringify(by.get(17)?.next));
+  check('ready for review: checks passed on this head and it waits for nothing', act(4) === 'ready for review' && /gh pr ready 4/.test(by.get(4).next.command));
+  check('owner: Tracegate-Owner, else the author', by.get(6).owner === 'session-7' && by.get(6).ownerFrom === 'block' && by.get(5).owner === 'dev-a' && by.get(18).owner === 'dev-e');
+  check('the drafts are sorted by next action, then age', j.drafts.map((d) => ACTIONS_IDX(d.next.action)).every((v, i, a) => !i || a[i - 1] <= v));
+  check('blockers ranked: confirmed count, then hints', j.blockers[0]?.pr === 7 && j.blockers[0].confirmed === 3 && j.blockers[0].hints === 1 && j.blockers[1]?.pr === 6, JSON.stringify(j.blockers));
+  check('--json matches docs/drafts.schema.json', j && !validate(j, SCHEMA).length, validate(j ?? {}, SCHEMA).slice(0, 5).join('; '));
+  check('the schema names every next action the code can give', SCHEMA.$defs.next.properties.action.enum.join('|') === 'ask the owner|close|waiting on|merge main|run checks|ready for review');
+  check('suggest only: every gh call was a read, and origin\'s refs did not move', ghCalls(R).every((a) => (a[0] === 'api' && a[1] === 'graphql') || (a[0] === 'repo' && a[1] === 'view')) && originRefs() === refs0);
+  check('paginate with no per-PR calls: one paginated query for the list', ghCalls(R).filter((a) => a.some((x) => x.includes('pullRequests('))).length === 1 && ghCalls(R).some((a) => a.includes('--paginate')) && ghCalls(R).length === 2, JSON.stringify(ghCalls(R).map((a) => a.slice(0, 3))));
+
+  const e = by.get(18);
+  check('PR text is data: malformed block lines are reported, the valid wait is kept', act(18) === 'waiting on' && e.next.pr === 7 && j.malformed.some((m) => m.pr === 18 && m.lines.some((l) => l.includes('$(touch'))));
+  check('PR text is data: nothing in it was run', !fs.existsSync(path.join(R.host, 'PWNED')) && !fs.existsSync(path.join(R.host, 'PWNED2')) && !fs.existsSync(path.join(TOOL, 'PWNED')));
+
+  const t = drafts(R, ['--repo', 'acme/widgets']);
+  check('the table: every draft, its next action and the blockers', t.code === 0 && /#13 .*merge main/.test(t.out) && /blockers/.test(t.out) && /#7 +frees 3 \(\+1 unconfirmed\)/.test(t.out) && /stale wait on #50 \(merged\)/.test(t.out), t.out);
+  check('a title with terminal escapes is printed escaped', !t.out.includes('\u001b') && !t.out.includes('‮') && t.out.includes('\\x1b[2J') && t.out.includes('\\u{202e}'), JSON.stringify(t.out.split('\n').find((l) => l.includes('#18'))));
+  check('the table shows what a person would run, and GitHub\'s mergeable only where it disagrees', /a person would run: gh pr close 1 /.test(t.out) && /mergeable says CONFLICTING; merge-tree says clean/.test(t.out) && (t.out.match(/mergeable says/g) ?? []).length === 2);
+
+  const inc = drafts(R, ['--repo', 'acme/widgets', '--json', '--include-ready']);
+  check('--include-ready lists the ready PRs too', inc.json?.drafts.some((d) => d.number === 7 && d.isDraft === false) && inc.json.counts.listed === 17);
+  const own = drafts(R, ['--repo', 'acme/widgets', '--json', '--owner', 'session-7']);
+  check('--owner lists only that owner\'s drafts', own.json?.drafts.map((d) => d.number).join() === '6');
+  const rv = drafts(R, ['--json']);
+  check('without --repo it asks gh repo view once', rv.code === 0 && rv.json?.repo === 'acme/widgets' && ghCalls(R).filter((a) => a[0] === 'repo').length === 1);
+}
+
+// ── unknown is never fine ───────────────────────────────────────────────────
+console.log('unknown');
+{
+  setState(R, { ...BASE_STATE, failPage: 1 });
+  const fp = drafts(R, ['--repo', 'acme/widgets', '--json']);
+  check('a failed page makes the report unknown (exit 2), not a partial list', fp.code === 2 && fp.json?.complete === false && fp.json.drafts.length === 0 && /502/.test(fp.json.unknown.join()), `${fp.code} ${fp.out.slice(0, 300)}`);
+  check('...and the unknown report still matches the schema', fp.json && !validate(fp.json, SCHEMA).length, validate(fp.json ?? {}, SCHEMA).join('; '));
+  const ft = drafts(R, ['--repo', 'acme/widgets']);
+  check('...and the table says no list is printed', ft.code === 2 && /UNKNOWN/.test(ft.out) && /no list is printed/.test(ft.out) && !/#13/.test(ft.out), ft.out);
+
+  setState(R, { ...BASE_STATE, errorsPage: 1 });
+  const ep = drafts(R, ['--repo', 'acme/widgets', '--json']);
+  check('a page with errors makes the report unknown', ep.code === 2 && ep.json?.drafts.length === 0 && /errors/.test(ep.json.unknown.join()), `${ep.code} ${JSON.stringify(ep.json?.unknown)}`);
+
+  setState(R, { ...BASE_STATE, sleep: 4 });
+  const to = drafts(R, ['--repo', 'acme/widgets', '--json'], { config: { drafts: { fetchTimeoutS: 1 } } });
+  check('a timed-out query is unknown', to.code === 2 && /timed out after 1 s/.test(to.json?.unknown.join()), `${to.code} ${JSON.stringify(to.json?.unknown)}`);
+
+  setState(R, { ...BASE_STATE, prs: PRS.map((p) => (p.number === 4 ? { ...p, rollupOn: 'unreadable' } : p)) });
+  const ur = drafts(R, ['--repo', 'acme/widgets', '--json']);
+  const d4 = ur.json?.drafts.find((d) => d.number === 4);
+  check('an unreadable rollup makes the draft ask the owner and the report exit 2', ur.code === 2 && d4?.next.action === 'ask the owner' && /unknown: checks/.test(d4.next.detail) && ur.json.drafts.length === 15, `${ur.code} ${JSON.stringify(d4?.next)}`);
+
+  setState(R, { ...BASE_STATE, failResolve: true });
+  const rs = drafts(R, ['--repo', 'acme/widgets', '--json']);
+  check('a failed lookup of non-open waits is unknown for the drafts that wait on them', rs.code === 2 && rs.json?.drafts.find((d) => d.number === 11)?.next.action === 'ask the owner', `${rs.code} ${JSON.stringify(rs.json?.unknown)}`);
+
+  setState(R, BASE_STATE);
+  const gf = drafts(R, ['--repo', 'acme/widgets', '--json'], { config: { drafts: { remote: 'nosuch' } } });
+  check('a failed git fetch makes merges and containment unknown', gf.code === 2 && gf.json?.drafts.every((d) => d.merge.state === 'unknown') && /git fetch/.test(gf.json.unknown.join()), `${gf.code} ${JSON.stringify(gf.json?.unknown?.slice(0, 2))}`);
+}
+
+// ── over 200 PRs ────────────────────────────────────────────────────────────
+console.log('over 200 PRs');
+{
+  setState(B, { repo: 'acme/many', prs: B_PRS });
+  const r = drafts(B, ['--repo', 'acme/many', '--json']);
+  check('over 200 PRs: every one is listed, from one paginated call', r.code === 0 && r.json?.counts.open === 230 && r.json.drafts.length === 230 && r.json.pages === 3, `${r.code} ${r.json?.counts?.open} ${r.json?.pages} ${r.err.slice(0, 300)}`);
+  const calls = ghCalls(B);
+  check('over 200 PRs: no per-PR API call', calls.length === 1 && calls[0].includes('--paginate'), JSON.stringify(calls.map((a) => a.slice(0, 3))));
+  check('over 200 PRs: identical heads are duplicates of the oldest, never of each other', r.json?.drafts.filter((d) => d.next.action === 'close').length === 230 - 23
+    && r.json.drafts.filter((d) => d.next.action === 'close').every((d) => d.next.pr === ((d.number % 23) || 23)));
+}
+
+function ACTIONS_IDX(a) { return ['ask the owner', 'close', 'waiting on', 'merge main', 'run checks', 'ready for review'].indexOf(a); }
+
 if (!process.env.KEEP) fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== drafts tests: ${fail} FAILED, ${pass} passed ==` : `\n== drafts tests: ${pass} passed ==`);
 process.exit(fail ? 1 : 0);
