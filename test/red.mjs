@@ -251,6 +251,51 @@ check('MCP: annotate_red is listed with --allow-write', rw.names.includes('annot
 check('MCP: read_red returns the packet', JSON.parse(ro.read?.result?.content?.[0]?.text ?? '{}').id === p.id);
 check('MCP: red_verdict is a read tool', ro.names.includes('red_verdict'));
 
+// ── the sabotage runner refuses a flaky witness (field note 9; test/sabotage.mjs) ──
+// A tiny fake package: src/limit.mjs holds the rule, test/fake.mjs its checks. The runner
+// copies it, runs the unsabotaged copy N times and each sabotaged copy N times.
+{
+  const { spawnSync } = await import('node:child_process');
+  const fake = path.join(tmp, 'fake-pkg');
+  fs.mkdirSync(path.join(fake, 'src'), { recursive: true }); fs.mkdirSync(path.join(fake, 'test'));
+  fs.writeFileSync(path.join(fake, 'src', 'limit.mjs'), 'export const LIMIT = 5;\nexport const FLAKY = 5;\nexport const HEAD_RED = 5;\nexport const INERT = 5;\n');
+  // The flaky check counts its own runs in its copy: under sabotage it is red on runs 1 and 2 of 3.
+  fs.writeFileSync(path.join(fake, 'test', 'fake.mjs'), `import fs from 'node:fs';
+import { LIMIT, FLAKY, HEAD_RED } from '../src/limit.mjs';
+const n = new URL('./count', import.meta.url); const c = (fs.existsSync(n) ? Number(fs.readFileSync(n, 'utf8')) : 0) + 1; fs.writeFileSync(n, String(c));
+let bad = 0; const check = (name, ok) => { if (!ok) bad++; console.log(\`  \${ok ? '✓' : '✗'} \${name}\`); };
+check('the limit is five', LIMIT === 5);
+check('the flaky limit is five', FLAKY === 5 || c % 3 === 0);
+check('the head-red limit holds', HEAD_RED === 5 && false);
+check('an unrelated check', true);
+process.exit(bad ? 1 : 0);
+`);
+  const rules = [
+    ['steady', 'src/limit.mjs', 'export const LIMIT = 5;', 'export const LIMIT = 6;', 'the limit is five', 'fake.mjs'],
+    ['flaky', 'src/limit.mjs', 'export const FLAKY = 5;', 'export const FLAKY = 6;', 'the flaky limit is five', 'fake.mjs'],
+    ['head-red', 'src/limit.mjs', 'export const HEAD_RED = 5;', 'export const HEAD_RED = 6;', 'the head-red limit holds', 'fake.mjs'],
+    ['inert', 'src/limit.mjs', 'export const INERT = 5;', 'export const INERT = 6;', 'an unrelated check', 'fake.mjs']];
+  fs.writeFileSync(path.join(tmp, 'rules.json'), JSON.stringify(rules));
+  const sab = (args) => spawnSync(process.execPath, [path.join(PKG, 'test', 'sabotage.mjs'), ...args], { encoding: 'utf8', timeout: 120_000,
+    env: { ...process.env, TRACEGATE_SABOTAGE_PKG: fake, TRACEGATE_SABOTAGE_RULES: path.join(tmp, 'rules.json'), TRACEGATE_SABOTAGE_REPEAT: '' } });
+  const steady = sab(['steady']);
+  check('sabotage: a rule red in every sabotaged run and green in every run at head is witnessed (exit 0)', steady.status === 0 && /✓ steady .*green 3\/3 at head, red 3\/3 under sabotage/.test(steady.stdout), steady.stdout);
+  const flaky = sab(['flaky']);
+  check('sabotage: a rule red in only 2 of 3 sabotaged runs is refused, in the agreed words (exit 3)', flaky.status === 3 && flaky.stdout.includes('flaky, not a witness: flaky was green 3/3 at head and red 2/3 under sabotage'), flaky.stdout);
+  check('sabotage: a refused witness shows the clock second each run started', /under sabotage: +\d\d:\d\d:\d\d red, \d\d:\d\d:\d\d red, \d\d:\d\d:\d\d GREEN/.test(flaky.stdout), flaky.stdout);
+  const headRed = sab(['head-red']);
+  check('sabotage: a rule whose check is already red at head is refused, not counted (exit 3)', headRed.status === 3 && headRed.stdout.includes('flaky, not a witness: head-red was green 0/3 at head and red 3/3 under sabotage'), headRed.stdout);
+  const inert = sab(['inert']);
+  check('sabotage: a rule never red under sabotage is NOT witnessed (exit 1), kept apart from flaky', inert.status === 1 && /✗ inert +NOT witnessed/.test(inert.stdout), inert.stdout);
+  const both = sab(['inert', 'flaky']);
+  check('sabotage: NOT witnessed (exit 1) wins over flaky (exit 3) in one run', both.status === 1 && /1 of 2 rules NOT witnessed, 1 flaky/.test(both.stdout), both.stdout);
+  const two = sab(['steady', '--repeat', '2']);
+  const one = sab(['steady', '--repeat=1']);
+  check('sabotage: --repeat sets the count, and fewer than 2 is refused (exit 2)', two.status === 0 && /green 2\/2 at head, red 2\/2/.test(two.stdout) && one.status === 2, two.stdout + one.stdout);
+  const shards = ['1/2', '2/2'].map((x) => sab(['--shard', x, '--repeat', '2']).stdout);
+  check('sabotage: --shard keeps every rule of one test file in one shard', /shard 1\/2: 4 rule\(s\) in 1 test file/.test(shards[0]) && /shard 2\/2: 0 rule\(s\)/.test(shards[1]), shards.join('|'));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fail ? `\n== red reader tests: ${fail} FAILED, ${pass} passed ==` : `\n== red reader tests: ${pass} passed ==`);
 process.exit(fail ? 1 : 0);
