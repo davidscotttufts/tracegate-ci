@@ -44,7 +44,7 @@ git(P('pusher'), 'add', '.'); git(P('pusher'), 'commit', '-q', '-m', 'one'); git
 const pushCommit = (m) => { git(P('pusher'), 'commit', '-q', '--allow-empty', '-m', m); git(P('pusher'), 'push', '-q', 'origin', 'HEAD:main'); return git(P('pusher'), 'rev-parse', 'HEAD'); };
 const firstSha = git(P('pusher'), 'rev-parse', 'HEAD');
 let tip = pushCommit('two');
-for (const c of ['webapp', 'moving', 'slow', 'flip', 'gsapp']) spawnSync('git', ['clone', '-q', P('origin.git'), P(c)], { env: baseEnv });
+for (const c of ['webapp', 'moving', 'slow', 'flip', 'gsapp', 'livey']) spawnSync('git', ['clone', '-q', P('origin.git'), P(c)], { env: baseEnv });
 fs.writeFileSync(P('push.sh'), `#!/bin/sh\n[ -f "${P('moved')}" ] && exit 0\ntouch "${P('moved')}"\ngit -C "${P('pusher')}" commit -q --allow-empty -m moved && git -C "${P('pusher')}" push -q origin HEAD:main\n`);
 
 // A person's signing key, and the deploy device's allowed signers.
@@ -601,6 +601,70 @@ r = device(['deploy', 'run', 'webapp', '--json']);
   check('exit 75: a hand run says retry-later and keeps the exit code', r.status === 75 && j?.verdict === 'retry-later', `${why(r)} ${r.stdout.slice(0, 200)}`); }
 check('exit 75: ...and a hand run records no failed tip either', !JSON.stringify((() => { try { return JSON.parse(fs.readFileSync(P('state', 'last-failed.json'), 'utf8')); } catch { return {}; } })()).includes(tip));
 writeDevice();
+
+// ── field note 7: a commit that is already live costs nothing ─────────────────
+{
+  const LIVE = P('live-sha'); const STAMP = P('stamp-out.txt');
+  fs.writeFileSync(P('stamp.sh'), `#!/bin/sh\n"$NODE" "$TG_CLI" role check "deployer:$TRACEGATE_DEPLOY_PROJECT" --epoch "$TRACEGATE_ROLE_EPOCH" >/dev/null 2>&1; c=$?\necho "commit=$TRACEGATE_DEPLOY_COMMIT live=$TRACEGATE_LIVE_COMMIT epoch=$TRACEGATE_ROLE_EPOCH check=$c" >> "${STAMP}"\n`);
+  const liveCfg = (over = {}) => deviceConfig({ projects: { webapp: project('webapp'), livey: project('livey', { live: { probe: `cat ${LIVE}`, deployable: ['app/**'], stamp: `sh ${P('stamp.sh')}`, ...over } }) } });
+  const pushFile = (f, text, m) => { fs.mkdirSync(path.dirname(P('pusher', f)), { recursive: true }); fs.writeFileSync(P('pusher', f), text); git(P('pusher'), 'add', f); git(P('pusher'), 'commit', '-q', '-m', m); git(P('pusher'), 'push', '-q', 'origin', 'HEAD:main'); return git(P('pusher'), 'rev-parse', 'HEAD'); };
+  const stamped = () => { try { return fs.readFileSync(STAMP, 'utf8'); } catch { return ''; } };
+  const lastOf = (n) => { try { return JSON.parse(fs.readFileSync(P('state', 'last-deployed.json'), 'utf8'))[n]?.sha ?? null; } catch { return null; } };
+  const used = () => { try { return fs.readFileSync(P('state', 'used-approvals.json'), 'utf8'); } catch { return ''; } };
+  const j = (x) => { try { return JSON.parse(x.stdout); } catch { return {}; } };
+  writeDevice(liveCfg());
+  const t1 = pushFile('app/a.txt', 'one\n', 'live: app one');
+  fs.writeFileSync(LIVE, `${t1}\n`);
+  person('laptop', ['deploy', 'policy', 'set', 'livey', 'ask']);
+  person('laptop', ['deploy', 'approve', 'livey', t1]);
+  const before = used();
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  const held = j(person('laptop', ['role', 'status', 'deployer:livey', '--json']));
+  check('live: a tip that is already live is answered already-live (exit 0): no install, no command, no role', r.status === 0 && j(r).verdict === 'already-live' && deployed() === '' && !held.record?.holder, `${why(r)} ${r.stdout.slice(0, 200)} ${JSON.stringify(held).slice(0, 200)}`);
+  check('live: ...and it uses no approval (the policy is not even read)', used() === before, used());
+  person('laptop', ['deploy', 'policy', 'set', 'livey', 'auto']);
+  person('mac-b', ['deploy', 'request', 'livey', '--to', 'tower-1']);
+  r = device(['deploy', 'listen', '--once']);
+  check('live: the listener answers already-live to the requester', busNotes('mac-b').some((t) => t.startsWith(`deploy-result livey ${t1.slice(0, 12)} already-live exit 0`)), why(r));
+
+  const t2 = pushFile('test/t.txt', 'a test\n', 'live: test only');
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  check('live: a change outside the deployable paths is stamped, not deployed', r.status === 0 && j(r).verdict === 'stamped' && deployed() === '' && stamped().includes(`commit=${t2} live=${t1}`) && lastOf('livey') === t2, `${why(r)} ${r.stdout.slice(0, 200)} ${stamped()}`);
+  check('live: the stamp runs holding deployer:<project>, and its own role check passes', /epoch=\d+ check=0/.test(stamped()), stamped());
+
+  fs.writeFileSync(LIVE, `${t2}\n`);
+  const t3 = pushFile('app/a.txt', 'two\n', 'live: app two');
+  fs.rmSync(STAMP, { force: true });
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  check('live: a change to a deployable path deploys in full', r.status === 0 && j(r).verdict === 'deployed' && deployed().includes(`commit=${t3}`) && stamped() === '', `${why(r)} ${deployed()} ${stamped()}`);
+
+  // A live commit with the same deployable content that is NOT an ancestor of the tip.
+  const side = git(P('livey'), 'commit-tree', `${t3}^{tree}`, '-p', firstSha, '-m', 'side');
+  fs.writeFileSync(LIVE, `${side}\n`);
+  const t4 = pushFile('test/t.txt', 'b test\n', 'live: test only again');
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  check('live: a live commit that is not an ancestor of the tip deploys in full, even with no deployable change', r.status === 0 && j(r).verdict === 'deployed' && deployed().includes(`commit=${t4}`) && stamped() === '' && /not an ancestor/.test(r.stderr), `${why(r)} ${stamped()}`);
+
+  fs.rmSync(LIVE, { force: true });
+  const t5 = pushFile('test/t.txt', 'c test\n', 'live: probe away');
+  reset();
+  r = device(['deploy', 'run', 'livey', '--json']);
+  check('live: a probe that fails deploys in full, and says why', r.status === 0 && j(r).verdict === 'deployed' && deployed().includes(`commit=${t5}`) && /live probe exited/.test(r.stderr), why(r));
+  fs.writeFileSync(LIVE, `${t5}\n`);
+  r = device(['deploy', 'run', 'livey', '--', '--preflight-only']);
+  check('live: a run with arguments never takes a shortcut', r.status === 0 && deployed().includes('args=--preflight-only'), why(r));
+  writeDevice(liveCfg({ deployable: undefined }));
+  r = device(['deploy', 'run', 'livey']);
+  check('live: "stamp" without "deployable" is refused by the config check (exit 2)', r.status === 2 && /stamp needs "deployable"/.test(r.stderr), why(r));
+  writeDevice(liveCfg());
+  r = device(['deploy', 'doctor', '--json'], { TRACEGATE_GCLOUD: P('no-gcloud') });
+  check('live: doctor shows what the probe says', (() => { try { return /already live/.test(JSON.parse(r.stdout).checks.find((c) => c.what === 'livey: live').detail); } catch { return false; } })(), r.stdout.slice(0, 300));
+  writeDevice();
+}
 
 // ── doctor, and the hook ────────────────────────────────────────────────────────
 writeDevice(deviceConfig({ projects: { webapp: project('webapp'), moving: project('moving', { env: { PATH: '/usr/bin:/bin' } }) } }));
