@@ -41,6 +41,14 @@
   under an admission signed by one of its own approvers, for its own name and capabilities, so
   editing the pool record cannot make it deploy. `pool show` lists pending devices, and
   `deploy doctor` says when a device waits for approval. Design: docs/design/pool-join.md.
+- **A sabotage witness must be red every time (field note 9).** `test/sabotage.mjs` runs each
+  test file unchanged N times (shared by all its rules) and each broken copy N times (`--repeat
+  N`, 3 by default, at least 2). A rule counts only when its check passed in every run at head and
+  failed in every sabotaged run. Otherwise it is refused with exit 3, `flaky, not a witness:
+  <rule> was green <g>/<n> at head and red <r>/<n> under sabotage`, with the clock second each
+  run started. A rule never red stays "NOT witnessed" (exit 1). `--shard i/k` splits the rules by
+  whole test file. CI runs sabotage in three Linux shards with `--repeat 2`, separately
+  from the end-to-end.
 - **Each bucket runs as the account this machine names for it.** A machine-local
   `~/.config/tracegate/accounts.json` (or `TRACEGATE_ACCOUNTS`) maps a bucket, or `*`, to an
   `account` or an `impersonate`d service account. Every Cloud Storage call (bus, role store,

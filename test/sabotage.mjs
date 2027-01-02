@@ -8,19 +8,32 @@
 //
 //   node test/sabotage.mjs            all witnesses
 //   node test/sabotage.mjs <id> ...   only these
-//   node test/sabotage.mjs --repeat N <id> ...   each witness N times; every run must be red
-//                                     (a witness that is red only sometimes is not deterministic)
+//   --repeat N      runs each side N times (default 3, at least 2; TRACEGATE_SABOTAGE_REPEAT)
+//   --shard i/k     only the test files of shard i of k (CI runs them in parallel)
+//
+// REPEATS (field note 9: a witness that is red only sometimes proves nothing). For each
+// test file, the unsabotaged copy runs N times first: the GREEN AT HEAD side, shared by
+// every rule on that file. Then each rule's sabotaged copy runs N times: the RED side. A
+// rule is witnessed only when its check passed in all N green runs AND failed in all N
+// sabotaged runs. Anything in between is refused with exit 3:
+//   flaky, not a witness: <rule> was green <g>/<n> at head and red <r>/<n> under sabotage
+// with the wall-clock second each run started (a clock-dependent test shows up as runs on
+// either side of a minute). A rule never red under sabotage, and green at head, is "NOT
+// witnessed" (exit 1). Exit 1 wins over exit 3 when both happen.
+//
+// TRACEGATE_SABOTAGE_RULES (a JSON file of rules) and TRACEGATE_SABOTAGE_PKG (the package
+// to copy) point the runner at other rules; test/red.mjs uses them to test the runner.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PKG = process.env.TRACEGATE_SABOTAGE_PKG ? path.resolve(process.env.TRACEGATE_SABOTAGE_PKG) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // [id, file, exact text to replace, replacement, a check that must go red]
 // The text/replacement may be arrays, for a rule implemented at more than one site.
-const WITNESSES = [
+const BUILTIN = [
   ['column-narrowing', 'src/predictor.mjs',
     'r0 = p; r1 = o.length - q; a0 = p; a1 = n.length - q;', 'r0 = 0; r1 = o.length; a0 = 0; a1 = n.length;',
     'SKIP callback body only, on that shared line'],
@@ -1216,6 +1229,7 @@ const WITNESSES = [
     '({ passed: 0, failed: 1, queued: 4, running: 4 })[state] ?? 3;', '({ passed: 0, failed: 1, queued: 4, running: 4 })[state] ?? 0;',
     'lost connection: unknown exits 3, never 0', 'remote-detach.mjs'],
 ];
+const WITNESSES = process.env.TRACEGATE_SABOTAGE_RULES ? JSON.parse(fs.readFileSync(process.env.TRACEGATE_SABOTAGE_RULES, 'utf8')) : BUILTIN;
 
 // A broken rule can make a check wait forever, and a test blocked in spawnSync
 // cannot run its own signal handlers. So each witness runs in its own process
@@ -1223,7 +1237,7 @@ const WITNESSES = [
 // still naming this witness's temp dir is killed BY PID. That catches brokers the
 // client started detached, outside the group. (MEASURED: removing the
 // liveness rule left a witness, its broker and a lease waiting for 4 h.)
-const TIMEOUT_MS = 300_000;
+const TIMEOUT_MS = Number(process.env.TRACEGATE_SABOTAGE_TIMEOUT_MS) || 300_000;
 function killLeftovers(dir) {
   let out = '';
   try { out = execFileSync('ps', ['-A', '-o', 'pid=,command='], { encoding: 'utf8' }); } catch { return; }
@@ -1249,41 +1263,93 @@ function runWitness(dir, script) {
 }
 
 const argv = process.argv.slice(2);
-const ri = argv.indexOf('--repeat');
-const REPEAT = ri >= 0 ? Number(argv.splice(ri, 2)[1]) : 1;
-if (!(Number.isSafeInteger(REPEAT) && REPEAT >= 1)) { console.error('sabotage: --repeat N with N >= 1'); process.exit(2); }
-const only = argv;
+const only = []; let repeat = Number(process.env.TRACEGATE_SABOTAGE_REPEAT) || 3; let shard = null;
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  const val = (name) => (a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i]);
+  if (a === '--repeat' || a.startsWith('--repeat=')) repeat = Number(val('repeat'));
+  else if (a === '--shard' || a.startsWith('--shard=')) shard = String(val('shard'));
+  else only.push(a);
+}
+if (!Number.isInteger(repeat) || repeat < 2) { console.log('sabotage: --repeat takes a whole number of at least 2 (one run of each side proves nothing about flakiness)'); process.exit(2); }
+const sm = shard ? /^(\d+)\/(\d+)$/.exec(shard) : null;
+if (shard && (!sm || Number(sm[1]) < 1 || Number(sm[1]) > Number(sm[2]))) { console.log('sabotage: --shard i/k, with 1 <= i <= k'); process.exit(2); }
 // A witness whose check only runs on some platforms cannot be witnessed elsewhere:
 // the broker's slow-`ps` check is skipped on Linux, which reads /proc and never calls ps.
 const PLATFORM_ONLY = { 'ps-is-async': (p) => p !== 'linux' };
 const runsHere = (w) => !PLATFORM_ONLY[w[0]] || PLATFORM_ONLY[w[0]](process.platform);
-const todo = (only.length ? WITNESSES.filter((w) => only.includes(w[0])) : WITNESSES).filter(runsHere);
+const scriptOf = (w) => w[5] ?? 'selftest.mjs';
+let todo = (only.length ? WITNESSES.filter((w) => only.includes(w[0])) : WITNESSES).filter(runsHere);
 const skipped = WITNESSES.filter((w) => (!only.length || only.includes(w[0])) && !runsHere(w));
 if (skipped.length) console.log(`  (not on ${process.platform}: ${skipped.map((w) => w[0]).join(', ')})`);
-let bad = 0;
-for (const [id, file, from, to, mustFail, script = 'selftest.mjs'] of todo) for (let round = 1; round <= REPEAT; round++) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `tracegate-sabotage-${id}-`));
-  fs.cpSync(path.join(PKG, 'src'), path.join(dir, 'src'), { recursive: true });
-  fs.cpSync(path.join(PKG, 'test'), path.join(dir, 'test'), { recursive: true });
-  fs.cpSync(path.join(PKG, 'hooks'), path.join(dir, 'hooks'), { recursive: true });
-  fs.mkdirSync(path.join(dir, 'examples')); fs.copyFileSync(path.join(PKG, 'examples', 'preflight-signins.sh'), path.join(dir, 'examples', 'preflight-signins.sh')); // test/role.mjs runs it
-  fs.copyFileSync(path.join(PKG, 'package.json'), path.join(dir, 'package.json'));
-  fs.symlinkSync(path.join(PKG, 'node_modules'), path.join(dir, 'node_modules'));
-  const f = path.join(dir, file);
-  let text = fs.readFileSync(f, 'utf8');
-  const froms = [from].flat(), tos = [to].flat();
-  const counts = froms.map((x) => text.split(x).length - 1);
-  if (counts.some((n) => n !== 1)) { console.log(`  ✗ ${id}: a mutation anchor occurs ${JSON.stringify(counts)} times in ${file} (expected 1 each) — update the witness`); bad++; fs.rmSync(dir, { recursive: true, force: true }); continue; }
-  froms.forEach((x, i) => { text = text.replace(x, () => tos[i]); });
-  fs.writeFileSync(f, text);
-  const r = await runWitness(dir, script);
-  const failed = (r.stdout ?? '').split('\n').filter((l) => l.trimStart().startsWith('✗')).map((l) => l.trim().slice(2));
-  const hit = failed.some((l) => l.startsWith(mustFail));
-  const ok = r.status !== 0 && hit;
-  if (!ok) bad++;
-  console.log(`  ${ok ? '✓' : '✗'} ${id.padEnd(24)}${REPEAT > 1 ? ` [${round}/${REPEAT}]` : ''} ${ok ? `red (${failed.length} check(s) failed, incl. "${mustFail}")` : `NOT witnessed: exit ${r.status}, failed: ${JSON.stringify(failed)}`}`);
-  fs.rmSync(dir, { recursive: true, force: true });
+if (sm) {
+  // Whole test files per shard, so a file's green runs are shared by all its rules. Files go,
+  // largest first, to the shard with the fewest rules so far: deterministic and balanced.
+  const k = Number(sm[2]); const load = Array(k).fill(0); const at = new Map();
+  const sizes = [...todo.reduce((m, w) => m.set(scriptOf(w), (m.get(scriptOf(w)) ?? 0) + 1), new Map())].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  for (const [f, n] of sizes) { const j = load.indexOf(Math.min(...load)); at.set(f, j); load[j] += n; }
+  todo = todo.filter((w) => at.get(scriptOf(w)) === Number(sm[1]) - 1);
+  console.log(`  (shard ${sm[1]}/${k}: ${todo.length} rule(s) in ${new Set(todo.map(scriptOf)).size} test file(s))`);
 }
-const runs = todo.length * REPEAT;
-console.log(bad ? `\n== sabotage: ${bad} of ${runs} witness runs NOT red ==` : `\n== sabotage: ${todo.length} of ${todo.length} rules witnessed red${REPEAT > 1 ? `, ${REPEAT} times each` : ''} ==`);
-process.exit(bad ? 1 : 0);
+
+function copyPackage(id) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `tracegate-sabotage-${id}-`));
+  for (const d of ['src', 'test', 'hooks']) if (fs.existsSync(path.join(PKG, d))) fs.cpSync(path.join(PKG, d), path.join(dir, d), { recursive: true });
+  if (fs.existsSync(path.join(PKG, 'examples', 'preflight-signins.sh'))) { fs.mkdirSync(path.join(dir, 'examples')); fs.copyFileSync(path.join(PKG, 'examples', 'preflight-signins.sh'), path.join(dir, 'examples', 'preflight-signins.sh')); } // test/role.mjs runs it
+  if (fs.existsSync(path.join(PKG, 'package.json'))) fs.copyFileSync(path.join(PKG, 'package.json'), path.join(dir, 'package.json'));
+  if (fs.existsSync(path.join(PKG, 'node_modules'))) fs.symlinkSync(path.join(PKG, 'node_modules'), path.join(dir, 'node_modules'));
+  return dir;
+}
+const clock = (ms) => new Date(ms).toISOString().slice(11, 19);
+async function runTimes(dir, script, n) {
+  const runs = [];
+  for (let i = 0; i < n; i++) {
+    const started = Date.now();
+    const r = await runWitness(dir, script);
+    const lines = (r.stdout ?? '').split('\n').map((l) => l.trim());
+    runs.push({ started, status: r.status, failed: lines.filter((l) => l.startsWith('✗')).map((l) => l.slice(2)), passed: lines.filter((l) => l.startsWith('✓')).map((l) => l.slice(2)) });
+  }
+  return runs;
+}
+const greenIn = (run, check) => run.passed.some((l) => l.startsWith(check)) && !run.failed.some((l) => l.startsWith(check));
+const redIn = (run, check) => run.status !== 0 && run.failed.some((l) => l.startsWith(check));
+
+let bad = 0; let flaky = 0;
+const t0 = Date.now();
+const byScript = new Map();
+for (const w of todo) byScript.set(scriptOf(w), [...(byScript.get(scriptOf(w)) ?? []), w]);
+for (const [script, rules] of byScript) {
+  const base = copyPackage(`head-${script.replace(/\W/g, '_')}`);
+  const green = await runTimes(base, script, repeat);
+  fs.rmSync(base, { recursive: true, force: true });
+  for (const [id, file, from, to, mustFail] of rules) {
+    const dir = copyPackage(id);
+    const f = path.join(dir, file);
+    let text = fs.readFileSync(f, 'utf8');
+    const froms = [from].flat(), tos = [to].flat();
+    const counts = froms.map((x) => text.split(x).length - 1);
+    if (counts.some((n) => n !== 1)) { console.log(`  ✗ ${id}: a mutation anchor occurs ${JSON.stringify(counts)} times in ${file} (expected 1 each) — update the witness`); bad++; fs.rmSync(dir, { recursive: true, force: true }); continue; }
+    froms.forEach((x, i) => { text = text.replace(x, () => tos[i]); });
+    fs.writeFileSync(f, text);
+    const red = await runTimes(dir, script, repeat);
+    fs.rmSync(dir, { recursive: true, force: true });
+    const g = green.filter((r) => greenIn(r, mustFail)).length;
+    const r = red.filter((x) => redIn(x, mustFail)).length;
+    if (g === repeat && r === repeat) {
+      console.log(`  ✓ ${id.padEnd(24)} red (${red[0].failed.length} check(s) failed, incl. "${mustFail}"; green ${g}/${repeat} at head, red ${r}/${repeat} under sabotage)`);
+    } else if (g === repeat && r === 0) {
+      bad++;
+      console.log(`  ✗ ${id.padEnd(24)} NOT witnessed: exit ${red[0].status}, failed: ${JSON.stringify(red[0].failed)}`);
+    } else {
+      flaky++;
+      console.log(`  ✗ flaky, not a witness: ${id} was green ${g}/${repeat} at head and red ${r}/${repeat} under sabotage`);
+      console.log(`      at head:         ${green.map((x) => `${clock(x.started)} ${greenIn(x, mustFail) ? 'green' : 'RED'}`).join(', ')}`);
+      console.log(`      under sabotage:  ${red.map((x) => `${clock(x.started)} ${redIn(x, mustFail) ? 'red' : 'GREEN'}`).join(', ')}`);
+    }
+  }
+}
+const mins = ((Date.now() - t0) / 60_000).toFixed(1);
+if (bad) console.log(`\n== sabotage: ${bad} of ${todo.length} rules NOT witnessed${flaky ? `, ${flaky} flaky` : ''} (${repeat} runs a side, ${mins} min) ==`);
+else if (flaky) console.log(`\n== sabotage: ${flaky} of ${todo.length} rules flaky, not witnesses (${repeat} runs a side, ${mins} min) ==`);
+else console.log(`\n== sabotage: ${todo.length} of ${todo.length} rules witnessed red (${repeat} runs a side, ${mins} min) ==`);
+process.exit(bad ? 1 : flaky ? 3 : 0);

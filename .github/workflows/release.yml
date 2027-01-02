@@ -23,6 +23,6 @@ jobs:
       - name: tag matches package.json
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
       - run: npm test
-      - run: npm run test:sabotage
+      - run: node test/sabotage.mjs --repeat 2 # as in CI: each side of each witness twice
       - run: npm install -g npm@latest # Trusted Publishing needs npm >= 11.5.1
       - run: npm publish --provenance --access public
