@@ -1356,7 +1356,8 @@ which it uses to read the fleet, the bus and attestations.
 npm test                    # every unit suite, all of them even after a red one, then a table
 node test/run-all.mjs fleet docs     # only these suites
 node test/run-all.mjs --shard 2/3   # one shard, as CI runs them in parallel
-node test/sabotage.mjs      # breaks each rule in a copy; each must turn its test red
+node test/sabotage.mjs      # breaks each rule in a copy; each must turn its test red, every time
+node test/sabotage.mjs <id> --repeat 3 --shard 1/3   # these rules; runs per side; one shard
 npm run test:e2e            # end to end on examples/sample-repo
 npm run test:e2e-jest       # the same on the Jest sample
 npm run test:vitest-matrix  # once per supported Vitest version
@@ -1367,8 +1368,16 @@ The self-test checks both directions on purpose: a predictor that always says "r
 the skip cases, and one that always says "skip" fails the run cases. `examples/e2e.sh`
 asserts, for each kind of edit to the sample repository, exactly which test files run.
 
-CI runs the suites in shards (three per Node version on Linux, two on macOS) and sabotage and the
-end-to-end once per platform. A job GitHub cancels before any step ran (no runner came) is rerun
+Sabotage runs each side of a witness several times (`--repeat`, 3 by default, at least 2): the
+test file unchanged, where the rule's check must pass every time, and the broken copy, where it
+must fail every time. The unchanged runs happen once per test file and serve all its rules. A rule
+that is red only sometimes, or already red before anything is broken, proves nothing and is refused
+with exit 3: `flaky, not a witness: <rule> was green <g>/<n> at head and red <r>/<n> under
+sabotage`, followed by the clock second each run started, which shows a test that depends on
+the minute it runs in. A rule never red under sabotage is "NOT witnessed" (exit 1).
+
+CI runs the suites in shards (three per Node version on Linux, two on macOS), sabotage in three
+Linux shards with `--repeat 2` (macOS runners are the scarce ones), and the end-to-end once per platform. A job GitHub cancels before any step ran (no runner came) is rerun
 automatically, at most twice, and only when no job really failed: a rerun never turns a red into a
 pass.
 
@@ -1378,6 +1387,6 @@ bucket names and any word in your own list (`~/.config/tracegate/leak-patterns.t
 `LEAK_PATTERNS` repository secret in CI), never committed. A test fixture that must look like a
 secret carries `leak-check: allow (why)` on its line.
 
-A pushed tag `vX.Y.Z` that matches `package.json` runs the tests and the sabotage suite,
+A pushed tag `vX.Y.Z` that matches `package.json` runs the tests and the sabotage suite (`--repeat 2`),
 then publishes to npm with provenance through Trusted Publishing. `mcp-publisher publish`
 then updates the MCP Registry entry.
